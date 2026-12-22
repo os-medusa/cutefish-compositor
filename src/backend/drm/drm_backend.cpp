@@ -510,16 +510,14 @@ bool DrmBackend::queryOutputs(std::vector<std::unique_ptr<DrmOutput>> &outputs)
                         m_fd, connector.connector->connector_id, DRM_MODE_OBJECT_CONNECTOR);
                 // Probing happens before the old routes retire. The value read
                 // from a live HDR route is its temporary cap, not its SDR cap.
-                for (const auto &previous : m_retiringOutputs) {
-                    if (previous->connectorId() != config.connectorId)
-                        continue;
-                    const auto savedBpc = previous->hdrOriginalMaxBpc();
+                if (const auto previous = existing.find(config.connectorId);
+                    previous != existing.end()) {
+                    const auto savedBpc = previous->second->hdrOriginalMaxBpc();
                     auto bpc = config.connectorProperties.find("max bpc");
                     if (savedBpc && bpc) {
                         bpc->value = *savedBpc;
                         config.connectorProperties.insert("max bpc", std::move(*bpc));
                     }
-                    break;
                 }
                 const auto edidBlob = config.connectorProperties.value("EDID");
                 if (edidBlob) {
