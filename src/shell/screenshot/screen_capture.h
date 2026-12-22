@@ -181,7 +181,7 @@ private:
 
     void begin(Style style);
     void end();
-    void syncOverlays();
+    void syncOverlays(bool presentNow = false);
     void notifyChanged();
     void pick();
     Picked resolve(const base::Point &point) const;

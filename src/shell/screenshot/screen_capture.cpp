@@ -171,7 +171,7 @@ ScreenCapture::ScreenCapture(Shell *shell, ScreenCaptureServices services)
                 overlay->setOutput(*output);
         }
         if (m_active)
-            syncOverlays();
+            syncOverlays(/*presentNow=*/true);
         notifyChanged();
     }));
     m_subscriptions.push_back(m_settings->changed.connect([this] { notifyChanged(); }));
@@ -429,6 +429,10 @@ ScreenCapture::Picked ScreenCapture::resolve(const base::Point &point) const
     const wm::Window *window = m_shell->windowManager()->capturableWindowAt(base::PointF(point));
     if (!window)
         return {};
+    // The recorder can isolate application windows, not the dock, the
+    // desktop or a panel. Do not offer an output capture in their place.
+    if (m_type == Video && window->role() != wm::WindowRole::Normal)
+        return {};
     picked.id = window->id();
     switch (window->role()) {
     case wm::WindowRole::Normal:
@@ -648,11 +652,17 @@ void ScreenCapture::end()
     notifyChanged();
 }
 
-void ScreenCapture::syncOverlays()
+void ScreenCapture::syncOverlays(bool presentNow)
 {
+    const std::string focus = presentNow && m_countdown == 0 ? toolbarOutput() : std::string();
     for (const Shell::Output &output : m_shell->outputs()) {
-        if (!overlay(output.name))
-            m_overlays.push_back(std::make_unique<CaptureOverlay>(this, m_shell, output));
+        if (overlay(output.name))
+            continue;
+        auto created = std::make_unique<CaptureOverlay>(this, m_shell, output);
+        CaptureOverlay *added = created.get();
+        m_overlays.push_back(std::move(created));
+        if (presentNow)
+            added->present(output.name == focus, /*passThrough=*/m_countdown > 0);
     }
 }
 
@@ -693,6 +703,8 @@ void ScreenCapture::execute(const Target &target, bool toClipboard)
 {
     const bool wasActive = m_active;
     const bool video = m_active && m_type == Video;
+    if (video && m_source == Window && !target.window)
+        return;
     if (m_active && m_source == Region && m_style == Style::Toolbar)
         m_settings->setLastSelection(m_selection);
     end();

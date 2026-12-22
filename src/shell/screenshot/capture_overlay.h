@@ -46,7 +46,7 @@ public:
     void setOutput(const Shell::Output &output);
 
     // `focus` takes the keyboard too.
-    void present(bool focus);
+    void present(bool focus, bool passThrough = false);
     void dismiss();
     // While the timer counts down, input goes to what is under it.
     void setPassThrough(bool passThrough);

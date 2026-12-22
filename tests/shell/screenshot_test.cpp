@@ -21,6 +21,7 @@
 #include "compositor/compositor.h"
 #include "compositor/surface.h"
 #include "dbus_test_client.h"
+#include "display/display_manager.h"
 #include "fake_renderer.h"
 #include "input/input_manager.h"
 #include "input/seat.h"
@@ -144,6 +145,7 @@ protected:
         services.grabber = std::move(fake);
         services.selection = seat.selection();
         services.settingsPath = directory.filePath("shell.conf");
+        services.dock = [this] { return dockTarget; };
         services.recorder = recorder;
         capture = shell->addComponent(std::make_unique<shell::ScreenCapture>(shell.get(), std::move(services)));
         capture->notifier().playSound = [this](const std::string &) { ++shutters; };
@@ -218,6 +220,7 @@ protected:
     }
 
     int shutters = 0;
+    std::optional<shell::CaptureDock> dockTarget;
     std::string recorder = "/bin/false";
 };
 
@@ -594,6 +597,83 @@ TEST_F(ScreenshotTest, ACaptureAfterTheOverlaysWentLooksAsTheFirst)
     frame();
     ASSERT_NE(nullptr, overlay());
     EXPECT_EQ(kept, shown());
+}
+
+TEST_F(ScreenshotTest, WindowRecordingOnlyOffersTargetsItCanIsolate)
+{
+    const base::Rect bounds(400, 300, 300, 200);
+    const base::Point point(500, 400);
+    wm::Window *window = openWindow(bounds);
+    const std::string output = shell->outputs().front().name;
+    capture->startCaptureMode();
+    frame();
+
+    for (const wm::WindowRole role : {wm::WindowRole::Desktop, wm::WindowRole::Dock, wm::WindowRole::Panel}) {
+        window->setRole(role);
+        dockTarget = role == wm::WindowRole::Dock
+                ? std::optional<shell::CaptureDock>{{window, bounds, 7, true}} : std::nullopt;
+
+        capture->setMode(shell::ScreenCapture::Image, shell::ScreenCapture::Window);
+        capture->pointerMoved(point);
+        ASSERT_FALSE(capture->hoveredWindow().isEmpty());
+
+        capture->setMode(shell::ScreenCapture::Video, shell::ScreenCapture::Window);
+        EXPECT_TRUE(capture->hoveredWindow().isEmpty());
+        capture->clickAt(point, output, false);
+        EXPECT_TRUE(capture->isActive());
+    }
+
+    window->setRole(wm::WindowRole::Normal);
+    capture->pointerMoved(point);
+    EXPECT_EQ(bounds, capture->hoveredWindow());
+}
+
+TEST_F(ScreenshotTest, ANewOutputGetsAnOverlayDuringTheCountdown)
+{
+    const base::Rect secondary(kOutput.right(), 0, 800, 600);
+    const auto physical = [](const char *name, const base::Rect &bounds) {
+        display::DisplaySnapshot snapshot;
+        snapshot.sessionId = display::DisplayId(name);
+        snapshot.persistentKey = std::string("edid-") + name;
+        snapshot.portKey = std::string("port-") + name;
+        snapshot.connectorName = name;
+        snapshot.devicePath = "/dev/dri/card0";
+        snapshot.physicalSizeMm = {400, 250};
+        snapshot.modes = {{bounds.size(), 60000, 150000, bounds.width() + 100,
+                           bounds.height() + 50, 0, "mode", true}};
+        snapshot.currentMode = snapshot.modes.front();
+        return snapshot;
+    };
+    const display::DisplaySnapshot first = physical("eDP-1", kOutput);
+    const display::DisplaySnapshot second = physical("DP-1", secondary);
+    const display::LogicalDisplay primary {first.sessionId, {first.sessionId}, "eDP-1", kOutput,
+                                           kOutput, {}, display::DisplayRotation::Normal, true};
+    const display::LogicalDisplay extra {second.sessionId, {second.sessionId}, "DP-1", secondary,
+                                         secondary, {}, display::DisplayRotation::Normal, false};
+    display::DisplayManager displays;
+    struct Detach {
+        wm::WindowManager &manager;
+        ~Detach() { manager.setDisplayManager(nullptr); }
+    } detach {manager};
+    ASSERT_TRUE(displays.installHardware({"instance", "seat0", 1, {first, second}}));
+    ASSERT_TRUE(displays.installApplied({"instance", 1, 1, {first}, {primary}, {}}));
+    manager.setDisplayManager(&displays);
+    capture->settings().setTimer(5);
+    capture->startCaptureMode();
+    capture->setMode(shell::ScreenCapture::Image, shell::ScreenCapture::Screen);
+    capture->perform(false);
+    ASSERT_GT(capture->countdown(), 0);
+    ASSERT_EQ(nullptr, capture->overlay("DP-1"));
+
+    ASSERT_TRUE(displays.installApplied({"instance", 1, 2, {first, second}, {primary, extra}, {}}));
+    shell::CaptureOverlay *added = capture->overlay("DP-1");
+    ASSERT_NE(nullptr, added);
+    EXPECT_TRUE(added->window()->isShown());
+    EXPECT_EQ(secondary, added->bounds());
+    const auto region = added->window()->surface()->inputRegion();
+    ASSERT_TRUE(region);
+    EXPECT_TRUE(region->isEmpty());
+    capture->cancel();
 }
 
 TEST_F(ScreenshotTest, ARecordingGoesOnWithoutTheOverlays)

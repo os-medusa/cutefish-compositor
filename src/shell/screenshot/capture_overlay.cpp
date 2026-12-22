@@ -749,7 +749,7 @@ void CaptureOverlay::setOutput(const Shell::Output &output)
     update();
 }
 
-void CaptureOverlay::present(bool focus)
+void CaptureOverlay::present(bool focus, bool passThrough)
 {
     m_cursorSizeLoad = runOnFileThread(
             [] { return int(base::Settings(preferencesFile("services")).intValue("Appearance/CursorSize", 24)); },
@@ -759,7 +759,7 @@ void CaptureOverlay::present(bool focus)
                 updateCursor();
             });
     m_window->setGeometry(m_output.bounds);
-    m_window->setInputRegion(std::nullopt);
+    setPassThrough(passThrough);
     m_window->show();
     update();
     if (focus)
