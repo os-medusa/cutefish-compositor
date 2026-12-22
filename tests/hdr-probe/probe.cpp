@@ -115,7 +115,7 @@ struct Probe {
     uint32_t colorGlobal = 0;
     bool colorDone = false;
     bool parametric = false;
-    bool relative = false;
+    bool perceptual = false;
     bool bt2020 = false;
     bool srgbPrimaries = false;
     bool pqNamed = false;
@@ -175,8 +175,8 @@ struct Probe {
             p.color = static_cast<wp_color_manager_v1 *>(wl_registry_bind(reg, name, &wp_color_manager_v1_interface, 1));
             static const wp_color_manager_v1_listener listener {
                 .supported_intent = [](void *ctx, wp_color_manager_v1 *, uint32_t value) {
-                    if (value == WP_COLOR_MANAGER_V1_RENDER_INTENT_RELATIVE)
-                        static_cast<Probe *>(ctx)->relative = true;
+                    if (value == WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL)
+                        static_cast<Probe *>(ctx)->perceptual = true;
                 },
                 .supported_feature = [](void *ctx, wp_color_manager_v1 *, uint32_t value) {
                     if (value == WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC)
@@ -219,10 +219,10 @@ struct Probe {
         wl_registry_add_listener(registry, &listener, this);
         if (!roundtrip() || !roundtrip() || !running)
             return false;
-        std::printf("wp_color_manager_v1=%s parametric=%d relative=%d BT.2020=%d PQ=%d sRGB=%d XR30-SHM=%d\n",
-                    colorDone ? "1" : "unavailable", parametric, relative, bt2020, pqNamed,
+        std::printf("wp_color_manager_v1=%s parametric=%d perceptual=%d BT.2020=%d PQ=%d sRGB=%d XR30-SHM=%d\n",
+                    colorDone ? "1" : "unavailable", parametric, perceptual, bt2020, pqNamed,
                     srgbPrimaries && srgbNamed, xr30);
-        if (!colorDone || !parametric || !relative || !bt2020 || !pqNamed
+        if (!colorDone || !parametric || !perceptual || !bt2020 || !pqNamed
             || (!options.pqOnly && !(srgbPrimaries && srgbNamed))) {
             std::fprintf(stderr, "Required color-management capabilities are missing. No untagged HDR buffers were sent.\n");
             return false;
@@ -388,10 +388,10 @@ struct Probe {
     void attach()
     {
         wp_color_management_surface_v1_set_image_description(
-                colorSurface, hdr.object, WP_COLOR_MANAGER_V1_RENDER_INTENT_RELATIVE);
+                colorSurface, hdr.object, WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
         if (sdrSurface) {
             wp_color_management_surface_v1_set_image_description(
-                    sdrColor, sdr.object, WP_COLOR_MANAGER_V1_RENDER_INTENT_RELATIVE);
+                    sdrColor, sdr.object, WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
             wl_surface_attach(sdrSurface, sdrBuffer, 0, 0);
             wl_surface_damage(sdrSurface, 0, 0, Width, SdrHeight);
             wl_surface_commit(sdrSurface);
