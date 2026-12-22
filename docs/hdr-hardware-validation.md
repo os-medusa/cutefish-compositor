@@ -35,6 +35,24 @@ monitor's OSD is not a substitute for proving the full display path.
 
 ## Reference signal
 
+On the test compositor's Wayland socket, run the bundled probe from the
+source tree:
+
+```sh
+tests/hdr-probe/run.sh --self-test
+tests/hdr-probe/run.sh --check
+tests/hdr-probe/run.sh
+```
+
+The default requires 10-bit XRGB2101010 shared-memory buffers. If the
+Wayland server only advertises 8-bit shared memory, explicitly use
+`tests/hdr-probe/run.sh --allow-8bit` to exercise the PQ metadata and color
+conversion path with fewer code levels. That is not a 10-bit client-buffer
+test; record output scanout and link bit depths separately. The probe's
+first row is 0, 0.1, 1, 10, 80, 203, 400 and 1000 cd/m². It also shows
+near-black and broader PQ ramps, BT.2020 color patches, and a separate SDR
+reference window. Use `--pq-only` to hide that reference window.
+
 Prefer a purpose-built native Wayland pattern client to a video player for
 the first test, to avoid player conversion and metadata ambiguity. Use an
 opaque 10-bit RGB surface (e.g. XRGB2101010 if the compositor offers it) and
@@ -59,6 +77,7 @@ limited-range video codes into the RGB surface.
 | 0.1 | 64 |
 | 1 | 153 |
 | 10 | 307 |
+| 80 | 497 |
 | 100 | 520 |
 | 203 | 594 |
 | 400 | 668 |
@@ -70,7 +89,7 @@ panel's measured or advertised peak when judging luminance. Highlight
 roll-off near or above that peak, display black level, HDR picture settings
 and panel calibration affect absolute results. On a capable set, black
 should not turn gray, midtones should not become washed out, and 400 cd/m²
-should be visibly brighter than 100 cd/m². Use a meter for an absolute
+should be visibly brighter than the 80 or 100 cd/m² reference. Use a meter for an absolute
 luminance claim. Include a smooth ramp with adjacent 10-bit increments for
 visual banding checks, but do not use the ramp alone as proof of link bpc.
 
