@@ -450,16 +450,22 @@ void Surface::commit()
     m_lastCommitAttachedBuffer = request->attachedBuffer;
     m_lastCommitBufferSupportsExplicitSync = request->explicitSyncBuffer;
 
+    bool acquireWaitFailed = false;
     if (request->buffer) {
         if (state.acquireTimeline) {
-            ScopedFd signalled = state.acquireTimeline->signalEventFd(state.acquirePoint);
-            // The kernel cannot wait for a point it has no fence for yet.
-            if (!signalled.isValid())
+            auto wait = state.acquireTimeline->signalEventFd(state.acquirePoint);
+            if (wait.isValid()) {
+                request->addFence(std::move(wait));
+            } else {
+                // Export can only work for a point which already has a fence.
                 state.acquireFence = state.acquireTimeline->exportFence(state.acquirePoint);
-            request->addFence(std::move(signalled));
+                acquireWaitFailed = !state.acquireFence.isValid();
+            }
         }
         if (state.acquireFence.isValid()) {
-            request->addFence(ScopedFd(state.acquireFence.duplicate().release()));
+            auto wait = state.acquireFence.duplicate();
+            acquireWaitFailed |= !wait.isValid();
+            request->addFence(ScopedFd(wait.release()));
         } else if (!state.acquireTimeline) {
             for (render::SyncFence &fence : request->buffer->implicitFences())
                 request->addFence(ScopedFd(fence.release()));
@@ -474,6 +480,13 @@ void Surface::commit()
             request->roleState.emplace_back(observer, std::move(install));
         if (!*alive)
             return;
+    }
+
+    if (acquireWaitFailed) {
+        // An unavailable wait is not a signalled fence. Discard this attachment
+        // without sampling it; the request still completes its release.
+        CF_WARNING(cfCompositor) << "Discarding buffer commit: cannot wait for acquire fence";
+        return;
     }
 
     if ((s_heldCommits == 0 || !rootSurface()->oldestHeldCommit()) && request->isReady()) {

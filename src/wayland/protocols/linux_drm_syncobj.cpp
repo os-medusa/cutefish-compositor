@@ -358,9 +358,12 @@ wl_global* createLinuxDrmSyncobjGlobal(wl_display* display, int drmFd)
     if (!display || drmFd < 0)
         return nullptr;
 
-    // A device that cannot make a timeline cannot serve this protocol at all.
-    if (!render::DrmSyncobj::create(drmFd)) {
-        CF_INFO(cfWayland) << "DRM syncobj timelines are unavailable; no explicit sync";
+    // Creating a syncobj is not enough: we need to wait even on a timeline
+    // point that has no fence yet, and be able to signal a release.
+    auto probe = render::DrmSyncobj::create(drmFd);
+    const auto event = probe ? probe->signalEventFd(1) : ScopedFd();
+    if (!event.isValid() || !probe->signal(1, render::SyncFence())) {
+        CF_INFO(cfWayland) << "DRM syncobj timeline waits or signals are unavailable";
         return nullptr;
     }
 
