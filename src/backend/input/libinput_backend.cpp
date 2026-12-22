@@ -298,15 +298,33 @@ void LibinputBackend::addPointingDevice(libinput_device *device)
     }
 }
 
+void LibinputBackend::releaseDeviceButton(uint32_t code, input::Timestamp timestamp)
+{
+    const auto holders = m_buttonHolders.find(code);
+    if (holders != m_buttonHolders.end() && --holders->second == 0) {
+        m_buttonHolders.erase(holders);
+        m_inputManager->onPointerButton(timestamp, code, false);
+    } else {
+        m_inputManager->userActivity();
+    }
+}
+
 void LibinputBackend::removePointingDevice(libinput_device *device)
 {
+    for (auto it = m_deviceButtons.begin(); it != m_deviceButtons.end();) {
+        if (it->first.first == device) {
+            const uint32_t code = it->second;
+            it = m_deviceButtons.erase(it);
+            releaseDeviceButton(code, std::chrono::steady_clock::now());
+        } else {
+            ++it;
+        }
+    }
     if (m_mice.erase(device)) {
         libinput_device_unref(device);
         m_mouseSettings.setAvailable(!m_mice.empty());
     }
     m_touchpadContacts.erase(device);
-    std::erase_if(m_touchpadButtons,
-                  [device](const auto &entry) { return entry.first.first == device; });
     if (m_touchpads.erase(device)) {
         libinput_device_unref(device);
         m_touchpadSettings.setAvailable(!m_touchpads.empty());
@@ -415,19 +433,9 @@ void LibinputBackend::applyTouchpadSettings(libinput_device *device)
               "pointer speed");
 }
 
-uint32_t LibinputBackend::touchpadButton(libinput_device *device, uint32_t button, bool pressed,
-                                         input::Timestamp time)
+uint32_t LibinputBackend::touchpadButton(libinput_device *device, uint32_t button,
+                                        input::Timestamp time)
 {
-    const auto key = std::make_pair(device, button);
-    if (!pressed) {
-        const auto sent = m_touchpadButtons.find(key);
-        if (sent == m_touchpadButtons.end())
-            return button;
-        const uint32_t result = sent->second;
-        m_touchpadButtons.erase(sent);
-        return result;
-    }
-
     const auto contacts = m_touchpadContacts.find(device);
     if (button != BTN_LEFT || contacts == m_touchpadContacts.end()
         || libinput_device_config_click_get_method(device)
@@ -439,7 +447,6 @@ uint32_t LibinputBackend::touchpadButton(libinput_device *device, uint32_t butto
         || !input::isTwoFingerClick(fingers[0], fingers[1], time,
                                      contacts->second->size()))
         return button;
-    m_touchpadButtons[key] = BTN_RIGHT;
     return BTN_RIGHT;
 }
 
@@ -530,10 +537,16 @@ void LibinputBackend::processEvent(libinput_event *event)
     case LIBINPUT_EVENT_KEYBOARD_KEY: {
         libinput_event_keyboard *keyEvent = libinput_event_get_keyboard_event(event);
         const auto layout = m_keyboardLayouts.find(libinput_event_get_device(event));
+        const bool pressed = libinput_event_keyboard_get_key_state(keyEvent) == LIBINPUT_KEY_STATE_PRESSED;
+        const uint32_t holders = libinput_event_keyboard_get_seat_key_count(keyEvent);
+        // Only the first press or last release changes the logical seat.
+        if (holders != (pressed ? 1u : 0u)) {
+            m_inputManager->userActivity();
+            break;
+        }
         m_inputManager->onKey(timestampFromUsec(libinput_event_keyboard_get_time_usec(keyEvent)),
                               libinput_event_keyboard_get_key(keyEvent),
-                              libinput_event_keyboard_get_key_state(keyEvent)
-                                      == LIBINPUT_KEY_STATE_PRESSED,
+                              pressed,
                               layout == m_keyboardLayouts.end()
                                       ? input::KeyboardModifierLayout::Pc
                                       : layout->second);
@@ -601,11 +614,22 @@ void LibinputBackend::processEvent(libinput_event *event)
         const auto timestamp = timestampFromUsec(libinput_event_pointer_get_time_usec(button));
         const bool pressed =
                 libinput_event_pointer_get_button_state(button) == LIBINPUT_BUTTON_STATE_PRESSED;
-        m_inputManager->onPointerButton(
-                timestamp,
-                touchpadButton(libinput_event_get_device(event),
-                               libinput_event_pointer_get_button(button), pressed, timestamp),
-                pressed);
+        const auto source = std::make_pair(libinput_event_get_device(event),
+                                           libinput_event_pointer_get_button(button));
+        if (pressed) {
+            const uint32_t code = touchpadButton(source.first, source.second, timestamp);
+            const auto [entry, newPress] = m_deviceButtons.emplace(source, code);
+            if (newPress && ++m_buttonHolders[code] == 1)
+                m_inputManager->onPointerButton(timestamp, code, true);
+            else
+                m_inputManager->userActivity();
+        } else if (const auto entry = m_deviceButtons.find(source); entry != m_deviceButtons.end()) {
+            const uint32_t code = entry->second;
+            m_deviceButtons.erase(entry);
+            releaseDeviceButton(code, timestamp);
+        } else {
+            m_inputManager->userActivity();
+        }
         break;
     }
     case LIBINPUT_EVENT_POINTER_SCROLL_WHEEL: {

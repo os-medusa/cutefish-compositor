@@ -56,11 +56,12 @@ private:
     void processEvent(libinput_event *event);
     void addPointingDevice(libinput_device *device);
     void removePointingDevice(libinput_device *device);
+    void releaseDeviceButton(uint32_t code, input::Timestamp timestamp);
     void applyMouseSettings(libinput_device *device);
     void applyTouchpadSettings(libinput_device *device);
     // A press libinput's clickfinger counted as one finger may be two by
     // isTwoFingerClick.
-    uint32_t touchpadButton(libinput_device *device, uint32_t button, bool pressed,
+    uint32_t touchpadButton(libinput_device *device, uint32_t button,
                             input::Timestamp time);
     void addTouchscreen(libinput_device *device);
     void removeTouchscreen(libinput_device *device);
@@ -90,8 +91,9 @@ private:
     std::set<libinput_device *> m_touchpads;
     std::set<libinput_device *> m_touchscreens;
     std::map<libinput_device *, std::unique_ptr<TouchpadContacts>> m_touchpadContacts;
-    // Touchpad presses sent as another button, so their releases follow.
-    std::map<std::pair<libinput_device *, uint32_t>, uint32_t> m_touchpadButtons;
+    // Each physical press remembers the button selected by touchpad policy.
+    std::map<std::pair<libinput_device *, uint32_t>, uint32_t> m_deviceButtons;
+    std::map<uint32_t, unsigned> m_buttonHolders;
     std::map<libinput_device *, input::KeyboardModifierLayout> m_keyboardLayouts;
     uint32_t m_leds = 0;
 };
