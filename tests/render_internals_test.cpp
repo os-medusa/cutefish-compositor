@@ -19,6 +19,8 @@
 #include "loop_test_util.h"
 #include "pixel_test_util.h"
 #include "render/gl_program.h"
+#include "render/gl_hdr_color.h"
+#include "render/hdr_color.h"
 #include "render/gl_texture.h"
 #include "base/region.h"
 #include "base/strings.h"
@@ -62,6 +64,138 @@ protected:
     std::unique_ptr<EglRenderer> renderer;
     std::unique_ptr<EglRenderTarget> target;
 };
+
+TEST(HdrColorTest, PqMatchesReferenceLuminanceValues)
+{
+    EXPECT_DOUBLE_EQ(hdr::pqToNits(0.0), 0.0);
+    EXPECT_NEAR(hdr::pqToNits(0.5), 92.2457, 0.001);
+    EXPECT_NEAR(hdr::pqToNits(0.751827096), 1000.0, 0.001);
+    EXPECT_NEAR(hdr::pqToNits(1.0), 10000.0, 0.001);
+    EXPECT_NEAR(hdr::nitsToPq(100.0), 0.508078422, 0.000000001);
+    EXPECT_NEAR(hdr::nitsToPq(203.0), 0.580688881, 0.000001);
+}
+
+TEST(HdrColorTest, PrimariesAndPremultipliedAlphaAreLinearLight)
+{
+    const auto primary = hdr::toWorking({1.0, 0.0, 0.0, 1.0}, {}, OutputColorMode::HdrPq, 203);
+    EXPECT_NEAR(primary[0], 2.03 * 0.6274038959, 1e-9);
+    EXPECT_NEAR(primary[1], 2.03 * 0.0690972894, 1e-9);
+    EXPECT_NEAR(primary[2], 2.03 * 0.0163914389, 1e-9);
+
+    // Encoded premultiplied white at 50% opacity on black is half the white's
+    // *light*, not the luminance of sRGB code 0.5.
+    const auto halfWhite = hdr::toWorking({0.5, 0.5, 0.5, 0.5}, {}, OutputColorMode::HdrPq, 203);
+    const auto overBlack = hdr::sourceOver(halfWhite, {0, 0, 0, 1});
+    const auto pq = hdr::resolve(overBlack, OutputColorMode::HdrPq, 1000, 203);
+    EXPECT_NEAR(hdr::pqToNits(pq[0]), 101.5, 0.0001);
+    EXPECT_EQ(pq[3], 1.0);
+    const auto transparent = hdr::toWorking({1, 1, 1, 0}, {}, OutputColorMode::Sdr, 100);
+    EXPECT_EQ(transparent, hdr::Rgba());
+}
+
+TEST(HdrColorTest, ToneMapPreservesSdrWhiteAndCompressesHdrHighlights)
+{
+    const auto white = hdr::toWorking({1, 1, 1, 1}, {}, OutputColorMode::Sdr, 203);
+    const auto encodedWhite = hdr::resolve(white, OutputColorMode::Sdr, 100, 203);
+    EXPECT_NEAR(encodedWhite[0], 1.0, 1e-8);
+
+    const auto pqGray = [](double nits) {
+        const double code = hdr::nitsToPq(nits);
+        return hdr::toWorking({code, code, code, 1}, {ColorPrimaries::Bt2020, ColorTransfer::Pq},
+                              OutputColorMode::Sdr, 203);
+    };
+    EXPECT_NEAR(pqGray(50.0)[0], 0.5, 1e-8);
+    EXPECT_NEAR(pqGray(75.0)[0], 0.75, 1e-8);
+    EXPECT_LT(pqGray(100.0)[0], pqGray(1000.0)[0]);
+    EXPECT_LT(pqGray(1000.0)[0], pqGray(4000.0)[0]);
+    EXPECT_LT(pqGray(4000.0)[0], 1.0);
+    const auto saturated = hdr::fitGamut({1.66, -0.124, -0.018}, hdr::kSrgbLuma, 1.0);
+    EXPECT_NEAR(hdr::dot(saturated, hdr::kSrgbLuma),
+                hdr::dot({1.66, -0.124, -0.018}, hdr::kSrgbLuma), 1e-8);
+}
+
+TEST_F(RenderInternals, ManagedCaptureDecodesAndBlendsThenReturnsSrgb)
+{
+    if (!renderer->supportsManagedColor())
+        GTEST_SKIP() << "No half-float color target and managed shader support";
+    OutputRenderContext context = renderer->outputContext();
+    context.hasHdrContent = true;
+    renderer->setOutputContext(context);
+
+    const uint8_t halfWhite[] = {128, 128, 128, 128};
+    auto texture = renderer->createTexture({1, 1}, halfWhite);
+    ASSERT_TRUE(texture);
+    const auto result = renderer->captureImage(context, {32, 32}, [&] {
+        renderer->clear({0, 0, 0, 1});
+        renderer->drawTexture(texture.get(), context.logicalViewport);
+    });
+    ASSERT_FALSE(result.isNull());
+    const uint32_t pixel = result.pixel(16, 16);
+    const int channel = int((pixel >> 16) & 255u);
+    EXPECT_NEAR(channel, 188, 1); // sRGB of roughly 0.5 linear light.
+    EXPECT_EQ(pixel >> 24, 255u);
+
+    const uint8_t pq[] = {192, 192, 192, 255};
+    texture = renderer->createTexture({1, 1}, pq);
+    ASSERT_TRUE(texture);
+    const auto toneMapped = renderer->captureImage(context, {32, 32}, [&] {
+        renderer->setSourceColorDescription({ColorPrimaries::Bt2020, ColorTransfer::Pq});
+        renderer->drawTexture(texture.get(), context.logicalViewport);
+    });
+    ASSERT_FALSE(toneMapped.isNull());
+    EXPECT_GE(int((uint32_t(toneMapped.pixel(16, 16)) >> 16) & 255u), 250);
+    EXPECT_EQ(renderer->sourceColorDescription(), ColorDescription());
+}
+
+TEST_F(RenderInternals, ManagedResolvePreservesPqCodesInRgb10)
+{
+    if (!renderer->supportsManagedColor())
+        GTEST_SKIP() << "No half-float color target and managed shader support";
+    OutputRenderContext context = renderer->outputContext();
+    context.hasHdrContent = true;
+    renderer->setOutputContext(context);
+    renderer->clear({0, 0, 0, 1});
+    renderer->fillRect(context.logicalViewport, {1, 1, 1, 0.5f});
+
+    // Exercise the exact output resolve without a physical 10-bit connector.
+    GLint previous = 0;
+    glGetIntegerv(GL_FRAMEBUFFER_BINDING, &previous);
+    struct Destination {
+        GLint previous;
+        GLuint texture = 0;
+        GLuint framebuffer = 0;
+        ~Destination()
+        {
+            glBindFramebuffer(GL_FRAMEBUFFER, previous);
+            glDeleteFramebuffers(1, &framebuffer);
+            glDeleteTextures(1, &texture);
+        }
+    } destination {previous};
+    glGenTextures(1, &destination.texture);
+    glBindTexture(GL_TEXTURE_2D, destination.texture);
+    glTexStorage2D(GL_TEXTURE_2D, 1, GL_RGB10_A2, 32, 32);
+    glGenFramebuffers(1, &destination.framebuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER, destination.framebuffer);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, destination.texture, 0);
+    ASSERT_EQ(GL_FRAMEBUFFER_COMPLETE, glCheckFramebufferStatus(GL_FRAMEBUFFER));
+
+    context.colorMode = OutputColorMode::HdrPq;
+    context.referenceWhite = 100;
+    ASSERT_TRUE(resolveWorkingColor(EglRendererTestAccess::colorResolveProgram(*renderer),
+                                    EglRendererTestAccess::workingTexture(*renderer), {32, 32}, context));
+    GLint format = 0, type = 0;
+    glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_FORMAT, &format);
+    glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_TYPE, &type);
+    if (format != GL_RGBA || type != GL_UNSIGNED_INT_2_10_10_10_REV)
+        GTEST_SKIP() << "Driver does not expose packed 10-bit readback for this FBO";
+    uint32_t pixel = 0;
+    glReadPixels(16, 16, 1, 1, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, &pixel);
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    const double code = 1023.0 * hdr::nitsToPq(50.0);
+    EXPECT_NEAR(double(pixel & 1023u), code, 1.5);
+    EXPECT_NEAR(double((pixel >> 10) & 1023u), code, 1.5);
+    EXPECT_NEAR(double((pixel >> 20) & 1023u), code, 1.5);
+}
 
 // Textures named 0 delete nothing, so the list is checked without a GPU.
 TEST(GlTextureUsageTest, CountsTheLiveTexturesBySizeOwnerAndKind)

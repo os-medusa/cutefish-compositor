@@ -50,6 +50,16 @@ public:
                        : nullptr;
     }
 
+    static GLuint workingTexture(const EglRenderer &renderer)
+    {
+        return renderer.m_workingTexture;
+    }
+
+    static const GlProgram &colorResolveProgram(const EglRenderer &renderer)
+    {
+        return renderer.m_colorResolveProgram;
+    }
+
     static bool hasPrograms(const EglRenderer &renderer)
     {
         return renderer.m_colorProgram && renderer.m_textureProgram && renderer.m_backdrop;
