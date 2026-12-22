@@ -442,6 +442,23 @@ TEST_F(DisplayRuntimeTest, PersistenceFailureCompletesOnlyAfterRuntimeRollback)
     expectPublished();
 }
 
+TEST_F(DisplayRuntimeTest, ExperimentalHdrDoesNotActivateOnANestedOutput)
+{
+    runtime->setExperimentalHdrEnabled(true);
+    const display::DisplayId id(first.displayId);
+    const auto before = runtime->getHdrState(id);
+    EXPECT_FALSE(before.supported);
+    EXPECT_FALSE(before.active);
+    EXPECT_FALSE(before.requested);
+
+    const auto result = runtime->setHdrEnabled(id, true);
+    EXPECT_FALSE(result.accepted);
+    EXPECT_EQ(result.state.status, display::HdrStatus::Unsupported);
+    EXPECT_FALSE(result.state.requested);
+    EXPECT_FALSE(result.state.active);
+    EXPECT_TRUE(manager.applied());
+}
+
 TEST_F(DisplayRuntimeTest, TemporaryPowerPreservesDisabledOutputsAndSavedModeIntent)
 {
     auto candidate = request(1);

@@ -333,6 +333,142 @@ void DisplayRuntime::replaceOutputs(std::vector<compositor::Output *> models)
     bindFrames();
 }
 
+backend::DrmOutput *DisplayRuntime::nativeOutput(const DisplayId &id) const
+{
+    if (!backend)
+        return nullptr;
+    const auto outputs = backend->allOutputs();
+    for (size_t i = 0; i < outputs.size() && i < outputModels.size(); ++i)
+        if (outputModels[i]->displayId == id.value())
+            return outputs[i];
+    return nullptr;
+}
+
+std::vector<DisplayId> DisplayRuntime::activeHdrOutputs() const
+{
+    std::vector<DisplayId> result;
+    if (!backend)
+        return result;
+    const auto outputs = backend->allOutputs();
+    for (size_t i = 0; i < outputs.size() && i < outputModels.size(); ++i)
+        if (outputs[i]->hdrActive())
+            result.emplace_back(outputModels[i]->displayId);
+    return result;
+}
+
+void DisplayRuntime::rememberHdrReversions(const std::vector<DisplayId> &outputs,
+                                            const char *reason)
+{
+    for (const auto &id : outputs) {
+        auto *output = nativeOutput(id);
+        if (!output || output->hdrActive())
+            continue;
+        hdrNotes.insert_or_assign(id, HdrNote {HdrStatus::Reverted, reason});
+        output->setColorTransform(colorTransform);
+    }
+}
+
+std::string DisplayRuntime::hdrEnableBlocker(const DisplayId &id,
+                                               const backend::DrmOutput *output) const
+{
+    if (!experimentalHdrEnabled)
+        return "Start a session with CUTEFISH_EXPERIMENTAL_HDR=1 and a managed-color renderer";
+    const auto &applied = displayManager.applied();
+    if (!backend || !output || !applied)
+        return "A committed native display configuration is required";
+    if (backend->allOutputs().size() != 1 || applied->logicalDisplays.size() != 1
+        || applied->logicalDisplays.front().destinations.size() != 1
+        || !applied->logicalDisplays.front().hasDestination(id))
+        return "Experimental HDR requires one connected native display with mirroring off";
+    if (secureScanout || isStartupCoverShowing())
+        return "Unlock the desktop and wait for startup to finish before enabling HDR";
+    if (!output->isEnabled() || output->isBlanked() || isPoweredOff(id))
+        return "Wake the display before enabling HDR";
+    if (!colorTransform.isIdentity())
+        return "Turn off Night Light before enabling HDR";
+    return {};
+}
+
+HdrOutputState DisplayRuntime::getHdrState(const DisplayId &id) const
+{
+    HdrOutputState state;
+    auto *output = nativeOutput(id);
+    state.supported = output && output->supportsHdr();
+    state.active = output && output->hdrActive() && displayManager.applied().has_value();
+    state.requested = state.active;
+    if (const auto note = hdrNotes.find(id); note != hdrNotes.end()) {
+        state.status = note->second.status;
+        state.detail = note->second.detail;
+    } else if (state.active) {
+        state.status = HdrStatus::Active;
+        state.detail = "PQ/BT.2020 signaling and a 10-bit scanout framebuffer committed";
+    } else if (state.supported) {
+        state.status = HdrStatus::Off;
+        state.detail = hdrEnableBlocker(id, output);
+    } else {
+        state.detail = output ? "No verified HDR10 connector, plane, and renderer combination"
+                              : "HDR is unavailable on this backend";
+    }
+    return state;
+}
+
+HdrRequestResult DisplayRuntime::setHdrEnabled(const DisplayId &id, bool enabled)
+{
+    auto state = getHdrState(id);
+    auto *output = nativeOutput(id);
+    if (!output)
+        return {false, state};
+    if (output->hdrActive() == enabled) {
+        if (!enabled) {
+            hdrNotes.erase(id);
+            state = getHdrState(id);
+        }
+        return {true, state};
+    }
+    if (enabled) {
+        if (!state.supported)
+            return {false, state};
+        const auto blocker = hdrEnableBlocker(id, output);
+        if (!blocker.empty()) {
+            state.detail = blocker;
+            return {false, state};
+        }
+    }
+    return changeHdr(id, *output, enabled);
+}
+
+HdrRequestResult DisplayRuntime::changeHdr(const DisplayId &id, backend::DrmOutput &output,
+                                             bool enabled)
+{
+    // The backend tests the new framebuffer format and connector metadata together and only
+    // reports the new transport as active after the real commit succeeds.
+    backend::DrmCommitStatus status;
+    std::string diagnostic;
+    if (!backend::DrmOutput::configure(
+                {{&output, output.mode(), output.isEnabled(), output.isBlanked(), enabled}},
+                false, &status, &diagnostic)) {
+        const bool uncertain = status == backend::DrmCommitStatus::RollbackFailed;
+        const bool reverted = enabled && !output.hdrActive() && !uncertain;
+        if (diagnostic.empty())
+            diagnostic = "The HDR output mode could not be committed";
+        if (uncertain) {
+            requireNativeRecovery();
+            diagnostic += "; native display recovery was requested";
+        } else if (reverted) {
+            diagnostic += "; the display stayed in SDR";
+        }
+        hdrNotes.insert_or_assign(id, HdrNote {reverted ? HdrStatus::Reverted : HdrStatus::Failed,
+                                               std::move(diagnostic)});
+        return {false, getHdrState(id)};
+    }
+    hdrNotes.erase(id);
+    if (!enabled)
+        output.setColorTransform(colorTransform);
+    updateOutputColorModes();
+    updateCursorTargets();
+    return {output.hdrActive() == enabled, getHdrState(id)};
+}
+
 std::optional<HardwareSnapshot> DisplayRuntime::reprobe()
 {
     if (!backend)
@@ -341,6 +477,7 @@ std::optional<HardwareSnapshot> DisplayRuntime::reprobe()
     if (cursorRouter)
         cursorRouter->setTargets({});
     const auto previous = backend->allOutputs();
+    const auto hdrBeforeReprobe = activeHdrOutputs();
     if (!backend->reprobe()) {
         // A failure before touching the routes leaves the last layout in use;
         // if some routes did change (e.g. a device disappeared), unpublish it.
@@ -364,12 +501,14 @@ std::optional<HardwareSnapshot> DisplayRuntime::reprobe()
                                    displayManager.hardware()->topologyGeneration + 1, identity);
     replaceOutputs(models);
     ownedModels = std::move(replacement);
+    rememberHdrReversions(hdrBeforeReprobe, "HDR was cleared by a display reprobe");
     // A display that went away takes its power state along, or every later
     // input event would try to power it on.
     std::set<DisplayId> present;
     for (const auto &display : hardware.displays)
         present.insert(display.sessionId);
     std::erase_if(powerStates, [&](const auto &entry) { return !present.contains(entry.first); });
+    std::erase_if(hdrNotes, [&](const auto &entry) { return !present.contains(entry.first); });
     std::erase_if(wakeOnInput, [&](const auto &id) { return !present.contains(id); });
     return hardware;
 }
@@ -383,6 +522,13 @@ void DisplayRuntime::setSecureScanout(bool secure)
         return;
     for (const auto &output : backend->allOutputs())
         output->setSecureScanout(secure);
+    if (secure) {
+        for (const auto &id : activeHdrOutputs()) {
+            if (changeHdr(id, *nativeOutput(id), false).accepted)
+                hdrNotes.insert_or_assign(id, HdrNote {HdrStatus::Reverted,
+                                                       "HDR was cleared when the session locked"});
+        }
+    }
 }
 
 void DisplayRuntime::withdrawSecurePresentation()
@@ -398,8 +544,10 @@ void DisplayRuntime::setColorTransform(const render::ColorTransform &transform)
     colorTransform = transform;
     if (!backend)
         return;
-    for (const auto &output : backend->allOutputs())
-        output->setColorTransform(transform);
+    for (const auto &output : backend->allOutputs()) {
+        if (!output->hdrActive())
+            output->setColorTransform(transform);
+    }
 }
 
 void DisplayRuntime::setScreenTransition(scene::ScreenTransitionNode *transition,
@@ -420,8 +568,10 @@ DisplayRuntime::captureOutputs(const std::function<void(render::Renderer &)> &pa
         auto *model = outputModels.at(index);
         if (model->logicalExtent.isEmpty())
             continue;
-        auto texture = outputs[index]->renderOffscreen(
-                renderContext(*model, 0), paint);
+        auto context = renderContext(*model, 0);
+        context.hasHdrContent = experimentalHdrEnabled
+                && scene.hasColorManagedContent();
+        auto texture = outputs[index]->renderOffscreen(std::move(context), paint);
         if (texture)
             frames[model->name] = std::move(texture);
     }
@@ -462,8 +612,11 @@ void DisplayRuntime::captureOutgoingFrames()
         if (quarterTurns == 0)
             continue;
         const base::Rect outgoingBounds = logicalBounds(*model);
-        auto texture = backend->allOutputs()[index]->renderOffscreen(
-                renderContext(*model, 0), paintOutgoing);
+        auto context = renderContext(*model, 0);
+        context.hasHdrContent = experimentalHdrEnabled
+                && scene.hasColorManagedContent();
+        auto texture = backend->allOutputs()[index]->renderOffscreen(std::move(context),
+                                                                     paintOutgoing);
         if (!texture)
             continue;
         // Renderer transforms turn logical content by -90 degrees per step.
@@ -619,6 +772,19 @@ void DisplayRuntime::bindFrames()
             boundOutputs.erase(output);
         }));
         auto *model = outputModels.at(index);
+        binding.subscriptions.push_back(output->hdrRenderFailed.connect([this, output, model] {
+            const DisplayId id(model->displayId);
+            if (nativeOutput(id) != output || !output->hdrActive())
+                return;
+            if (changeHdr(id, *output, false).accepted) {
+                hdrNotes.insert_or_assign(id, HdrNote {HdrStatus::Reverted,
+                                                       "HDR frame submission failed; restored SDR"});
+            } else {
+                // Commit recovery is also needed when the last valid HDR frame stayed black
+                // and a tested SDR restoration could not be presented.
+                backend->invalidateOutputsLater();
+            }
+        }));
         auto tokens = std::make_shared<std::unordered_map<uint64_t, uint64_t>>();
         output->presentationOutput = model->presentation;
         output->setDirectScanoutEnabled(true);
@@ -630,9 +796,11 @@ void DisplayRuntime::bindFrames()
         output->setCarryOverWhileSecure(carryOverWhileSecure);
         // Before its first modeset, which carries it.
         output->setColorTransform(colorTransform);
-        output->setScanoutPlanner([this, model](const base::Size &size, size_t maxOverlays) {
+        output->setScanoutPlanner([this, model, output](const base::Size &size, size_t maxOverlays) {
             const auto &applied = displayManager.applied();
-            if (!applied || applied->logicalDisplays.size() != 1
+            if (output->hdrActive()
+                || (experimentalHdrEnabled && scene.hasColorManagedContent())
+                || !applied || applied->logicalDisplays.size() != 1
                 || applied->logicalDisplays.front().destinations.size() != 1
                 || (capturePending && capturePending(model->name))
                 || !model->position.isOrigin()
@@ -650,11 +818,19 @@ void DisplayRuntime::bindFrames()
                     || compositor.awaitsFrame(base::Rect(model->position, model->logicalSize()))
                     || (capturePending && capturePending(model->name));
         });
-        output->setPrepareCallback([this, model, tokens](render::Renderer &renderer,
-                                                         uint64_t generation) {
+        output->setPrepareCallback([this, model, output, tokens](render::Renderer &renderer,
+                                                                 uint64_t generation) {
             const auto token = ++nextFrameToken;
             tokens->insert_or_assign(generation, token);
-            renderer.setOutputContext(renderContext(*model, token));
+            auto context = renderContext(*model, token);
+            // Animations can sample tagged surfaces outside their original viewport.
+            context.hasHdrContent = experimentalHdrEnabled && scene.hasColorManagedContent();
+            if (output->hdrActive()) {
+                context.colorMode = render::OutputColorMode::HdrPq;
+                context.peakLuminance = output->hdrPeakLuminance();
+                context.referenceWhite = output->hdrReferenceWhite();
+            }
+            renderer.setOutputContext(std::move(context));
             compositor.updateTextures(renderer);
             compositor.frameSubmittedForOutput(base::Rect(model->position, model->logicalSize()),
                                                token);
@@ -919,8 +1095,10 @@ ConfigurationResult DisplayRuntime::configureExact(const DisplayConfiguration &c
     if (!result.succeeded)
         return cutefish::display::ConfigurationResult {false, false, result.error, std::nullopt};
     if (backend) {
+        const auto hdrBefore = activeHdrOutputs();
         std::vector<cutefish::backend::DrmOutput::Configuration> changes;
-        bool changed = false;
+        // A regular layout apply uses verified SDR, including a same-mode change.
+        bool changed = !hdrBefore.empty();
         for (size_t index = 0; index < backend->allOutputs().size(); ++index) {
             auto *output = backend->allOutputs()[index];
             const cutefish::display::DisplayId id(outputModels.at(index)->displayId);
@@ -991,6 +1169,8 @@ ConfigurationResult DisplayRuntime::configureExact(const DisplayConfiguration &c
                      diagnostic, affected},
                     std::nullopt};
         }
+        if (mode != NativeDisplayDelegate::ConfigureMode::TestOnly)
+            rememberHdrReversions(hdrBefore, "HDR was cleared by a display configuration change");
     }
     return cutefish::display::ConfigurationResult {true, false, {}, std::nullopt};
 }
@@ -1035,6 +1215,7 @@ ConfigurationResult DisplayRuntime::setPower(const std::vector<DisplayId> &displ
         && lockRequested)
         lockRequested();
     if (backend) {
+        const auto hdrBefore = activeHdrOutputs();
         std::vector<backend::DrmOutput::Configuration> changes;
         for (size_t index = 0; index < backend->allOutputs().size(); ++index) {
             const DisplayId id(outputModels.at(index)->displayId);
@@ -1085,6 +1266,11 @@ ConfigurationResult DisplayRuntime::setPower(const std::vector<DisplayId> &displ
                      {}},
                     std::nullopt};
         }
+        rememberHdrReversions(hdrBefore, "HDR was cleared by a display power change");
+        if (!hdrBefore.empty()) {
+            updateOutputColorModes();
+            updateCursorTargets();
+        }
     }
     for (const auto &physical : displayManager.applied()->physicalDisplays) {
         if (!displays.empty() && std::ranges::find(displays, physical.sessionId) == displays.end())
@@ -1122,8 +1308,63 @@ void DisplayRuntime::requireNativeRecovery()
         backend->invalidateOutputsLater();
 }
 
+void DisplayRuntime::updateOutputColorModes()
+{
+    if (!backend)
+        return;
+    const auto outputs = backend->allOutputs();
+    for (size_t index = 0; index < outputModels.size() && index < outputs.size(); ++index) {
+        auto *model = outputModels[index];
+        const auto color = displayManager.applied() && outputs[index]->hdrActive()
+                ? render::ColorDescription {render::ColorPrimaries::Bt2020,
+                                            render::ColorTransfer::Pq}
+                : render::ColorDescription {};
+        if (model->colorDescription == color)
+            continue;
+        model->colorDescription = color;
+        if (index < outputGlobals.size())
+            wayland::updateOutputGlobal(outputGlobals[index], model);
+    }
+}
+
+void DisplayRuntime::updateCursorTargets()
+{
+    if (!cursorRouter || !backend || !displayManager.applied())
+        return;
+    const auto &models = outputModels;
+    std::vector<cutefish::cursor::OutputCursorRouter::Target> targets;
+    for (int index = 0; index < models.size() && index < int(backend->allOutputs().size());
+         ++index) {
+        const cutefish::display::DisplayId destination(models.at(index)->displayId);
+        const cutefish::display::LogicalDisplay *logical = nullptr;
+        for (const auto &candidate : displayManager.applied()->logicalDisplays) {
+            if (candidate.hasDestination(destination)) {
+                logical = &candidate;
+                break;
+            }
+        }
+        if (!logical)
+            continue;
+        targets.push_back({logical->bounds, backend->allOutputs()[index],
+                           displayManager.mappingFor(destination)->transform()});
+    }
+    cursorRouter->setTargets(std::move(targets));
+    const auto *primary = displayManager.primaryDisplay();
+    bool uniform = primary != nullptr && activeHdrOutputs().empty();
+    for (const auto &logical : displayManager.applied()->logicalDisplays) {
+        uniform &= primary && logical.scale == primary->scale
+                && logical.rotation == cutefish::display::DisplayRotation::Normal
+                && logical.destinations.size() == 1;
+    }
+    cursor.setSink(uniform ? cursorRouter : nullptr);
+    if (primary)
+        cursor.setScale(primary->scale.value());
+    cursor.onCursorPositionChanged();
+}
+
 void DisplayRuntime::publish()
 {
+    updateOutputColorModes();
     if (!displayManager.applied()) {
         // Unpublished, not gone: the wl_output globals stay announced until a
         // reprobe finds them missing.
@@ -1230,36 +1471,7 @@ void DisplayRuntime::publish()
         screenTransition->setGeometry(rotating.isEmpty() ? desktop : rotating);
     if (startupCover)
         startupCover->setGeometry(carried.isEmpty() ? desktop : carried);
-    if (cursorRouter && backend) {
-        std::vector<cutefish::cursor::OutputCursorRouter::Target> targets;
-        for (int index = 0; index < models.size() && index < int(backend->allOutputs().size());
-             ++index) {
-            const cutefish::display::DisplayId destination(models.at(index)->displayId);
-            const cutefish::display::LogicalDisplay *logical = nullptr;
-            for (const auto &candidate : displayManager.applied()->logicalDisplays) {
-                if (candidate.hasDestination(destination)) {
-                    logical = &candidate;
-                    break;
-                }
-            }
-            if (!logical)
-                continue;
-            targets.push_back({logical->bounds, backend->allOutputs()[index],
-                               displayManager.mappingFor(destination)->transform()});
-        }
-        cursorRouter->setTargets(std::move(targets));
-        const auto *primary = displayManager.primaryDisplay();
-        bool uniform = primary != nullptr;
-        for (const auto &logical : displayManager.applied()->logicalDisplays) {
-            uniform &= primary && logical.scale == primary->scale
-                    && logical.rotation == cutefish::display::DisplayRotation::Normal
-                    && logical.destinations.size() == 1;
-        }
-        cursor.setSink(uniform ? cursorRouter : nullptr);
-        if (primary)
-            cursor.setScale(primary->scale.value());
-        cursor.onCursorPositionChanged();
-    }
+    updateCursorTargets();
     updatingOutput = false;
     for (auto *global : outputGlobals)
         cutefish::wayland::updateOutputMembership(global);
