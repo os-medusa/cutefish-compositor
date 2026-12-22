@@ -58,6 +58,12 @@ public:
     // Must be called before an output destroys its target.
     void releaseTarget(EglRenderTarget *target);
 
+    // Probes and creates the real compositor programs and FP16 working target.
+    bool supportsManagedColor();
+    // Also verifies the specific target is backed by a >=10-bit RGB buffer.
+    bool supportsHdrOutput(EglRenderTarget *target);
+    bool canReuseTexture(const Texture *texture) const override;
+
     void setOutputContext(OutputRenderContext context) override;
     bool beginFrame(RenderTarget *target) override;
     bool endFrame() override;
@@ -166,6 +172,9 @@ private:
     bool initPrograms(const char *fragmentOverride = nullptr,
                       const char *externalOverride = nullptr,
                       const char *backdropOverride = nullptr);
+    bool initializeManagedColor();
+    bool ensureWorkingFramebuffer(const base::Size &size);
+    void releaseWorkingFramebuffer();
     bool makeCurrent(EglRenderTarget *target);
     bool makeContextCurrent();
     void applyRepaint(const base::Rect &repaint);
@@ -207,6 +216,11 @@ private:
         GLint alpha = -1;
         GLint swizzle = -1;
         GLint hasAlpha = -1;
+        GLint description = -1;
+        GLint size = -1;
+        GLint white = -1;
+        GLint mapToSdr = -1;
+        GLint encodeSdr = -1;
         float lastAlpha = -1;
         float lastSwizzle = -1;
         float lastHasAlpha = -1;
@@ -221,7 +235,13 @@ private:
         GLint flags = -1;
         GLint blend = -1;
         GLint alpha = -1;
+        GLint descriptions = -1;
+        GLint sizes = -1;
+        GLint white = -1;
+        GLint mapToSdr = -1;
+        GLint encodeSdr = -1;
     };
+    void resolveCrossFadeUniforms(CrossFadeUniforms &uniforms, const GlProgram &program);
     void resolveTextureUniforms(TextureUniforms &uniforms, const GlProgram &program);
     void drawTextureMappedF(Texture *texture, const base::RectF &target, float alpha,
                             const base::AffineTransform &mapping, const base::AffineTransform &geometry = base::AffineTransform());
@@ -263,6 +283,21 @@ private:
     GlProgram m_textureProgram;
     GlProgram m_crossFadeProgram;
     GlProgram m_externalProgram;
+    GlProgram m_managedTextureProgram;
+    GlProgram m_managedCrossFadeProgram;
+    GlProgram m_managedExternalProgram;
+    GlProgram m_colorResolveProgram;
+    TextureUniforms m_managedTextureUniforms;
+    TextureUniforms m_managedExternalUniforms;
+    CrossFadeUniforms m_managedCrossFadeUniforms;
+    std::optional<bool> m_managedSupported;
+    base::Size m_workingSize;
+    unsigned int m_workingTexture = 0;
+    unsigned int m_workingFramebuffer = 0;
+    bool m_managedFrame = false;
+    bool m_frameFailed = false;
+    bool m_lastFrameManaged = false;
+    ColorTransform m_managedTint;
     // Reused by drawTextureGrid() from frame to frame.
     std::vector<float> m_gridVertices;
     std::vector<float> m_gridTexCoords;

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "render/egl_context.h"
+#include "render/color_description.h"
 #include "render/texture.h"
 #include <optional>
 #include <utility>
@@ -55,6 +56,9 @@ public:
     base::RectF contentPixels;
     bool inverted = false; // Offscreen GL render targets have a bottom-left origin.
     bool mipmapped = false;
+    // Set only for renderer-owned, absolute BT.2020 linear render textures.
+    std::optional<OutputColorMode> workingColor;
+    float workingWhite = 1.0f;
 
     uint32_t name() const { return m_name; }
 

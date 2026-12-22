@@ -115,6 +115,11 @@ public:
 
     const OutputRenderContext &outputContext() const { return m_outputContext; }
 
+    bool colorManaged() const
+    {
+        return m_outputContext.hasHdrContent || m_outputContext.colorMode == OutputColorMode::HdrPq;
+    }
+
     // A property of the submitted layer, not of a reusable texture or buffer.
     ColorDescription sourceColorDescription() const { return m_sourceColorDescription; }
     void setSourceColorDescription(ColorDescription color) { m_sourceColorDescription = color; }
@@ -154,6 +159,9 @@ public:
         const base::PointF bottomRight = outputOrigin + last / m_rasterScale;
         return base::RectF::fromEdges(topLeft.x(), topLeft.y(), bottomRight.x(), bottomRight.y());
     }
+
+    // Offscreen scene layers may need repainting when the output color changes.
+    virtual bool canReuseTexture(const Texture *) const { return true; }
 
     // Every draw call must sit between beginFrame() and endFrame().
     virtual bool beginFrame(RenderTarget *target) = 0;
