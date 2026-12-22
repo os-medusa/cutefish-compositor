@@ -514,6 +514,8 @@ private:
     ExtendedState m_cached;
     ExtendedState m_state;
 
+    // The cached protocol attachment holds the storage even after wl_buffer is destroyed.
+    std::shared_ptr<Buffer> m_cachedBuffer;
     std::shared_ptr<Buffer> m_uploadBuffer;
     bool m_textureDirty = false;
     // In buffer pixels.

@@ -137,6 +137,28 @@ TEST_F(CommitReadinessTest, ACommitWaitsForItsAcquireFence)
     EXPECT_EQ(0u, m_surface->heldCommitCount());
 }
 
+TEST_F(CommitReadinessTest, ACommittedBufferOutlivesItsProtocolOwnerUntilApplied)
+{
+    auto child = m_compositor.createSurface();
+    auto sub = SubSurface::create(child.get(), m_surface.get());
+    ASSERT_TRUE(sub);
+    FakeFence fence;
+    auto buffer = commitFenced(child.get(), fence);
+    std::weak_ptr<Buffer> storage = buffer;
+    buffer.reset();
+
+    fence.signal();
+    ASSERT_TRUE(waitFor([&] {
+        return child->heldCommitCount() == 0;
+    }));
+    ASSERT_FALSE(storage.expired());
+    EXPECT_EQ(nullptr, child->buffer());
+
+    m_surface->commit();
+    EXPECT_EQ(storage.lock(), child->buffer());
+    EXPECT_NE(nullptr, child->buffer());
+}
+
 TEST_F(CommitReadinessTest, ASignalledFenceAppliesAtOnce)
 {
     FakeFence fence;
