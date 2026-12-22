@@ -218,6 +218,11 @@ set_tests_properties(viewporter_pixel_test PROPERTIES ENVIRONMENT "LIBGL_ALWAYS_
 cutefish_add_test(fractional_scale_protocol_test cutefish-compositor-core PkgConfig::WaylandClient)
 set_tests_properties(fractional_scale_protocol_test PROPERTIES TIMEOUT 30)
 
+if(CUTEFISH_HAVE_COLOR_MANAGEMENT)
+    cutefish_add_test(color_management_protocol_test cutefish-compositor-core PkgConfig::WaylandClient)
+    set_tests_properties(color_management_protocol_test PROPERTIES TIMEOUT 30)
+endif()
+
 cutefish_add_test(fractional_scale_pixel_test cutefish-compositor-core cutefish-render)
 set_tests_properties(fractional_scale_pixel_test PROPERTIES ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;EGL_PLATFORM=surfaceless")
 
