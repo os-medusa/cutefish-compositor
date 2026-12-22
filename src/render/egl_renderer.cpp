@@ -224,7 +224,8 @@ bool EglRenderer::initializeManagedColor()
     if (!m_context->glVersion().starts_with("OpenGL ES 3")
         || (!m_context->supportsGl("GL_EXT_color_buffer_float")
             && !m_context->supportsGl("GL_EXT_color_buffer_half_float"))
-        || fragmentPrecisionDefines().empty())
+        || fragmentPrecisionDefines().empty()
+        || (!m_colorProgram && !initPrograms()))
         return false;
 
     GLint framebuffer = 0;
@@ -279,6 +280,12 @@ bool EglRenderer::ensureWorkingFramebuffer(const base::Size &size)
 {
     if (m_workingFramebuffer && size == m_workingSize)
         return true;
+    if (m_spareWorkingFrame.framebuffer && size == m_spareWorkingFrame.size) {
+        std::swap(m_workingSize, m_spareWorkingFrame.size);
+        std::swap(m_workingTexture, m_spareWorkingFrame.texture);
+        std::swap(m_workingFramebuffer, m_spareWorkingFrame.framebuffer);
+        return true;
+    }
     if (size.isEmpty())
         return false;
     GLint limit = 0;
@@ -312,7 +319,11 @@ bool EglRenderer::ensureWorkingFramebuffer(const base::Size &size)
         glDeleteTextures(1, &texture);
         return false;
     }
-    releaseWorkingFramebuffer();
+    if (m_spareWorkingFrame.framebuffer)
+        glDeleteFramebuffers(1, &m_spareWorkingFrame.framebuffer);
+    if (m_spareWorkingFrame.texture)
+        glDeleteTextures(1, &m_spareWorkingFrame.texture);
+    m_spareWorkingFrame = {m_workingSize, m_workingTexture, m_workingFramebuffer};
     m_workingTexture = texture;
     m_workingFramebuffer = framebuffer;
     m_workingSize = size;
@@ -327,6 +338,11 @@ void EglRenderer::releaseWorkingFramebuffer()
         glDeleteTextures(1, &m_workingTexture);
     m_workingFramebuffer = m_workingTexture = 0;
     m_workingSize = {};
+    if (m_spareWorkingFrame.framebuffer)
+        glDeleteFramebuffers(1, &m_spareWorkingFrame.framebuffer);
+    if (m_spareWorkingFrame.texture)
+        glDeleteTextures(1, &m_spareWorkingFrame.texture);
+    m_spareWorkingFrame = {};
 }
 
 EglRenderer::ClipUniforms &EglRenderer::clipUniforms(const GlProgram &program)
@@ -841,9 +857,8 @@ bool EglRenderer::beginFrame(RenderTarget *target)
         glClear(GL_COLOR_BUFFER_BIT);
         m_managedFrame = true;
     }
-    if (managed || managed != m_lastFrameManaged)
+    if (managed)
         m_current->invalidate();
-    m_lastFrameManaged = managed;
     m_pass.setGeometry(content.size(), outputContext().logicalViewport.topLeft());
     glViewport(content.x(), eglTarget->size().height() - content.y() - content.height(),
                content.width(), content.height());

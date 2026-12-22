@@ -296,7 +296,14 @@ private:
     unsigned int m_workingFramebuffer = 0;
     bool m_managedFrame = false;
     bool m_frameFailed = false;
-    bool m_lastFrameManaged = false;
+    // One spare avoids reallocating full-size textures when alternating
+    // between two managed displays of different resolutions.
+    struct WorkingFrame {
+        base::Size size;
+        unsigned int texture = 0;
+        unsigned int framebuffer = 0;
+    };
+    WorkingFrame m_spareWorkingFrame;
     ColorTransform m_managedTint;
     // Reused by drawTextureGrid() from frame to frame.
     std::vector<float> m_gridVertices;

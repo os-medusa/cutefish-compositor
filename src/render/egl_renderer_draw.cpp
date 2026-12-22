@@ -14,6 +14,7 @@
 #include <limits>
 
 #include "base/transform.h"
+#include "core/logging.h"
 #include "render/gl_hdr_color.h"
 
 namespace cutefish::render {
