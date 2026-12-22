@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include "backend/drm/drm_device_api.h"
 #include "backend/drm/drm_output.h"
 #include "backend/drm/drm_properties.h"
 
@@ -104,4 +105,49 @@ TEST(DrmPropertyMap, MissingListsEveryAbsentName)
     const DrmPropertyMap empty;
     EXPECT_EQ(empty.missing(DrmOutput::requiredPlaneProperties()).size(),
               DrmOutput::requiredPlaneProperties().size());
+}
+
+TEST(DrmPropertyMap, HdrUsesEnumeratedColorspaceAndRestoresSdr)
+{
+    DrmPropertyMap map;
+    map.insert("HDR_OUTPUT_METADATA", {40, 0, DRM_MODE_PROP_BLOB, {}, {}});
+    map.insert("Colorspace", {41, 3, DRM_MODE_PROP_ENUM, {}, {{"Default", 3}, {"BT2020_RGB", 17}}});
+    map.insert("max bpc", {42, 8, DRM_MODE_PROP_RANGE, std::pair{6u, 12u}, {}});
+    const auto props = DrmHdrProperties::fromConnector(map);
+    ASSERT_TRUE(props);
+
+    AtomicRequest hdr;
+    props->addTo(hdr, 6, 100);
+    ASSERT_EQ(hdr.properties.size(), 3u);
+    EXPECT_EQ(hdr.properties[0].propertyId, 40u);
+    EXPECT_EQ(hdr.properties[0].value, 100u);
+    EXPECT_EQ(hdr.properties[1].value, 17u);
+    EXPECT_EQ(hdr.properties[2].value, 10u);
+
+    AtomicRequest sdr;
+    props->addTo(sdr, 6, 0);
+    ASSERT_EQ(sdr.properties.size(), 3u);
+    EXPECT_EQ(sdr.properties[0].value, 0u);
+    EXPECT_EQ(sdr.properties[1].value, 3u);
+    EXPECT_EQ(sdr.properties[2].value, 8u);
+
+    map.insert("max bpc", {42, 8, DRM_MODE_PROP_RANGE, std::pair{6u, 8u}, {}});
+    EXPECT_FALSE(DrmHdrProperties::fromConnector(map));
+    map.insert("max bpc", {42, 8, DRM_MODE_PROP_RANGE | DRM_MODE_PROP_IMMUTABLE,
+                           std::pair{6u, 12u}, {}});
+    EXPECT_FALSE(DrmHdrProperties::fromConnector(map));
+}
+
+TEST(DrmPropertyMap, HdrMetadataSignalsPqAndOutputMasteringPrimaries)
+{
+    const auto metadata = makeHdr10Metadata(800);
+    EXPECT_EQ(metadata.metadata_type, 0u);
+    const auto &info = metadata.hdmi_metadata_type1;
+    EXPECT_EQ(info.metadata_type, 0u);
+    EXPECT_EQ(info.eotf, 2u);
+    EXPECT_EQ(info.display_primaries[0].x, 35400u);
+    EXPECT_EQ(info.display_primaries[1].y, 39850u);
+    EXPECT_EQ(info.white_point.x, 15635u);
+    EXPECT_EQ(info.max_display_mastering_luminance, 800u);
+    EXPECT_EQ(info.max_cll, 0u);
 }

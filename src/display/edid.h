@@ -4,10 +4,24 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 #include <string_view>
 
 namespace cutefish::display {
+
+struct EdidHdrCapabilities {
+    bool pq = false;
+    bool staticMetadataType1 = false;
+    bool bt2020Rgb = false;
+    bool pqWithStaticMetadataType1 = false;
+    // CTA desired input luminances, in cd/m². Zero codes mean unspecified.
+    std::optional<double> desiredMaxLuminance;
+    std::optional<double> desiredMaxFrameAverageLuminance;
+    std::optional<double> desiredMinLuminance;
+
+    bool supportsHdr10() const { return pqWithStaticMetadataType1 && bt2020Rgb; }
+};
 
 // Empty when the block is missing, has no EDID header or fails its checksum.
 struct EdidInfo {
@@ -17,6 +31,7 @@ struct EdidInfo {
     std::string make;
     // The monitor name descriptor; panels often leave it out.
     std::string model;
+    EdidHdrCapabilities hdr;
 };
 
 EdidInfo parseEdid(std::string_view edid);
