@@ -207,7 +207,7 @@ std::string DisplayConfigurationController::apply(const DisplayConfiguration &re
     return operationToken;
 }
 
-void DisplayConfigurationController::confirm(const std::string &token, const std::string &owner)
+std::string DisplayConfigurationController::confirm(const std::string &token, const std::string &owner)
 {
     const std::string operationToken = nextToken("confirm");
     if (!m_preview || m_preview->token != token || m_preview->owner != owner) {
@@ -218,7 +218,7 @@ void DisplayConfigurationController::confirm(const std::string &token, const std
                                  "The preview token is not owned by this client",
                                  {}},
                                 std::nullopt});
-        return;
+        return operationToken;
     }
     if (m_operationActive) {
         operationFinished(operationToken,
@@ -226,40 +226,47 @@ void DisplayConfigurationController::confirm(const std::string &token, const std
                            false,
                            {DisplayErrorCode::Busy, "The display preview is being reverted", {}},
                            std::nullopt});
-        return;
+        return operationToken;
     }
     DisplayError error;
     if (!m_manager->hardware()
         || !m_preferences.save(*m_manager->hardware(), m_preview->requested, &error)) {
         finish(operationToken, {false, false, error, std::nullopt});
-        return;
+        return operationToken;
     }
     m_previewTimer.stop();
     m_preview.reset();
     previewChanged({}, 0);
     finish(operationToken, {true, false, {}, m_manager->applied()});
+    return operationToken;
 }
 
-void DisplayConfigurationController::revert(const std::string &token, const std::string &owner)
+std::string DisplayConfigurationController::revert(const std::string &token,
+                                                   const std::string &owner)
 {
-    if (!m_preview || m_preview->token != token || m_preview->owner != owner) {
-        operationFinished(nextToken("revert"),
-                               {false,
-                                false,
-                                {DisplayErrorCode::Cancelled,
-                                 "The preview token is not owned by this client",
-                                 {}},
-                                std::nullopt});
-        return;
+    if (!m_preview || m_preview->token != token || m_preview->owner != owner
+        || m_operationActive) {
+        const std::string operationToken = nextToken("revert");
+        operationFinished(operationToken,
+                          {false,
+                           false,
+                           m_operationActive
+                                   ? DisplayError {DisplayErrorCode::Busy,
+                                                   "The display preview is being reverted", {}}
+                                   : DisplayError {DisplayErrorCode::Cancelled,
+                                                   "The preview token is not owned by this client",
+                                                   {}},
+                           std::nullopt});
+        return operationToken;
     }
-    startRevert(DisplayErrorCode::Cancelled, "Display preview reverted");
+    return startRevert(DisplayErrorCode::Cancelled, "Display preview reverted");
 }
 
-void DisplayConfigurationController::startRevert(DisplayErrorCode reason, std::string message,
+std::string DisplayConfigurationController::startRevert(DisplayErrorCode reason, std::string message,
                                                  std::string failedOperation)
 {
     if (!m_preview || m_operationActive)
-        return;
+        return {};
     m_previewTimer.stop();
     const std::string operationToken =
             failedOperation.empty() ? nextToken("revert") : failedOperation;
@@ -276,7 +283,7 @@ void DisplayConfigurationController::startRevert(DisplayErrorCode reason, std::s
                  "Display topology changed during preview",
                  {}},
                 std::nullopt});
-        return;
+        return operationToken;
     }
     const uint64_t revision = m_manager->applied() ? m_manager->applied()->revision : 0;
     preview.rollbackRequest.base.appliedRevision = revision;
@@ -302,6 +309,7 @@ void DisplayConfigurationController::startRevert(DisplayErrorCode reason, std::s
                 finish(operationToken,
                        {failedOperation.empty(), false, {reason, message, {}}, restored});
             });
+    return operationToken;
 }
 
 std::string DisplayConfigurationController::setPower(const std::vector<DisplayId> &displays,

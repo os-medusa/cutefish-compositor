@@ -170,22 +170,32 @@ void DisplayConfigService::addMethods()
                                                                0));
                         }, configurationNames);
 
-    m_object->addMethod("ConfirmConfiguration", "s", "", [this](dbus::MethodCall& call) {
-        std::string token;
-        call.read(token);
-        if (!authorizeWrite(call))
-            return;
-        m_controller->confirm(token, call.message().sender());
-        call.reply();
-    }, dbus::ArgumentNames {{"previewToken"}, {}});
-    m_object->addMethod("RevertConfiguration", "s", "", [this](dbus::MethodCall& call) {
-        std::string token;
-        call.read(token);
-        if (!authorizeWrite(call))
-            return;
-        m_controller->revert(token, call.message().sender());
-        call.reply();
-    }, dbus::ArgumentNames {{"previewToken"}, {}});
+    for (const bool confirm : {true, false}) {
+        for (const bool returnToken : {false, true}) {
+            std::string name = confirm ? "ConfirmConfiguration" : "RevertConfiguration";
+            if (returnToken)
+                name += "WithResult";
+            m_object->addMethod(name, "s", returnToken ? "s" : "",
+                                [this, confirm, returnToken](dbus::MethodCall& call) {
+                                    std::string token;
+                                    call.read(token);
+                                    if (!authorizeWrite(call))
+                                        return;
+                                    const std::string owner = call.message().sender();
+                                    const std::string operation = confirm
+                                            ? m_controller->confirm(token, owner)
+                                            : m_controller->revert(token, owner);
+                                    if (returnToken)
+                                        call.reply(operation);
+                                    else
+                                        call.reply();
+                                }, dbus::ArgumentNames {
+                                    {"previewToken"},
+                                    returnToken ? std::vector<std::string> {"operationToken"}
+                                                : std::vector<std::string> {},
+                                });
+        }
+    }
 
     m_object->addMethod("SetDisplayPower", "asu", "s", [this](dbus::MethodCall& call) {
         std::vector<std::string> displayIds;

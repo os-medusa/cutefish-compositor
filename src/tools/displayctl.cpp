@@ -2,13 +2,19 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdio>
 #include <limits>
 #include <map>
 #include <optional>
 #include <string>
+#include <string_view>
+#include <utility>
 #include <vector>
+#include <sys/epoll.h>
+#include <unistd.h>
 
 #include "base/command_line.h"
 #include "base/dbus.h"
@@ -111,8 +117,12 @@ uint64_t unsignedValue(const Value &value)
 {
     if (value.isString())
         return base::strings::toNumber<uint64_t>(value.toString()).value_or(0);
-    return value.isNumber() && value.toDouble() > 0 ? uint64_t(std::llround(value.toDouble()))
-                                                    : 0;
+    const double number = value.toDouble();
+    // JSON's numeric representation cannot represent all uint64_t values.
+    // Prefer strings, as printed by list, for counters above 2^53.
+    return value.isNumber() && number >= 0 && number < std::ldexp(1.0, 64)
+                    && number == std::trunc(number)
+            ? uint64_t(number) : 0;
 }
 
 struct Configuration {
@@ -168,6 +178,118 @@ std::optional<Configuration> readConfiguration(const std::string &path)
     return result;
 }
 
+struct OperationResult {
+    bool success;
+    bool degraded;
+    std::string error;
+};
+
+class OperationMonitor
+{
+public:
+    OperationMonitor(base::EventLoop &loop, const dbus::Proxy &service)
+        : m_loop(loop), m_subscription(service.onSignal("OperationFinished",
+              [this](const dbus::Message &message) {
+                  std::string token;
+                  OperationResult result {};
+                  uint32_t code = 0;
+                  if (!message.read(token, result.success, result.degraded, code, result.error))
+                      return;
+                  if (m_waiting.empty())
+                      m_completed.insert_or_assign(token, std::move(result));
+                  else if (m_waiting == token) {
+                      m_completed.insert_or_assign(token, std::move(result));
+                      m_loop.quit();
+                  }
+              }))
+    {
+    }
+
+    bool valid() const { return !m_subscription.isNull(); }
+
+    std::optional<std::string> wait(const dbus::Reply &reply)
+    {
+        if (reply.isError()) {
+            fail(reply.error().name + " " + reply.error().message);
+            return std::nullopt;
+        }
+        std::string token;
+        if (!reply.read(token) || token.empty()) {
+            fail("Display configuration service did not return an operation token");
+            return std::nullopt;
+        }
+        // Fast operations may publish the result before the method reply.
+        if (!m_completed.contains(token)) {
+            m_waiting = token;
+            base::Timer timeout(&m_loop);
+            timeout.setSingleShot(true);
+            timeout.onTimeout = [this] { m_loop.quit(); };
+            timeout.start(std::chrono::seconds(15));
+            m_loop.run();
+            m_waiting.clear();
+        }
+        auto result = m_completed.extract(token);
+        m_completed.clear();
+        if (result.empty()) {
+            fail("Timed out waiting for display operation");
+            return std::nullopt;
+        }
+        if (!result.mapped().success) {
+            fail(result.mapped().error.empty() ? "Display operation failed" : result.mapped().error);
+            return std::nullopt;
+        }
+        if (result.mapped().degraded)
+            fail(result.mapped().error.empty() ? "Display operation completed with reduced functionality"
+                                                : result.mapped().error);
+        return token;
+    }
+
+private:
+    base::EventLoop &m_loop;
+    std::map<std::string, OperationResult> m_completed;
+    std::string m_waiting;
+    dbus::Match m_subscription;
+};
+
+enum class PreviewDecision { Confirm, Revert, Expired };
+
+PreviewDecision askToKeep(base::EventLoop &loop, uint64_t deadline)
+{
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch());
+    if (!deadline || deadline <= uint64_t(now.count()))
+        return PreviewDecision::Expired;
+
+    PreviewDecision decision = PreviewDecision::Expired;
+    const int watch = loop.watch(STDIN_FILENO, EPOLLIN | EPOLLHUP, [&](uint32_t events) {
+        if (!(events & EPOLLIN)) {
+            decision = PreviewDecision::Revert;
+        } else {
+            char buffer[64];
+            const ssize_t count = read(STDIN_FILENO, buffer, sizeof(buffer));
+            const std::string_view answer = count > 0
+                    ? std::string_view(buffer, size_t(count)) : std::string_view();
+            decision = answer == "y\n" || answer == "yes\n" || answer == "Y\n"
+                    ? PreviewDecision::Confirm : PreviewDecision::Revert;
+        }
+        loop.quit();
+    });
+    if (!watch)
+        return PreviewDecision::Revert;
+
+    std::fprintf(stderr, "Keep this display configuration? [y/N] ");
+    std::fflush(stderr);
+    base::Timer timeout(&loop);
+    timeout.setSingleShot(true);
+    timeout.onTimeout = [&] { loop.quit(); };
+    // Even if the wall clock changes, do not wait beyond the normal preview interval.
+    timeout.start(std::chrono::milliseconds(std::min<uint64_t>(deadline - uint64_t(now.count()),
+                                                               15000)));
+    loop.run();
+    loop.unwatch(watch);
+    return decision;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -175,94 +297,78 @@ int main(int argc, char **argv)
     base::CommandLineParser parser;
     parser.addHelpOption();
     parser.addOption({"service", "D-Bus service name", "name", "org.cutefish.DisplayConfig"});
-    parser.addPositionalArgument("command", "list, test, apply, confirm, revert, reset, or power");
+    parser.addPositionalArgument("command", "list, test FILE, apply FILE (preview and confirm), "
+                                             "set FILE (save immediately), or power STATE [DISPLAY...]");
     parser.addPositionalArgument("arguments", "Command arguments", "[arguments...]");
     parser.process(argc, argv);
     const std::vector<std::string> args = parser.positionalArguments();
     if (args.empty())
         parser.showHelp(2);
 
+    const std::string &command = args.front();
+    if (command == "apply" && !isatty(STDIN_FILENO)) {
+        fail("Previewing a configuration requires a terminal; use set to save it immediately");
+        return 2;
+    }
+
     base::EventLoop loop;
-    dbus::Connection *bus = dbus::Connection::session(&loop);
+    const auto bus = dbus::Connection::open(dbus::Connection::Bus::Session, &loop);
     if (!bus) {
         fail("Display configuration service is unavailable");
         return 1;
     }
-    const dbus::Proxy service(bus, parser.value("service"),
+    const dbus::Proxy service(bus.get(), parser.value("service"),
                               "/org/cutefish/DisplayConfig1", "org.cutefish.DisplayConfig1");
-
-    const std::string &command = args.front();
-    std::string powerToken;
-    std::map<std::string, std::pair<bool, std::string>> powerResults;
-    const auto finishPower = [&loop](const std::pair<bool, std::string> &result) {
-        if (!result.first)
-            fail("Display power operation failed: " + result.second);
-        loop.quit(result.first ? 0 : 1);
-    };
-    dbus::Match operations;
-    base::Timer timeout(&loop);
-    if (command == "power") {
-        operations = service.onSignal("OperationFinished", [&](const dbus::Message &message) {
-            std::string token;
-            bool succeeded = false;
-            bool degraded = false;
-            uint32_t code = 0;
-            std::string text;
-            if (!message.read(token, succeeded, degraded, code, text))
-                return;
-            if (powerToken.empty())
-                powerResults.insert_or_assign(token, std::pair(succeeded, text));
-            else if (powerToken == token)
-                finishPower({succeeded, text});
-        });
-        timeout.setSingleShot(true);
-        timeout.onTimeout = [&loop] {
-            fail("Timed out waiting for display power operation");
-            loop.quit(1);
-        };
-        timeout.start(std::chrono::seconds(15));
+    if (command == "list" && args.size() == 1) {
+        const auto reply = service.call("GetState");
+        if (!printState(reply)) {
+            fail(reply.isError() ? reply.error().message : "Could not read display configuration state");
+            return 1;
+        }
+        return 0;
     }
 
-    const auto finished = [&](const dbus::Reply &reply) {
-        if (reply.isError()) {
-            fail(reply.error().name + " " + reply.error().message);
-            loop.quit(1);
-        } else if (command == "power") {
-            reply.read(powerToken);
-            if (powerToken.empty()) {
-                fail("Display power request returned no operation token");
-                loop.quit(1);
-            } else if (const auto result = powerResults.find(powerToken);
-                       result != powerResults.end()) {
-                finishPower(result->second);
-            }
-        } else {
-            std::string text;
-            if (command == "list")
-                printState(reply);
-            else if (reply.read(text))
-                std::printf("%s\n", text.c_str());
-            loop.quit(0);
-        }
-    };
-    dbus::PendingCall call;
-    if (command == "list") {
-        call = service.callAsync("GetState", finished);
-    } else if ((command == "test" || command == "apply") && args.size() == 2) {
+    OperationMonitor operations(loop, service);
+    if (!operations.valid()) {
+        fail("Could not watch display operation results");
+        return 1;
+    }
+
+    std::optional<std::string> operation;
+    if ((command == "test" || command == "apply" || command == "set") && args.size() == 2) {
         const auto configuration = readConfiguration(args[1]);
         if (!configuration) {
             fail("Could not read the configuration JSON");
             return 2;
         }
-        call = service.callAsync(command == "test" ? "TestConfiguration" : "ApplyConfiguration",
-                                 finished, configuration->instanceId, configuration->generation,
-                                 configuration->revision, configuration->displays,
-                                 configuration->primary, configuration->placements,
-                                 configuration->mirrorGroups);
-    } else if (command == "confirm" && args.size() == 2) {
-        call = service.callAsync("ConfirmConfiguration", finished, args[1]);
-    } else if (command == "revert" && args.size() == 2) {
-        call = service.callAsync("RevertConfiguration", finished, args[1]);
+        const char *method = command == "test" ? "TestConfiguration"
+                : command == "apply" ? "ApplyConfiguration" : "SetConfiguration";
+        operation = operations.wait(service.call(method, configuration->instanceId,
+                                                 configuration->generation, configuration->revision,
+                                                 configuration->displays, configuration->primary,
+                                                 configuration->placements, configuration->mirrorGroups));
+        if (command == "apply" && operation) {
+            const auto state = service.call("GetState");
+            const auto preview = state.value<std::string>(7);
+            const auto deadline = state.value<uint64_t>(8);
+            if (!preview || preview->empty() || !deadline) {
+                fail("The display preview is no longer available");
+                return 1;
+            }
+            const auto decision = askToKeep(loop, *deadline);
+            if (decision == PreviewDecision::Expired) {
+                fail("Display preview expired; the compositor restores the previous configuration");
+                return 1;
+            }
+            const bool keep = decision == PreviewDecision::Confirm;
+            if (!operations.wait(service.call(keep ? "ConfirmConfigurationWithResult"
+                                                   : "RevertConfigurationWithResult", *preview)))
+                return 1;
+            if (!keep) {
+                fail("Display configuration was not saved");
+                return 1;
+            }
+        }
     } else if (command == "power" && args.size() >= 2) {
         const std::string &state = args[1];
         const uint32_t value = state == "on" ? 0 : state == "off" ? 1 : state == "suspend" ? 2 : 99;
@@ -270,11 +376,15 @@ int main(int argc, char **argv)
             fail("Power state must be on, off, or suspend");
             return 2;
         }
-        call = service.callAsync("SetDisplayPower", finished,
-                                 std::vector<std::string>(args.begin() + 2, args.end()), value);
+        operation = operations.wait(service.call("SetDisplayPower",
+                                     std::vector<std::string>(args.begin() + 2, args.end()), value));
     } else {
         fail("Invalid command or arguments");
         return 2;
     }
-    return loop.run();
+
+    if (!operation)
+        return 1;
+    std::printf("%s\n", operation->c_str());
+    return 0;
 }

@@ -51,6 +51,15 @@ For stock greetd, set its default session command to
 after greetd confirms the session start. Cutefish's own display manager
 continues to use `cutefish-compositor --login` and owns the handoff itself.
 
+## Display configuration CLI
+
+`cutefish-displayctl test request.json` validates a configuration without
+changing the displays. Run `cutefish-displayctl apply request.json` from a
+terminal to preview it and confirm or revert it in the same invocation.
+For noninteractive use, `cutefish-displayctl set request.json` applies and
+saves the configuration without a preview. The command exits unsuccessfully
+if the requested operation was rejected or could not complete.
+
 ## Open-source references
 
 Parts of the compositor were written with an open-source project as their

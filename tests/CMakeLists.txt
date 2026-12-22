@@ -244,6 +244,15 @@ cutefish_add_test(display_config_service_test cutefish-display-ipc)
 target_sources(display_config_service_test PRIVATE
     fake_native_display_delegate.cpp fake_native_display_delegate.h)
 
+cutefish_add_test(displayctl_tool_test cutefish-display-ipc)
+target_sources(displayctl_tool_test PRIVATE fake_native_display_delegate.cpp)
+target_compile_definitions(displayctl_tool_test PRIVATE
+    DISPLAYCTL_EXECUTABLE="$<TARGET_FILE:cutefish-displayctl>"
+    DISPLAYCTL_PTY_HELPER="${CMAKE_CURRENT_SOURCE_DIR}/displayctl_pty.py"
+    DISPLAYCTL_PYTHON="${CUTEFISH_PYTHON}")
+add_dependencies(displayctl_tool_test cutefish-displayctl)
+set_tests_properties(displayctl_tool_test PROPERTIES TIMEOUT 40)
+
 cutefish_add_test(presentation_test cutefish-compositor-core)
 cutefish_add_test(presentation_protocol_test cutefish-compositor-core PkgConfig::WaylandClient)
 add_executable(cutefish-presentation-client manual/presentation_client.cpp)

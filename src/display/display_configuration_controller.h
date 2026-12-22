@@ -31,8 +31,8 @@ public:
     // A zero timeout commits and persists immediately, without a preview.
     std::string apply(const DisplayConfiguration &request, const std::string &owner,
                       int timeoutMs = 15000);
-    void confirm(const std::string &previewToken, const std::string &owner);
-    void revert(const std::string &previewToken, const std::string &owner);
+    std::string confirm(const std::string &previewToken, const std::string &owner);
+    std::string revert(const std::string &previewToken, const std::string &owner);
     std::string setPower(const std::vector<DisplayId> &displays,
                          NativeDisplayDelegate::PowerState state);
     void ownerDisconnected(const std::string &owner);
@@ -74,7 +74,7 @@ private:
                                             const AppliedConfiguration &applied);
     std::string nextToken(const char *prefix) const;
     void finish(const std::string &operationToken, ConfigurationResult result);
-    void startRevert(DisplayErrorCode reason, std::string message,
+    std::string startRevert(DisplayErrorCode reason, std::string message,
                      std::string failedOperation = {});
 
     DisplayManager *m_manager = nullptr;
