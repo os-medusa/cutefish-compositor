@@ -1244,6 +1244,14 @@ bool CompositorShell::initDrm()
 
     // linux-dmabuf can only be advertised once the renderer exists: what it
     // advertises is exactly what this EGL/GBM stack can import.
+    if (m_options.experimentalHdr) {
+        auto *renderer = m_backend->renderer();
+        m_hdrColorManagementRegistered = renderer && renderer->supportsManagedColor()
+                && m_globals->registerColorManagement();
+        if (!m_hdrColorManagementRegistered)
+            CF_WARNING(cfWayland) << "Experimental HDR unavailable; keeping displays in SDR";
+    }
+
     m_compositor.setDmaBufDevice(m_backend->renderer());
     m_globals->imageCapture()->setRenderer(m_backend->renderer());
     m_dmabufGlobal = wayland::LinuxDmabufGlobal::create(m_server->display(), &m_compositor,
@@ -1357,6 +1365,7 @@ bool CompositorShell::initDisplay()
             m_displayManager, m_backend.get(), outputModels(), m_outputGlobals, m_outputGlobal,
             m_server->display(), m_compositor, m_inputManager, m_windowManager, m_scene, m_cursor,
             m_cursorRouter.get(), m_updatingOutput);
+    m_displayRuntime->setExperimentalHdrEnabled(m_hdrColorManagementRegistered);
     m_displayRuntime->carryOverWhileSecure = m_options.login;
     m_displayRuntime->setStartupCover(
             m_startupCover,
@@ -1441,6 +1450,11 @@ bool CompositorShell::initDisplay()
             &m_displayManager, m_displayController.get(),
             base::dbus::Connection::session(core::mainLoop()), [this] {
                 return !m_session || m_session->isActive();
+            });
+    m_displayService->setHdrHandlers(
+            [this](const auto &id) { return m_displayRuntime->getHdrState(id); },
+            [this](const auto &id, bool enabled) {
+                return m_displayRuntime->setHdrEnabled(id, enabled);
             });
     m_displayService->setNightLightHandler(
             [this](double strength, std::chrono::milliseconds duration) {

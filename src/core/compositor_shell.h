@@ -214,6 +214,7 @@ private:
     };
 
     const CompositorOptions m_options;
+    bool m_hdrColorManagementRegistered = false;
 
     // Declared first so they outlive everything holding GL resources.
     std::unique_ptr<backend::LibseatSession> m_session;
