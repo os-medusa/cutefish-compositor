@@ -12,6 +12,7 @@
 
 #include "clipboard/selection.h"
 #include "input/keyboard_delegate.h"
+#include "wayland/resource_reference.h"
 
 namespace cutefish::wayland {
 
@@ -43,6 +44,7 @@ private:
     wl_client* client() const;
 
     wl_resource* const m_keyboardResource;
+    ResourceReference m_focusSurface;
     SerialTracker* const m_serialTracker;
     base::WeakPtr<clipboard::SelectionController> m_selection;
 

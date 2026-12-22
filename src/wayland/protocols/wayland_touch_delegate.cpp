@@ -44,6 +44,7 @@ void WaylandTouchDelegate::onTouchDown(compositor::Surface *surface, input::Time
     // A touch is a user action, as a click is: the client may cite it to
     // activate a window.
     m_serialTracker->recordActivationSerial(serial, m_touchResource);
+    m_serialTracker->recordInteraction(serial, m_touchResource, surfaceResource, id);
     if (m_selection)
         m_selection->recordSerial(client(), serial);
     const base::PointF local = logicalToClient(location, clientScale(client()));
@@ -54,6 +55,7 @@ void WaylandTouchDelegate::onTouchDown(compositor::Surface *surface, input::Time
 
 void WaylandTouchDelegate::onTouchUp(input::Timestamp timestamp, int32_t id)
 {
+    m_serialTracker->clearInteractions(m_touchResource, id);
     const uint32_t serial = m_serialTracker->nextSerial(SerialTracker::TOUCH_UP);
     if (m_selection)
         m_selection->recordSerial(client(), serial);
@@ -76,6 +78,7 @@ void WaylandTouchDelegate::onTouchFrame()
 
 void WaylandTouchDelegate::onTouchCancel()
 {
+    m_serialTracker->clearInteractions(m_touchResource);
     wl_touch_send_cancel(m_touchResource);
     wl_client_flush(client());
 }

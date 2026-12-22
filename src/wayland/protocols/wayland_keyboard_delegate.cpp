@@ -50,6 +50,7 @@ void WaylandKeyboardDelegate::onKeyboardEnter(compositor::Surface *surface,
     if (!surfaceResource)
         return;
 
+    m_focusSurface.reset(surfaceResource);
     wl_array keys;
     wl_array_init(&keys);
     for (const auto &entry : pressedKeys) {
@@ -68,6 +69,8 @@ void WaylandKeyboardDelegate::onKeyboardEnter(compositor::Surface *surface,
 
 void WaylandKeyboardDelegate::onKeyboardLeave(compositor::Surface *surface)
 {
+    m_focusSurface.reset(nullptr);
+    m_serialTracker->clearInteractions(m_keyboardResource);
     wl_resource *surfaceResource = getSurfaceResource(surface);
     if (!surfaceResource)
         return;
@@ -83,8 +86,10 @@ uint32_t WaylandKeyboardDelegate::onKeyboardKey(input::Timestamp timestamp, uint
 {
     const uint32_t serial = m_serialTracker->maybeNextKeySerial();
     m_serialTracker->resetKeySerial();
-    if (pressed)
+    if (pressed) {
         m_serialTracker->recordActivationSerial(serial, m_keyboardResource);
+        m_serialTracker->recordInteraction(serial, m_keyboardResource, m_focusSurface.get());
+    }
     if (m_selection)
         m_selection->recordSerial(client(), serial);
     wl_keyboard_send_key(m_keyboardResource, serial, timePointToMilliseconds(timestamp), evdevCode,

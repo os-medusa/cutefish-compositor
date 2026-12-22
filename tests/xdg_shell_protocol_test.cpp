@@ -1115,6 +1115,8 @@ TEST_F(XdgShellProtocolTest, ThePressThatDismissesAPopupKeepsItsRelease)
         check([&] {
             onlyWindow()->setBounds(base::Rect(0, 0, 400, 300));
             manager.onPointerMotionAbsolute(at(1), base::PointF(20, 30));
+            manager.onPointerButton(at(2), BTN_LEFT, true);
+            manager.onPointerButton(at(3), BTN_LEFT, false);
         });
         c.sync();
 
@@ -1124,7 +1126,7 @@ TEST_F(XdgShellProtocolTest, ThePressThatDismissesAPopupKeepsItsRelease)
         xdg_positioner_set_anchor_rect(positioner, 10, 20, 1, 1);
         popup->popup = xdg_surface_get_popup(popup->xdgSurface, parent->xdgSurface, positioner);
         xdg_popup_add_listener(popup->popup, &popupListener, popup);
-        xdg_popup_grab(popup->popup, c.seat, c.lastEnterSerial);
+        xdg_popup_grab(popup->popup, c.seat, c.lastButtonSerial);
         xdg_positioner_destroy(positioner);
         c.sync();
         c.ackAndAttach(popup, base::Size(100, 80));
@@ -1535,6 +1537,9 @@ TEST_F(XdgShellProtocolTest, APopupWithAGrabIsDismissedByAPressOutsideIt)
         XdgWindow *parent = c.makeMappedToplevel(base::Size(400, 300));
         check([&] {
             onlyWindow()->setBounds(base::Rect(0, 0, 400, 300));
+            manager.onPointerMotionAbsolute(at(1), base::PointF(20, 30));
+            manager.onPointerButton(at(2), BTN_LEFT, true);
+            manager.onPointerButton(at(3), BTN_LEFT, false);
         });
         c.sync();
 
@@ -1544,7 +1549,7 @@ TEST_F(XdgShellProtocolTest, APopupWithAGrabIsDismissedByAPressOutsideIt)
         xdg_positioner_set_anchor_rect(positioner, 10, 20, 1, 1);
         popup->popup = xdg_surface_get_popup(popup->xdgSurface, parent->xdgSurface, positioner);
         xdg_popup_add_listener(popup->popup, &popupListener, popup);
-        xdg_popup_grab(popup->popup, c.seat, c.lastEnterSerial);
+        xdg_popup_grab(popup->popup, c.seat, c.lastButtonSerial);
         xdg_positioner_destroy(positioner);
         c.sync();
         c.ackAndAttach(popup, base::Size(100, 80));
@@ -1575,20 +1580,23 @@ XdgWindow *makeGrabbingPopup(Client &c, XdgWindow *parent, const base::Point &an
     xdg_positioner_set_gravity(positioner, XDG_POSITIONER_GRAVITY_BOTTOM_RIGHT);
     popup->popup = xdg_surface_get_popup(popup->xdgSurface, parent->xdgSurface, positioner);
     xdg_popup_add_listener(popup->popup, &popupListener, popup);
-    xdg_popup_grab(popup->popup, c.seat, c.lastEnterSerial);
+    xdg_popup_grab(popup->popup, c.seat, c.lastButtonSerial);
     xdg_positioner_destroy(positioner);
     c.sync();
     c.ackAndAttach(popup, base::Size(100, 80));
     return popup;
 }
 
-TEST_F(XdgShellProtocolTest, AGrabFromAnotherClientDismissesTheGrabChainHeldNow)
+TEST_F(XdgShellProtocolTest, AClientCanGrabAPopupAfterDismissingAnotherClientsChain)
 {
     run([&](Client &a) {
         a.bindSeat();
         XdgWindow *parentA = a.makeMappedToplevel(base::Size(300, 300));
         check([&] {
             onlyWindow()->setBounds(base::Rect(0, 0, 300, 300));
+            manager.onPointerMotionAbsolute(at(1), base::PointF(20, 30));
+            manager.onPointerButton(at(2), BTN_LEFT, true);
+            manager.onPointerButton(at(3), BTN_LEFT, false);
         });
         a.sync();
         XdgWindow *menu = makeGrabbingPopup(a, parentA, base::Point(10, 10));
@@ -1605,8 +1613,15 @@ TEST_F(XdgShellProtocolTest, AGrabFromAnotherClientDismissesTheGrabChainHeldNow)
         check([&] {
             windowManager.windowForSurface(compositor.surfaces()[3])
                     ->setBounds(base::Rect(400, 0, 300, 300));
+            manager.onPointerMotionAbsolute(at(10), base::PointF(450, 50));
+            // The outside click dismisses A's menu. B's next click opens its own.
+            manager.onPointerButton(at(11), BTN_LEFT, true);
+            manager.onPointerButton(at(12), BTN_LEFT, false);
+            manager.onPointerButton(at(13), BTN_LEFT, true);
+            manager.onPointerButton(at(14), BTN_LEFT, false);
         });
         b->sync();
+        ASSERT_NE(0u, b->lastButtonSerial);
         XdgWindow *popupB = makeGrabbingPopup(*b, parentB, base::Point(10, 10));
         a.sync();
 
@@ -1647,6 +1662,9 @@ TEST_F(XdgShellProtocolTest, AClientsNestedGrabsStackOnItsOwnChain)
         XdgWindow *parent = c.makeMappedToplevel(base::Size(300, 300));
         check([&] {
             onlyWindow()->setBounds(base::Rect(0, 0, 300, 300));
+            manager.onPointerMotionAbsolute(at(1), base::PointF(20, 30));
+            manager.onPointerButton(at(2), BTN_LEFT, true);
+            manager.onPointerButton(at(3), BTN_LEFT, false);
         });
         c.sync();
         XdgWindow *menu = makeGrabbingPopup(c, parent, base::Point(10, 10));
@@ -1688,6 +1706,9 @@ TEST_F(XdgShellProtocolTest, AMenuBarPopupBorrowsTheKeyboardAndLeavesTheBarItsPr
             barWindow->setFocusPolicy(wm::FocusPolicy::NoFocus);
             windowManager.activation()->activate(applicationWindow);
             EXPECT_EQ(applicationSurface, seat.focusedSurface());
+            manager.onPointerMotionAbsolute(at(1), base::PointF(100, 10));
+            manager.onPointerButton(at(2), BTN_LEFT, true);
+            manager.onPointerButton(at(3), BTN_LEFT, false);
         });
         c.sync();
 
@@ -1697,7 +1718,7 @@ TEST_F(XdgShellProtocolTest, AMenuBarPopupBorrowsTheKeyboardAndLeavesTheBarItsPr
         xdg_positioner_set_anchor_rect(positioner, 600, 30, 1, 1);
         popup->popup = xdg_surface_get_popup(popup->xdgSurface, bar->xdgSurface, positioner);
         xdg_popup_add_listener(popup->popup, &popupListener, popup);
-        xdg_popup_grab(popup->popup, c.seat, c.lastEnterSerial);
+        xdg_popup_grab(popup->popup, c.seat, c.lastButtonSerial);
         xdg_positioner_destroy(positioner);
         c.sync();
         check([&] {

@@ -66,7 +66,28 @@ public:
     void recordActivationSerial(uint32_t serial, wl_resource *recipient);
     bool consumeActivationSerial(uint32_t serial, wl_client *client);
 
+    struct Interaction {
+        wl_resource *surface;
+        std::optional<int32_t> touchId;
+    };
+    void recordInteraction(uint32_t serial, wl_resource *device, wl_resource *surface,
+                           std::optional<int32_t> touchId = std::nullopt);
+    void clearInteractions(wl_resource *device, std::optional<int32_t> touchId = std::nullopt);
+    std::optional<Interaction> interaction(uint32_t serial, wl_client *client,
+                                           bool forPopup = false) const;
+    void markPopupInteractionUsed(uint32_t serial);
+
 private:
+    struct InteractionSerial {
+        ResourceReference device;
+        ResourceReference surface;
+        std::chrono::steady_clock::time_point time;
+        std::optional<int32_t> touchId;
+        uint32_t serial = 0;
+    };
+    std::array<InteractionSerial, 256> m_interactions;
+    std::chrono::steady_clock::time_point m_lastPopupInteraction;
+
     struct ActivationSerial {
         ResourceReference recipient;
         uint32_t serial = 0;

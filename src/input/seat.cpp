@@ -271,11 +271,14 @@ void Seat::onTouchCancel()
         touch->onTouchCancel();
 }
 
-std::optional<Seat::TouchPoint> Seat::touchPointOn(const compositor::Surface *root) const
+std::optional<Seat::TouchPoint> Seat::touchPointOn(const compositor::Surface *root,
+                                                       std::optional<int32_t> contact) const
 {
     std::optional<TouchPoint> newest;
     uint64_t newestOrder = 0;
     for (const auto &[id, point] : m_touchPoints) {
+        if (contact && id != *contact)
+            continue;
         // An embedded window starts its drag synchronously from the moving contact.
         if (m_dispatchingTouchMotion && id != *m_dispatchingTouchMotion)
             continue;

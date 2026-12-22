@@ -24,6 +24,8 @@
 #include "core/logging.h"
 #include "base/strings.h"
 #include "input/seat.h"
+#include "input/session_gate.h"
+#include "wayland/protocols/wl_seat.h"
 #include "wayland/protocols/window_hints.h"
 #include "wayland/protocols/xdg_positioner.h"
 #include "wayland/protocols/wl_output.h"
@@ -112,6 +114,7 @@ const struct xdg_positioner_interface xdg_positioner_implementation = {
 // the protocol forbids it, but a client can still get there - so the back
 // reference goes through a token this object clears on the way out.
 struct WaylandXdgSurface;
+class WaylandPopup;
 
 // xdg-foreign resolves a plain wl_surface to its shell surface, which no
 // resource carries a back pointer to.
@@ -183,6 +186,7 @@ struct WaylandXdgSurface {
     std::unique_ptr<ShellSurface> shellSurface;
     std::shared_ptr<WaylandXdgSurface*> token;
     bool hasRoleObject = false;
+    WaylandPopup* popup = nullptr;
 };
 
 void WaylandWmBase::ping()
@@ -256,35 +260,42 @@ ResizeEdge resizeEdgeFromXdg(uint32_t edges)
     }
 }
 
-enum class DragSerial {
-    Invalid,
-    Pointer,
-    Touch,
-};
-
-// Only from a serial this client really got for a press or touch-down still held; otherwise any
-// client could grab any window.
-DragSerial dragSerial(WaylandXdgShell* shell, uint32_t serial)
+input::Seat* seatForInteraction(WaylandXdgShell* shell, wl_resource* seatResource)
 {
-    const std::optional<SerialTracker::EventType> type =
-        shell->serialTracker()->eventType(serial);
-    if (!type)
-        return DragSerial::Invalid;
+    auto* binding = seatResource ? waylandSeatFromResource(seatResource) : nullptr;
+    if (!shell || !binding || !binding->seat || binding->seat != shell->seat()
+        || binding->seat->wasShutdown()
+        || (binding->seat->sessionGate() && binding->seat->sessionGate()->restrictsInput()))
+        return nullptr;
+    return binding->seat;
+}
 
-    input::Seat* seat = shell->seat();
-    switch (*type) {
-    case SerialTracker::POINTER_LEFT_BUTTON_DOWN:
-    case SerialTracker::POINTER_MIDDLE_BUTTON_DOWN:
-    case SerialTracker::POINTER_RIGHT_BUTTON_DOWN:
-    case SerialTracker::POINTER_FORWARD_BUTTON_DOWN:
-    case SerialTracker::POINTER_BACK_BUTTON_DOWN:
-        return seat && seat->pressedButtons() != input::NoButton ? DragSerial::Pointer
-                                                                 : DragSerial::Invalid;
-    case SerialTracker::TOUCH_DOWN:
-        return seat ? DragSerial::Touch : DragSerial::Invalid;
-    default:
-        return DragSerial::Invalid;
+bool surfaceWithin(const compositor::Surface* surface, const compositor::Surface* root)
+{
+    if (!root)
+        return false;
+    for (; surface; surface = surface->parentSurface()) {
+        if (surface == root)
+            return true;
     }
+    return false;
+}
+
+std::optional<SerialTracker::Interaction> dragInteraction(WaylandXdgShell* shell,
+                                                           ShellSurface* target, wl_client* client,
+                                                           wl_resource* seatResource,
+                                                           uint32_t serial)
+{
+    auto* seat = seatForInteraction(shell, seatResource);
+    if (!seat || !target)
+        return std::nullopt;
+    const auto interaction = shell->serialTracker()->interaction(serial, client);
+    auto* source = interaction ? surfaceFromResource(interaction->surface) : nullptr;
+    if (!surfaceWithin(source, target->rootSurface()))
+        return std::nullopt;
+    if (!interaction->touchId && seat->dragSerial(source, serial) == input::NoButton)
+        return std::nullopt;
+    return interaction;
 }
 
 void addToplevelState(wl_array* states, xdg_toplevel_state state)
@@ -491,18 +502,17 @@ void xdg_toplevel_show_window_menu(wl_client*, wl_resource*, wl_resource*, uint3
 {
 }
 
-void xdg_toplevel_move(wl_client*, wl_resource* resource, wl_resource*, uint32_t serial)
+void xdg_toplevel_move(wl_client* client, wl_resource* resource, wl_resource* seat,
+                       uint32_t serial)
 {
     auto* toplevel = getUserDataAs<WaylandToplevel>(resource);
     ShellSurface* shellSurface = toplevel->shellSurface();
-    const DragSerial type = dragSerial(toplevel->shell(), serial);
-    if (!shellSurface || type == DragSerial::Invalid)
-        return;
-    shellSurface->startMove(type == DragSerial::Touch);
+    if (const auto action = dragInteraction(toplevel->shell(), shellSurface, client, seat, serial))
+        shellSurface->startMove(action->touchId.has_value(), action->touchId);
 }
 
-void xdg_toplevel_resize(wl_client*, wl_resource* resource, wl_resource*, uint32_t serial,
-                         uint32_t edges)
+void xdg_toplevel_resize(wl_client* client, wl_resource* resource, wl_resource* seat,
+                         uint32_t serial, uint32_t edges)
 {
     const ResizeEdge edge = resizeEdgeFromXdg(edges);
     if (edge == ResizeEdge::None) {
@@ -513,10 +523,8 @@ void xdg_toplevel_resize(wl_client*, wl_resource* resource, wl_resource*, uint32
 
     auto* toplevel = getUserDataAs<WaylandToplevel>(resource);
     ShellSurface* shellSurface = toplevel->shellSurface();
-    const DragSerial type = dragSerial(toplevel->shell(), serial);
-    if (!shellSurface || type == DragSerial::Invalid)
-        return;
-    shellSurface->startResize(edge, type == DragSerial::Touch);
+    if (const auto action = dragInteraction(toplevel->shell(), shellSurface, client, seat, serial))
+        shellSurface->startResize(edge, action->touchId.has_value(), action->touchId);
 }
 
 void xdg_toplevel_set_max_size(wl_client*, wl_resource* resource, int32_t width, int32_t height)
@@ -606,6 +614,7 @@ public:
             xdg_popup_send_popup_done(popup);
             wl_client_flush(wl_resource_get_client(popup));
         });
+        surfaceData->popup = this;
     }
 
     WaylandPopup(const WaylandPopup&) = delete;
@@ -618,8 +627,10 @@ public:
             shellSurface->setCloseCallback({});
             shellSurface->clearRole();
         }
-        if (WaylandXdgSurface* surfaceData = *m_token)
+        if (WaylandXdgSurface* surfaceData = *m_token) {
             surfaceData->hasRoleObject = false;
+            surfaceData->popup = nullptr;
+        }
     }
 
     ShellSurface* shellSurface() const
@@ -639,8 +650,50 @@ public:
     std::optional<WaylandPositioner> waitingPositioner;
     // Where the coordinates its positioners use lie in its parent's.
     base::Point anchorOffset;
-    // The client of a grab asked for while it waited for a parent.
-    wl_client* pendingGrab = nullptr;
+    ResourceReference pendingSeat;
+    std::optional<uint32_t> pendingGrab;
+    std::optional<uint32_t> grantedGrab;
+
+    wl_client* client() const { return wl_resource_get_client(m_resource); }
+
+    bool tryGrab(wl_resource* seatResource, uint32_t serial)
+    {
+        auto* seat = seatForInteraction(shell(), seatResource);
+        auto* target = shellSurface();
+        auto* parent = target ? target->popupParent() : nullptr;
+        if (!seat || !parent)
+            return false;
+
+        // A submenu can extend its parent's existing grab using the same
+        // serial. That proof is valid only while the parent heads the grab.
+        const auto& grabs = shell()->windowManager()->popupGrabs();
+        bool inherited = false;
+        if (parent->role() == ShellSurface::Role::Popup) {
+            if (grabs.empty() || grabs.back() != parent || parent->grabClient() != client())
+                return false;
+            for (const auto* entry : liveXdgSurfaces()) {
+                if (entry->shellSurface.get() == parent && entry->popup) {
+                    inherited = entry->popup->grantedGrab == serial;
+                    break;
+                }
+            }
+        }
+
+        if (!inherited) {
+            auto* tracker = shell()->serialTracker();
+            const auto action = tracker->interaction(serial, client(), true);
+            auto* source = action ? surfaceFromResource(action->surface) : nullptr;
+            const auto* anchor = target->popupAnchorSurface();
+            if (!surfaceWithin(source, anchor ? anchor : parent->rootSurface()))
+                return false;
+            if (action->touchId && !seat->touchPointOn(source, action->touchId))
+                return false;
+            tracker->markPopupInteractionUsed(serial);
+        }
+        grantedGrab = serial;
+        target->grab(client());
+        return true;
+    }
 
 private:
     wl_resource* m_resource;
@@ -667,21 +720,28 @@ void xdg_popup_destroy(wl_client*, wl_resource* resource)
     wl_resource_destroy(resource);
 }
 
-void xdg_popup_grab(wl_client* client, wl_resource* resource, wl_resource*, uint32_t)
+void xdg_popup_grab(wl_client*, wl_resource* resource, wl_resource* seat, uint32_t serial)
 {
     auto* popup = getUserDataAs<WaylandPopup>(resource);
     ShellSurface* shellSurface = popup->shellSurface();
-    if (!shellSurface) {
+    if (!shellSurface || shellSurface->window()) {
         wl_resource_post_error(resource, XDG_POPUP_ERROR_INVALID_GRAB,
-                               "the surface has already been destroyed");
+                               "cannot grab an already mapped or destroyed popup");
         return;
     }
-    // Taken once the popup has its parent.
+    if (popup->grantedGrab)
+        return;
     if (popup->waitingPositioner) {
-        popup->pendingGrab = client;
+        // No grab is granted until the status-item extension supplies its
+        // anchor and the request can be validated against that surface.
+        popup->pendingSeat.reset(seat);
+        popup->pendingGrab = serial;
         return;
     }
-    shellSurface->grab(client);
+    if (popup->tryGrab(seat, serial)) {
+        return;
+    }
+    shellSurface->dismissPopup();
 }
 
 void xdg_popup_reposition(wl_client*, wl_resource* resource, wl_resource* positionerResource,
@@ -974,8 +1034,12 @@ ParentlessPopupResult adoptParentlessPopup(wl_resource* popupResource, wm::Shell
         return ParentlessPopupResult::Dismissed;
     }
     popup->anchorOffset = anchorOffset;
-    if (wl_client* client = std::exchange(popup->pendingGrab, nullptr))
-        shellSurface->grab(client);
+    if (const auto grab = std::exchange(popup->pendingGrab, std::nullopt);
+        grab && !popup->tryGrab(popup->pendingSeat.get(), *grab)) {
+        shellSurface->dismissPopup();
+        return ParentlessPopupResult::Dismissed;
+    }
+    popup->pendingSeat.reset(nullptr);
     shellSurface->configurePopup();
     return ParentlessPopupResult::Adopted;
 }

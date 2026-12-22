@@ -170,13 +170,15 @@ public:
     void setFullscreenOutput(const std::string &waylandName);
 
     // The protocol layer checks the serial. `byTouch` fails without a touch point down on the window.
-    bool startMove(bool byTouch = false);
-    bool startResize(ResizeEdge edge, bool byTouch = false);
+    bool startMove(bool byTouch = false, std::optional<int32_t> contact = std::nullopt);
+    bool startResize(ResizeEdge edge, bool byTouch = false,
+                     std::optional<int32_t> contact = std::nullopt);
 
     void close();
 
     // `client` is only compared; null is the shell's own menus.
     void grab(const void *client = nullptr);
+    void dismissPopup();
 
     const void *grabClient() const { return m_grabClient; }
 
@@ -352,6 +354,7 @@ private:
     const void *m_grabClient = nullptr;
     compositor::Surface *m_popupAnchorSurface = nullptr;
     bool m_popupMapped = false;
+    bool m_popupDismissed = false;
 };
 
 } // namespace cutefish::wm

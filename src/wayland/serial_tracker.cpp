@@ -71,6 +71,10 @@ void SerialTracker::shutdown()
     m_display = nullptr;
     for (auto &entry : m_activationSerials)
         entry.recipient.reset(nullptr);
+    for (auto &entry : m_interactions) {
+        entry.device.reset(nullptr);
+        entry.surface.reset(nullptr);
+    }
 }
 
 uint32_t SerialTracker::nextSerial(EventType type)
@@ -136,6 +140,47 @@ bool SerialTracker::consumeActivationSerial(uint32_t serial, wl_client *client)
         return false;
     entry.recipient.reset(nullptr);
     return true;
+}
+
+void SerialTracker::recordInteraction(uint32_t serial, wl_resource *device, wl_resource *surface,
+                                      std::optional<int32_t> touchId)
+{
+    if (!surface)
+        return;
+    auto &entry = m_interactions[serial % m_interactions.size()];
+    entry.serial = serial;
+    entry.device.reset(device);
+    entry.surface.reset(surface);
+    entry.time = std::chrono::steady_clock::now();
+    entry.touchId = touchId;
+}
+
+void SerialTracker::clearInteractions(wl_resource *device, std::optional<int32_t> touchId)
+{
+    for (auto &entry : m_interactions) {
+        if (entry.device.get() == device && (!touchId || entry.touchId == touchId)) {
+            entry.device.reset(nullptr);
+            entry.surface.reset(nullptr);
+        }
+    }
+}
+
+std::optional<SerialTracker::Interaction> SerialTracker::interaction(uint32_t serial,
+                                                                      wl_client *client,
+                                                                      bool forPopup) const
+{
+    const auto &entry = m_interactions[serial % m_interactions.size()];
+    if (entry.serial != serial || !entry.device.get() || !entry.surface.get()
+        || wl_resource_get_client(entry.device.get()) != client
+        || (forPopup && (entry.time <= m_lastPopupInteraction
+                        || std::chrono::steady_clock::now() - entry.time > std::chrono::seconds(5))))
+        return std::nullopt;
+    return Interaction {entry.surface.get(), entry.touchId};
+}
+
+void SerialTracker::markPopupInteractionUsed(uint32_t serial)
+{
+    m_lastPopupInteraction = m_interactions[serial % m_interactions.size()].time;
 }
 
 std::string SerialTracker::toString() const

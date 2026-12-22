@@ -149,7 +149,7 @@ void ShellSurface::clearRole()
         return;
 
     if (m_role == Role::Popup) {
-        if (m_popupMapped)
+        if (m_popupMapped || m_hasGrab)
             unmapPopup();
         if (m_parentShell) {
             m_parentShell->removeChildShell(this);
@@ -395,25 +395,25 @@ void ShellSurface::setFullscreenOutput(const std::string &waylandName)
     }
 }
 
-bool ShellSurface::startMove(bool byTouch)
+bool ShellSurface::startMove(bool byTouch, std::optional<int32_t> contact)
 {
     if (!m_window || !m_manager->seat())
         return false;
     input::Seat *seat = m_manager->seat();
     if (byTouch) {
-        const auto point = seat->touchPointOn(m_window->rootSurface());
+        const auto point = seat->touchPointOn(m_window->rootSurface(), contact);
         return point && m_manager->eventHandler()->beginMove(m_window, point->location, point->id);
     }
     return m_manager->eventHandler()->beginMove(m_window, seat->pointerLocation());
 }
 
-bool ShellSurface::startResize(ResizeEdge edge, bool byTouch)
+bool ShellSurface::startResize(ResizeEdge edge, bool byTouch, std::optional<int32_t> contact)
 {
     if (!m_window || !m_manager->seat())
         return false;
     input::Seat *seat = m_manager->seat();
     if (byTouch) {
-        const auto point = seat->touchPointOn(m_window->rootSurface());
+        const auto point = seat->touchPointOn(m_window->rootSurface(), contact);
         return point
                 && m_manager->eventHandler()->beginResize(m_window, edge, point->location, point->id);
     }

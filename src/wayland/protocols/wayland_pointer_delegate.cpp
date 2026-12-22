@@ -63,6 +63,7 @@ void WaylandPointerDelegate::onPointerEnter(compositor::Surface *surface,
     if (!surfaceResource)
         return;
     m_pendingValue120 = {};
+    m_focusSurface.reset(surfaceResource);
 
     // Buttons already down are not reported before the enter; the flags only seed our own state.
     const auto serial = m_serialTracker->nextSerial(SerialTracker::POINTER_ENTER);
@@ -82,6 +83,8 @@ void WaylandPointerDelegate::onPointerEnter(compositor::Surface *surface,
 void WaylandPointerDelegate::onPointerLeave(compositor::Surface *surface)
 {
     m_enterSerial.reset();
+    m_focusSurface.reset(nullptr);
+    m_serialTracker->clearInteractions(m_pointerResource);
     wl_resource *surfaceResource = getSurfaceResource(surface);
     if (!surfaceResource)
         return;
@@ -129,8 +132,10 @@ void WaylandPointerDelegate::onPointerButton(input::Timestamp timestamp,
             m_selection->recordSerial(client(), serial);
         if (pressed)
             m_serialTracker->recordActivationSerial(serial, m_pointerResource);
-        if (pressed && m_seat)
+        if (pressed && m_seat) {
             m_seat->recordDragSerial(serial, button.flag);
+            m_serialTracker->recordInteraction(serial, m_pointerResource, m_focusSurface.get());
+        }
         wl_pointer_send_button(
                 m_pointerResource, serial, timePointToMilliseconds(timestamp), button.value,
                 pressed ? WL_POINTER_BUTTON_STATE_PRESSED : WL_POINTER_BUTTON_STATE_RELEASED);

@@ -235,7 +235,8 @@ public:
     };
 
     // What a move or resize requested with a touch-down serial follows.
-    std::optional<TouchPoint> touchPointOn(const compositor::Surface *root) const;
+    std::optional<TouchPoint> touchPointOn(const compositor::Surface *root,
+                                           std::optional<int32_t> contact = std::nullopt) const;
     // Takes point `id` from the clients that have it. Each is sent a cancel,
     // which ends every point it had.
     void takeTouchPoint(int32_t id);

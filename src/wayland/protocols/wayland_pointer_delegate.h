@@ -14,6 +14,7 @@
 
 #include "clipboard/selection.h"
 #include "input/pointer_delegate.h"
+#include "wayland/resource_reference.h"
 
 namespace cutefish::input {
 class Seat;
@@ -59,6 +60,7 @@ private:
     std::array<int, 2> m_pendingValue120 {};
 
     wl_resource* const m_pointerResource;
+    ResourceReference m_focusSurface;
     SerialTracker* const m_serialTracker;
     base::WeakPtr<clipboard::SelectionController> m_selection;
 };

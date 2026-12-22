@@ -42,6 +42,7 @@ bool ShellSurface::setPopup(ShellSurface *parent, const base::Rect &bounds)
     }
 
     m_role = Role::Popup;
+    m_popupDismissed = false;
     m_surface->setHasRole(true);
     m_parentShell = parent;
     parent->addChildShell(this);
@@ -58,9 +59,19 @@ void ShellSurface::grab(const void *client)
     m_manager->pushPopupGrab(this);
 }
 
+void ShellSurface::dismissPopup()
+{
+    if (m_popupDismissed)
+        return;
+    m_popupDismissed = true;
+    if (m_popupMapped || m_hasGrab)
+        unmapPopup();
+    close();
+}
+
 void ShellSurface::reposition(const base::Rect &bounds)
 {
-    if (m_role != Role::Popup)
+    if (m_role != Role::Popup || m_popupDismissed)
         return;
     if (m_popupConfigureCallback) {
         sendPopupConfigure(bounds, true);
@@ -106,7 +117,7 @@ base::Point ShellSurface::absoluteOrigin() const
 
 void ShellSurface::mapPopup()
 {
-    if (!m_parentShell || !m_parentShell->window()) {
+    if (m_popupDismissed || !m_parentShell || !m_parentShell->window()) {
         m_surface->setHidden(true);
         return;
     }
