@@ -6,11 +6,12 @@
 #define CUTEFISH_AUTH_AUTH_CONTROLLER_H
 
 #include <map>
+#include <optional>
 #include <memory>
 #include <string>
 #include <vector>
 
-#include "auth/login_sessions.h"
+#include "auth/auth_backend.h"
 #include "base/signal.h"
 
 namespace cutefish::accounts {
@@ -18,8 +19,6 @@ class UserAccount;
 }
 
 namespace cutefish::auth {
-
-class AuthBackend;
 
 class AuthController
 {
@@ -53,6 +52,11 @@ public:
     bool failed() const { return m_state == Failed; }
     bool succeeded() const { return m_state == Succeeded; }
 
+    bool interactive() const { return m_mode == Login && m_backend->interactive(); }
+    const std::optional<AuthPrompt> &prompt() const { return m_prompt; }
+    const std::string &noticeText() const { return m_notice; }
+    bool noticeIsError() const { return m_noticeIsError; }
+
     bool canSelectUser() const { return m_mode == Login; }
 
     // Lock only: off for a user who has no password, as on the live medium.
@@ -85,6 +89,7 @@ public:
     void start();
     // Wipes the password it is given once it holds it as a Secret.
     void authenticate(std::string password);
+    void cancelConversation();
     void unlockWithoutPassword();
     void reset();
     // Someone is at the lock screen: the reader, which stops after a while
@@ -103,6 +108,7 @@ public:
     static constexpr int kFingerprintAttempts = 5;
 
     base::Signal<> stateChanged;
+    base::Signal<> conversationChanged;
     base::Signal<> userChanged;
     base::Signal<> sessionChanged;
     base::Signal<> sessionsChanged;
@@ -131,6 +137,9 @@ private:
     std::string m_iconSource;
     std::string m_iconStamp;
     std::string m_errorMessage;
+    std::optional<AuthPrompt> m_prompt;
+    std::string m_notice;
+    bool m_noticeIsError = false;
     int m_fingerprintFailures = 0;
     bool m_started = false;
     bool m_sleeping = false;

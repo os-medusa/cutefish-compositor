@@ -80,6 +80,8 @@ public:
     // Off for a user who has no password; the login screen always asks for one.
     void setPasswordRequired(bool required) { m_passwordRequired = required; }
 
+    void setLoginHandoff(std::function<void()> handoff) { m_loginHandoff = std::move(handoff); }
+
     // Nothing queues one while the panel is idle.
     bool isRefreshPending() const { return m_refresh.isActive(); }
 
@@ -155,6 +157,7 @@ private:
     std::vector<base::Subscription> m_controllerSubscriptions;
     std::optional<std::map<std::string, std::string>> m_greeterLanguage;
     std::function<bool(const std::string &)> m_keyboardLayoutApplier;
+    std::function<void()> m_loginHandoff;
     std::optional<std::string> m_greeterKeyboardLayout;
     std::unique_ptr<ui::EmbeddedWindow> m_window;
     std::unique_ptr<toolkit::PanelTexture> m_panel;

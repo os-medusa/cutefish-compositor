@@ -36,8 +36,7 @@ GreetdBackend::GreetdBackend()
 {
     m_timeout.setSingleShot(true);
     m_timeout.onTimeout = [this] {
-        closeSocket();
-        fail();
+        connectionFailed();
     };
 }
 
@@ -50,21 +49,22 @@ GreetdBackend::~GreetdBackend()
 
 void GreetdBackend::start()
 {
+    // Connect on a deliberate attempt so a service outage is recoverable.
+}
+
+bool GreetdBackend::connectSocket()
+{
     const char *path = getenv("GREETD_SOCK");
     sockaddr_un address {};
-    if (!path || !*path || strlen(path) >= sizeof(address.sun_path)) {
-        fail();
-        return;
-    }
-    closeSocket();
+    if (!path || !*path || strlen(path) >= sizeof(address.sun_path))
+        return false;
     m_socket = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
     address.sun_family = AF_UNIX;
     strcpy(address.sun_path, path);
     if (m_socket < 0
         || connect(m_socket, reinterpret_cast<const sockaddr *>(&address), sizeof(address)) != 0) {
         closeSocket();
-        fail();
-        return;
+        return false;
     }
     m_watch = m_loop.watch(m_socket, EPOLLIN, [this](uint32_t events) {
         if (events & EPOLLOUT)
@@ -72,19 +72,27 @@ void GreetdBackend::start()
         if (m_socket >= 0 && (events & (EPOLLIN | EPOLLHUP | EPOLLERR)))
             readResponses();
     });
+    if (!m_watch) {
+        closeSocket();
+        return false;
+    }
+    return true;
 }
 
-void GreetdBackend::authenticate(const std::string &userName, Secret secret)
+void GreetdBackend::authenticate(const std::string &userName, Secret)
 {
     if (m_phase == Phase::Authenticating || m_phase == Phase::Starting
         || m_phase == Phase::Complete)
         return;
-    if (userName.empty() || secret.isEmpty() || m_socket < 0) {
+    if (userName.empty()) {
         fail();
         return;
     }
+    if (m_socket < 0 && !connectSocket()) {
+        connectionFailed();
+        return;
+    }
     m_userName = userName;
-    m_pending = std::move(secret);
     m_retry = true;
     if (m_phase == Phase::Cancelling)
         return;
@@ -106,9 +114,9 @@ void GreetdBackend::createSession()
 
 void GreetdBackend::reset()
 {
-    m_pending.clear();
     m_retry = false;
-    if (m_phase == Phase::Idle && m_sessionOpen) {
+    if (m_sessionOpen && (m_phase == Phase::Idle || m_waitingForResponse)) {
+        m_waitingForResponse = false;
         m_phase = Phase::Cancelling;
         send(base::json::Value::object({{"type", "cancel_session"}}));
     }
@@ -117,7 +125,7 @@ void GreetdBackend::reset()
 void GreetdBackend::send(const base::json::Value &request)
 {
     if (m_socket < 0) {
-        fail();
+        connectionFailed();
         return;
     }
     std::string payload = request.serialize();
@@ -126,7 +134,8 @@ void GreetdBackend::send(const base::json::Value &request)
     m_output += payload;
     explicit_bzero(payload.data(), payload.size());
     flush();
-    m_timeout.start(std::chrono::milliseconds(30000));
+    if (m_socket >= 0)
+        m_timeout.start(std::chrono::milliseconds(30000));
 }
 
 void GreetdBackend::flush()
@@ -138,8 +147,7 @@ void GreetdBackend::flush()
         if (written < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
             break;
         if (written <= 0) {
-            closeSocket();
-            fail();
+            connectionFailed();
             return;
         }
         explicit_bzero(m_output.data(), size_t(written));
@@ -157,33 +165,33 @@ void GreetdBackend::readResponses()
         if (received < 0 && errno == EINTR)
             continue;
         if (received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-            break;
+            return;
         if (received <= 0) {
-            closeSocket();
-            fail();
+            connectionFailed();
             return;
         }
         m_buffer.append(chunk, size_t(received));
-    }
-    while (m_buffer.size() >= 4) {
-        uint32_t length;
-        memcpy(&length, m_buffer.data(), 4);
-        if (length > 65536) {
-            closeSocket();
-            fail();
-            return;
+        // Parse incrementally, before seeing EOF, and bound partial frames.
+        while (m_socket >= 0 && m_buffer.size() >= sizeof(uint32_t)) {
+            uint32_t length;
+            memcpy(&length, m_buffer.data(), sizeof(length));
+            if (length > 65536) {
+                connectionFailed();
+                return;
+            }
+            if (m_buffer.size() < sizeof(length) + size_t(length))
+                break;
+            const auto document = base::json::Value::parse(
+                    std::string_view(m_buffer).substr(sizeof(length), length));
+            m_buffer.erase(0, sizeof(length) + size_t(length));
+            if (!document || !document->isObject() || m_waitingForResponse
+                || m_phase == Phase::Idle || m_phase == Phase::Complete) {
+                connectionFailed();
+                return;
+            }
+            m_timeout.stop();
+            handleResponse(*document);
         }
-        if (m_buffer.size() < 4 + size_t(length))
-            return;
-        const std::optional<base::json::Value> document =
-                base::json::Value::parse(std::string_view(m_buffer).substr(4, length));
-        m_buffer.erase(0, 4 + size_t(length));
-        m_timeout.stop();
-        if (!document || !document->isObject()) {
-            fail();
-            return;
-        }
-        handleResponse(*document);
     }
 }
 
@@ -201,7 +209,6 @@ void GreetdBackend::handleResponse(const base::json::Value &response)
             if (m_retry)
                 createSession();
         } else if (m_phase == Phase::Authenticating) {
-            m_pending.clear();
             m_phase = Phase::Starting;
             // The command and environment are for greetd; cutefish-dm starts
             // the session its id names and sets the environment itself.
@@ -226,16 +233,26 @@ void GreetdBackend::handleResponse(const base::json::Value &response)
         return;
     }
     const std::string kind = response["auth_message_type"].toString();
-    base::json::Value answer;
-    if (kind == "secret" && !m_pending.isEmpty()) {
-        answer = base::json::Value(std::string_view(m_pending.constData(), m_pending.size()));
-        m_pending.clear();
-    } else if (kind == "visible") {
-        answer = m_userName;
-    } else if (kind != "info" && kind != "error") {
-        fail();
-        return;
+    const std::string message = response["auth_message"].toString();
+    if (kind == "secret" || kind == "visible") {
+        m_waitingForResponse = true;
+        prompted(AuthPrompt {message, kind == "secret"});
+    } else if (kind == "info" || kind == "error") {
+        notice(message, kind == "error");
+        send(base::json::Value::object({{"response", base::json::Value()}, {"type", "post_auth_message_response"}}));
+    } else {
+        connectionFailed();
     }
+}
+
+void GreetdBackend::respond(Secret response)
+{
+    if (m_phase != Phase::Authenticating || !m_waitingForResponse)
+        return;
+    m_waitingForResponse = false;
+    const char *data = response.isEmpty() ? "" : response.constData();
+    base::json::Value answer(std::string_view(data, response.size()));
+    response.clear();
     send(base::json::Value::object(
             {{"response", std::move(answer)}, {"type", "post_auth_message_response"}}));
 }
@@ -248,12 +265,26 @@ void GreetdBackend::closeSocket()
         close(std::exchange(m_socket, -1));
     explicit_bzero(m_output.data(), m_output.size());
     m_output.clear();
+    m_buffer.clear();
+    m_waitingForResponse = false;
+    m_sessionOpen = false;
+}
+
+void GreetdBackend::connectionFailed()
+{
+    closeSocket();
+    m_timeout.stop();
+    m_retry = false;
+    if (m_phase == Phase::Complete)
+        return;
+    m_phase = Phase::Idle;
+    failed(tr("Authentication service unavailable"));
 }
 
 void GreetdBackend::fail()
 {
     m_timeout.stop();
-    m_pending.clear();
+    m_waitingForResponse = false;
     m_retry = false;
     if (m_phase == Phase::Complete)
         return;

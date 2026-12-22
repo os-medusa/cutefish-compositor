@@ -831,6 +831,7 @@ public:
     }
 
     void updateColor() { setTextColor(isEnabled() ? kWhite : white(0.45)); }
+    bool activationOnly = false;
 
 protected:
     void enabledChanged() override
@@ -841,6 +842,11 @@ protected:
 
     bool keyPress(const ui::KeyEvent &event) override
     {
+        if (activationOnly) {
+            if ((event.key == XKB_KEY_Return || event.key == XKB_KEY_KP_Enter) && onAccepted)
+                onAccepted();
+            return true;
+        }
         switch (event.key) {
         case XKB_KEY_XF86Copy:
         case XKB_KEY_XF86Cut:
@@ -949,9 +955,12 @@ public:
                 onEdited();
         };
         m_input->onAccepted = [this] {
-            if (m_input->text().empty() || !onAccepted)
+            if (!m_enabled || (!m_allowEmpty && m_input->text().empty()) || !onAccepted)
                 return;
-            onAccepted(m_input->text());
+            std::string answer = m_input->text();
+            if (m_allowEmpty)
+                clear();
+            onAccepted(std::move(answer));
         };
         m_go = m_pill->addChild<GoButton>(window, this);
         m_caption = addChild<RaisedLabel>(13, 400, white(0.76), kBlack.withAlpha(0.35));
@@ -969,7 +978,7 @@ public:
         m_shake.onFinished = [this] { setShakeOffset(0); };
     }
 
-    std::function<void(const std::string &password)> onAccepted;
+    std::function<void(std::string answer)> onAccepted;
     std::function<void()> onEdited;
     std::function<void()> onRevealRequested;
 
@@ -999,6 +1008,18 @@ public:
     {
         m_prompt->setText(text);
         m_pill->requestLayout();
+    }
+
+    void configureConversation(bool waiting, bool secret, const std::string &placeholder)
+    {
+        if (m_waitingForPromptResponse && !waiting)
+            clear();
+        m_waitingForPromptResponse = waiting;
+        m_allowEmpty = true;
+        m_input->activationOnly = !waiting;
+        m_input->setEchoMode(secret ? ui::TextField::EchoMode::Password : ui::TextField::EchoMode::Normal);
+        setPlaceholder(placeholder);
+        update();
     }
 
     void setFieldEnabled(bool enabled)
@@ -1095,7 +1116,8 @@ private:
 
         void update()
         {
-            const bool active = m_field->m_enabled && !m_field->m_input->text().empty();
+            const bool active = m_field->m_enabled
+                    && (m_field->m_allowEmpty || !m_field->m_input->text().empty());
             setEnabled(active);
             const bool hovered = containsMouse() && active;
             m_color = white(hovered && isPressed() ? 0.14 : hovered ? 0.32 : 0.22);
@@ -1162,6 +1184,8 @@ private:
     double m_shakeOffset = 0;
     double m_shakeFrom = 0;
     bool m_enabled = true;
+    bool m_allowEmpty = false;
+    bool m_waitingForPromptResponse = false;
     bool m_keyboardFocused = false;
 };
 
@@ -1178,8 +1202,9 @@ public:
         m_opacity.setTarget(0);
     }
 
-    void setMessage(const std::string &message, bool shown)
+    void setMessage(const std::string &message, bool shown, bool isError = true)
     {
+        m_label->setColor(isError ? ui::Color {255, 184, 184, 255} : kWhite);
         m_label->setText(message);
         m_opacity.setTarget(shown && !message.empty() ? 1 : 0);
         requestLayout();
@@ -1329,6 +1354,15 @@ AuthScreen::AuthScreen(ui::Window *window, AuthController *controller)
         hints.fillWidth = true;
         m_userName->setLayoutHints(hints);
     }
+    if (m_controller->interactive()) {
+        m_prompt = m_pod->addChild<RaisedLabel>(14, 500, kWhite, kBlack.withAlpha(0.35));
+        m_prompt->setName("authentication-prompt");
+        m_prompt->setLayoutHints(centred(true));
+        m_prompt->setTextAlignment(ui::Label::TextAlignment::Center);
+        m_prompt->setWrap(true);
+        m_prompt->setMaximumLineCount(4);
+        m_prompt->setVisible(false);
+    }
     m_password = m_pod->addChild<PasswordField>(window);
     m_password->setName("password-field");
     m_password->setLayoutHints(centred(true));
@@ -1377,8 +1411,8 @@ AuthScreen::AuthScreen(ui::Window *window, AuthController *controller)
         m_controller->setSessionIndex(index);
         focusPassword();
     };
-    m_password->onAccepted = [this](const std::string &password) {
-        m_controller->authenticate(password);
+    m_password->onAccepted = [this](std::string answer) {
+        m_controller->authenticate(std::move(answer));
     };
     m_unlock->onAccepted = [this] { m_controller->unlockWithoutPassword(); };
     m_password->onEdited = [this] {
@@ -1412,19 +1446,17 @@ AuthScreen::AuthScreen(ui::Window *window, AuthController *controller)
         m_sessions->setCurrentIndex(m_controller->sessionIndex());
         m_sessions->setMenuVisible(m_controller->canSelectSession());
     };
-    const auto stateChanged = [this] {
-        const bool enabled = !m_controller->busy() && !m_controller->succeeded();
-        m_password->setFieldEnabled(enabled);
-        m_userName->input()->setEnabled(enabled);
-        m_sessions->setMenuEnabled(enabled);
-        updateSwappable();
-        m_error->setMessage(m_controller->errorMessage(), m_controller->failed());
-    };
+    const auto stateChanged = [this] { updateAuthentication(); };
     m_subscriptions.push_back(m_controller->userChanged.connect(userChanged));
     m_subscriptions.push_back(m_controller->usersChanged.connect(usersChanged));
     m_subscriptions.push_back(m_controller->sessionsChanged.connect(sessionsChanged));
     m_subscriptions.push_back(m_controller->sessionChanged.connect(sessionsChanged));
     m_subscriptions.push_back(m_controller->stateChanged.connect(stateChanged));
+    m_subscriptions.push_back(m_controller->conversationChanged.connect([this] {
+        updateAuthentication();
+        if (m_controller->prompt())
+            focusPassword();
+    }));
     m_subscriptions.push_back(m_controller->fingerprintChanged.connect([this] { updateFingerprint(); }));
     m_subscriptions.push_back(m_controller->passwordAsked.connect([this] {
         revealPassword();
@@ -1456,10 +1488,33 @@ AuthScreen::~AuthScreen()
 void AuthScreen::retranslate()
 {
     m_userName->retranslate();
-    m_password->setPlaceholder(tr("Enter Password"));
+    updateAuthentication();
     updateFingerprint();
     m_unlock->retranslate();
     tick();
+}
+
+void AuthScreen::updateAuthentication()
+{
+    const bool enabled = !m_controller->busy() && !m_controller->succeeded();
+    const auto &prompt = m_controller->prompt();
+    if (m_prompt) {
+        m_prompt->setText(prompt ? prompt->text : "");
+        m_prompt->setVisible(prompt && !prompt->text.empty());
+        m_password->configureConversation(prompt.has_value(), !prompt || prompt->secret,
+                                           prompt ? tr("Enter Response") : tr("Continue"));
+    } else {
+        m_password->setPlaceholder(tr("Enter Password"));
+    }
+    m_password->setFieldEnabled(enabled || prompt.has_value());
+    m_userName->input()->setEnabled(enabled);
+    m_sessions->setMenuEnabled(enabled);
+    updateSwappable();
+    if (m_controller->failed())
+        m_error->setMessage(m_controller->errorMessage(), true);
+    else
+        m_error->setMessage(m_controller->noticeText(), m_controller->busy(),
+                            m_controller->noticeIsError());
 }
 
 void AuthScreen::updateFingerprint()

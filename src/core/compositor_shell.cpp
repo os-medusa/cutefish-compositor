@@ -604,6 +604,15 @@ bool CompositorShell::init()
     m_authUi.setPointerLocator([this] {
         return m_seat.cursorPosition();
     });
+    if (m_options.greetd) {
+        m_authUi.setLoginHandoff([this] {
+            // Tear down after the authentication and socket callbacks unwind.
+            mainLoop()->post([this] {
+                stop();
+                mainLoop()->quit();
+            });
+        });
+    }
     m_screenSaver.registerService();
     if (!m_options.noDrm && !m_options.login)
         m_sleepLock.start();

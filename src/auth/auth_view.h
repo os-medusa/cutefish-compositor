@@ -70,6 +70,7 @@ protected:
 
 private:
     void retranslate();
+    void updateAuthentication();
     void updateFingerprint();
     void closeMenus(ui::PointF position);
     bool canSwitchUser() const;
@@ -89,6 +90,7 @@ private:
     ui::ColumnLayout *m_pod = nullptr;
     UserView *m_user = nullptr;
     UserNameField *m_userName = nullptr;
+    RaisedLabel *m_prompt = nullptr;
     PasswordField *m_password = nullptr;
     HintLabel *m_fingerprint = nullptr;
     bool m_passwordRevealed = false;

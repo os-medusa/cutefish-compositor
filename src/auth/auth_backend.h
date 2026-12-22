@@ -13,6 +13,11 @@
 
 namespace cutefish::auth {
 
+struct AuthPrompt {
+    std::string text;
+    bool secret;
+};
+
 class AuthBackend
 {
 public:
@@ -35,6 +40,12 @@ public:
     virtual void reset() = 0;
 
     virtual void accept() = 0;
+
+    // An interactive backend asks for each response separately.
+    virtual bool interactive() const { return false; }
+    virtual void respond(Secret) { }
+    base::Signal<const AuthPrompt &> prompted;
+    base::Signal<const std::string &, bool> notice;
 
     // Chosen before authenticate(); only a login backend uses it.
     virtual void setSession(const LoginSession &) { }

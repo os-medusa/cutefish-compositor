@@ -24,6 +24,8 @@ public:
     void start() override;
     void authenticate(const std::string &userName, Secret secret) override;
     void reset() override;
+    bool interactive() const override { return true; }
+    void respond(Secret response) override;
 
     void accept() override { }
 
@@ -42,9 +44,11 @@ private:
     void flush();
     void readResponses();
     void handleResponse(const base::json::Value &response);
+    bool connectSocket();
     void createSession();
     void closeSocket();
     void fail();
+    void connectionFailed();
     base::EventLoop &m_loop;
     int m_socket = -1;
     int m_watch = 0;
@@ -53,7 +57,7 @@ private:
     // Written but not sent yet; wiped as it goes, since it may hold a secret.
     std::string m_output;
     std::string m_userName;
-    Secret m_pending;
+    bool m_waitingForResponse = false;
     LoginSession m_session;
     Phase m_phase = Phase::Idle;
     bool m_sessionOpen = false;

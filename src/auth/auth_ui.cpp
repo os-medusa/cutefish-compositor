@@ -327,8 +327,11 @@ void AuthUi::refresh()
         }
         m_controllerSubscriptions.push_back(
                 m_controller->authenticationSucceeded.connect([this, login] {
-                    // greetd owns login handoff; the greeter stays covered until it exits.
-                    if (!login && !m_resetPending) {
+                    if (login) {
+                        // Continue to cover the session until the greeter exits.
+                        if (m_loginHandoff)
+                            m_loginHandoff();
+                    } else if (!m_resetPending) {
                         m_authenticated = true;
                         m_session->requestUnlock();
                     }
@@ -585,8 +588,8 @@ bool AuthUi::onKey(input::Timestamp, uint32_t code, bool pressed)
         m_screen->revealPassword();
         m_controller->userActive();
     }
-    if (pressed && m_keyRepeat.enabled && m_xkb->keyRepeats(code) && !m_controller->busy()
-        && !m_controller->succeeded()) {
+    if (pressed && m_keyRepeat.enabled && m_xkb->keyRepeats(code) && !m_controller->succeeded()
+        && (!m_controller->busy() || m_controller->prompt())) {
         m_repeatCode = code;
         m_repeatFocus = m_window->focusView();
         m_repeatTimer.start(m_keyRepeat.delay);
@@ -601,6 +604,11 @@ bool AuthUi::sendKey(uint32_t code, bool pressed, bool repeat)
         return false;
     ui::KeyEvent event;
     event.key = m_xkb->keysym(code);
+    if (event.key == XKB_KEY_Escape && m_controller->prompt()) {
+        if (pressed)
+            m_controller->cancelConversation();
+        return true;
+    }
     event.keycode = code;
     event.modifiers = toolkitModifiers(m_xkb, m_convention);
     event.repeat = repeat;

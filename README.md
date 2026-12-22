@@ -24,6 +24,13 @@ sudo make install
 
 Pass `-DBUILD_TESTING=ON` to build the tests.
 
+## Display managers
+
+For stock greetd, set its default session command to
+`cutefish-compositor --greetd`. The compositor stays covered and exits
+after greetd confirms the session start. Cutefish's own display manager
+continues to use `cutefish-compositor --login` and owns the handoff itself.
+
 ## Open-source references
 
 Parts of the compositor were written with an open-source project as their

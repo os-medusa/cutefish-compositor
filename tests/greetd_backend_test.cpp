@@ -39,6 +39,7 @@ TEST(GreetdBackendTest, CancellationAcknowledgementCannotAuthenticate)
     controller.setUserName("test-user");
     controller.setSessions({{"gnome", "GNOME", {"gnome-session"}, {"XDG_SESSION_TYPE=wayland"}}});
     backend.start();
+    controller.authenticate({});
     int peer = -1;
     ASSERT_TRUE(test::runUntil([&] {
         peer = accept4(server, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
@@ -71,20 +72,38 @@ TEST(GreetdBackendTest, CancellationAcknowledgementCannotAuthenticate)
         return message;
     };
 
-    controller.authenticate("wrong");
     EXPECT_EQ(request()["type"].toString(), "create_session");
     send(Value::object({{"type", "error"}, {"error_type", "auth_error"}}));
     EXPECT_TRUE(test::runUntil([&] { return controller.failed(); }));
     controller.reset();
     EXPECT_EQ(request()["type"].toString(), "cancel_session");
-    controller.authenticate("right");
+    controller.authenticate({});
     send(Value::object({{"type", "success"}}));
     EXPECT_EQ(request()["type"].toString(), "create_session");
     EXPECT_EQ(successes, 0);
-    send(Value::object({{"type", "auth_message"}, {"auth_message_type", "secret"}}));
+    const auto prompt = [&](const char *kind, const char *label, bool secret) {
+        send(Value::object({{"type", "auth_message"}, {"auth_message_type", kind},
+                            {"auth_message", label}}));
+        ASSERT_TRUE(test::runUntil([&] { return controller.prompt().has_value(); }));
+        EXPECT_EQ(controller.prompt()->text, label);
+        EXPECT_EQ(controller.prompt()->secret, secret);
+    };
+    prompt("secret", "Password:", true);
+    controller.authenticate("right");
     const Value response = request();
     EXPECT_EQ(response["type"].toString(), "post_auth_message_response");
     EXPECT_EQ(response["response"].toString(), "right");
+    send(Value::object({{"type", "auth_message"}, {"auth_message_type", "info"},
+                        {"auth_message", "One more step."}}));
+    const Value notice = request();
+    EXPECT_EQ(notice["type"].toString(), "post_auth_message_response");
+    EXPECT_EQ(controller.noticeText(), "One more step.");
+    prompt("secret", "Verification code:", true);
+    controller.authenticate("test-code");
+    EXPECT_EQ(request()["response"].toString(), "test-code");
+    prompt("visible", "Department:", false);
+    controller.authenticate("accounting");
+    EXPECT_EQ(request()["response"].toString(), "accounting");
     send(Value::object({{"type", "success"}}));
     const Value start = request();
     EXPECT_EQ(start["type"].toString(), "start_session");
@@ -98,7 +117,30 @@ TEST(GreetdBackendTest, CancellationAcknowledgementCannotAuthenticate)
     send(Value::object({{"type", "error"}}));
     EXPECT_TRUE(test::runUntil([&] { return controller.failed(); }));
     EXPECT_EQ(successes, 0);
-    unsetenv("GREETD_SOCK");
+    // Recover from an ended transport without retaining a prompt or response.
     close(peer);
+    peer = -1;
+    // Let the compositor observe the disconnect before a new attempt.
+    bool disconnected = false;
+    auto failure = backend.failed.connect([&](const std::string &) { disconnected = true; });
+    ASSERT_TRUE(test::runUntil([&] { return disconnected; }));
+    controller.authenticate({});
+    ASSERT_TRUE(test::runUntil([&] {
+        peer = accept4(server, nullptr, nullptr, SOCK_CLOEXEC | SOCK_NONBLOCK);
+        return peer >= 0;
+    }));
+    EXPECT_EQ(request()["type"].toString(), "create_session");
+    EXPECT_FALSE(controller.prompt());
+    EXPECT_TRUE(controller.noticeText().empty());
+
+    // Final success wins even if the peer closes in the same dispatch.
+    send(Value::object({{"type", "success"}}));
+    EXPECT_EQ(request()["type"].toString(), "start_session");
+    EXPECT_EQ(successes, 0);
+    send(Value::object({{"type", "success"}}));
+    close(peer);
+    ASSERT_TRUE(test::runUntil([&] { return controller.succeeded(); }));
+    EXPECT_EQ(successes, 1);
+    unsetenv("GREETD_SOCK");
     close(server);
 }

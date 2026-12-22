@@ -25,6 +25,7 @@ struct CompositorOptions {
     bool wmDemoScript = false;
     std::string shellControlSocket;
     bool login = false;
+    bool greetd = false;
     // -1 when the session passed none.
     int readyFd = -1;
     std::vector<std::string> clipboardClients;

@@ -32,7 +32,8 @@ std::optional<CompositorOptions> CompositorOptions::parse(int argc, char **argv)
                       "Path of the control socket the session passes trusted shell connections "
                       "over.",
                       "path"});
-    parser.addOption({"login", "Start the internal login screen for greetd session handoff."});
+    parser.addOption({"login", "Start the internal login screen for cutefish-dm."});
+    parser.addOption({"greetd", "Start the internal login screen for stock greetd and exit on handoff."});
     parser.addOption({"ready-fd", "Session startup notification file descriptor.", "fd"});
     parser.addOption({"clipboard-client",
                       "Executable permitted to manage clipboard contents; may be repeated.", "path"});
@@ -111,7 +112,8 @@ std::optional<CompositorOptions> CompositorOptions::parse(int argc, char **argv)
     options.wmDemo = parser.isSet("wm-demo");
     options.wmDemoScript = parser.isSet("wm-demo-script");
     options.shellControlSocket = parser.value("shell-control-socket");
-    options.login = parser.isSet("login");
+    options.greetd = parser.isSet("greetd");
+    options.login = parser.isSet("login") || options.greetd;
     options.clipboardClients = parser.values("clipboard-client");
     options.captureClients = parser.values("capture-client");
     options.computerControlClients = parser.values("computer-control-client");

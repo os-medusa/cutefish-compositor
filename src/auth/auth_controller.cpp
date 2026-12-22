@@ -74,7 +74,10 @@ AuthController::AuthController(Mode mode, AuthBackend *backend)
     m_backendSubscriptions.push_back(m_backend->failed.connect([this](const std::string &message) {
         if (m_state == Succeeded)
             return;
+        m_prompt.reset();
+        m_notice.clear();
         setState(Failed, message);
+        conversationChanged();
         authenticationFailed();
         // authenticate() stopped the reader for the password that just failed.
         startFingerprint();
@@ -84,7 +87,10 @@ AuthController::AuthController(Mode mode, AuthBackend *backend)
         if (m_accepted || m_state != Authenticating)
             return;
         m_accepted = true;
+        m_prompt.reset();
+        m_notice.clear();
         setState(Succeeded);
+        conversationChanged();
         // accept() before the signal, so a handler that tears the process down
         // cannot run before the request that unlocks the session was sent.
         m_backend->accept();
@@ -118,6 +124,20 @@ AuthController::AuthController(Mode mode, AuthBackend *backend)
             m_backend->stopFingerprint();
     }));
     m_backendSubscriptions.push_back(m_backend->systemWoke.connect([this] { startFingerprint(); }));
+    m_backendSubscriptions.push_back(m_backend->prompted.connect([this](const AuthPrompt &prompt) {
+        if (!interactive() || !busy())
+            return;
+        m_prompt = prompt;
+        conversationChanged();
+    }));
+    m_backendSubscriptions.push_back(m_backend->notice.connect(
+            [this](const std::string &text, bool isError) {
+                if (!interactive() || !busy())
+                    return;
+                m_notice = text;
+                m_noticeIsError = isError;
+                conversationChanged();
+            }));
     resolveUser();
     if (m_mode == Login) {
         setUsers(findLoginUsers());
@@ -335,14 +355,36 @@ void AuthController::authenticate(std::string password)
 {
     Secret secret(password);
     wipeString(password);
-    if (!passwordRequired() || m_state == Authenticating || m_state == Succeeded)
+    if (!passwordRequired() || succeeded())
         return;
+    if (busy()) {
+        if (interactive() && m_prompt) {
+            m_prompt.reset();
+            conversationChanged();
+            m_backend->respond(std::move(secret));
+        }
+        return;
+    }
+    m_notice.clear();
+    if (interactive())
+        secret.clear(); // No answer is sent until the daemon supplies a prompt.
     // A typed password wins over a finger still being waited for.
     m_backend->stopFingerprint();
     setState(Authenticating);
     if (m_sessionIndex >= 0 && m_sessionIndex < int(m_sessions.size()))
         m_backend->setSession(m_sessions[size_t(m_sessionIndex)]);
     m_backend->authenticate(m_userName, std::move(secret));
+}
+
+void AuthController::cancelConversation()
+{
+    if (!interactive() || !busy() || !m_prompt)
+        return;
+    m_prompt.reset();
+    m_notice.clear();
+    m_backend->reset();
+    setState(Idle);
+    conversationChanged();
 }
 
 void AuthController::unlockWithoutPassword()
