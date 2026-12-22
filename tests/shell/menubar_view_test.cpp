@@ -18,6 +18,7 @@
 #include "dbus_test_client.h"
 #include "fake_renderer.h"
 #include "input/input_manager.h"
+#include "input/keyboard_settings.h"
 #include "input/seat.h"
 #include "loop_test_util.h"
 #include "scene/node.h"
@@ -127,6 +128,7 @@ protected:
     input::InputManager input {&seat};
     wm::WindowManager manager {&compositor, &seat};
     test::TemporaryDirectory directory;
+    input::KeyboardSettings keyboard {directory.filePath("compositor.conf")};
     std::unique_ptr<shell::Shell> shell;
     shell::MenuBarWindow *bar = nullptr;
     int time = 1000;
@@ -148,7 +150,7 @@ protected:
         directory.write("shell.conf", "");
         auto backend = std::make_unique<shell::MenuBar>(sessionBus(), dbus::Connection::system(core::mainLoop()),
                                                         &shell->tasks(), directory.filePath("shell.conf"));
-        bar = shell->addComponent(std::make_unique<shell::MenuBarWindow>(shell.get(), std::move(backend)));
+        bar = shell->addComponent(std::make_unique<shell::MenuBarWindow>(shell.get(), std::move(backend), &keyboard));
         frame();
     }
 
@@ -340,6 +342,36 @@ TEST_F(MenuBarViewTest, IndicatorsPickTheIcons)
     EXPECT_FALSE(bar->volumeIcon()->isVisible());
     EXPECT_FALSE(bar->networkIcon()->isVisible());
     bar->setIndicators(nullptr);
+}
+
+TEST_F(MenuBarViewTest, KeyboardLayoutMenuSelectsVariantsAndHidesForOneLayout)
+{
+    auto *icon = bar->keyboardLayoutIcon();
+    EXPECT_FALSE(icon->isVisible());
+    keyboard.setLayoutsApplier([](const std::vector<std::string> &, const std::string &) { return true; });
+    ASSERT_TRUE(keyboard.setLayouts({"us", "us-intl"}));
+    ASSERT_TRUE(keyboard.setLayout("us"));
+    frame();
+    ASSERT_TRUE(icon->isVisible());
+    EXPECT_EQ("US", icon->label());
+
+    const ui::RectF bounds = onScreen(icon);
+    click(bounds.x + bounds.width / 2, 16);
+    ASSERT_NE(nullptr, bar->controlMenu());
+    ASSERT_TRUE(bar->controlMenu()->isOpen());
+    key(KEY_DOWN);
+    key(KEY_DOWN);
+    key(KEY_ENTER);
+    EXPECT_EQ("us-intl", keyboard.layout());
+    EXPECT_EQ("US-INTL", icon->label());
+
+    const ui::RectF variant = onScreen(icon);
+    click(variant.x + variant.width / 2, 16);
+    ASSERT_TRUE(bar->controlMenu()->isOpen());
+    ASSERT_TRUE(keyboard.setLayouts({"us-intl"}));
+    frame();
+    EXPECT_FALSE(bar->controlMenu()->isOpen());
+    EXPECT_FALSE(icon->isVisible());
 }
 
 TEST_F(MenuBarViewTest, ARightClickOnAControlOffersToRemoveIt)

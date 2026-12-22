@@ -187,6 +187,6 @@ add_library(cutefish-shell-menubar-view STATIC
     src/shell/menubar/system_tray_view.h
 )
 target_link_libraries(cutefish-shell-menubar-view PUBLIC cutefish-shell cutefish-shell-bar-items
-    cutefish-shell-menubar cutefish-shell-wallpaper Cutefish::AudioClient)
+    cutefish-shell-menubar cutefish-shell-wallpaper Cutefish::AudioClient PRIVATE cutefish-keyboard-settings)
 target_link_libraries(cutefish-compositor PRIVATE cutefish-shell-menubar-view)
 include(src/shell/menubar/app_menus.cmake)
