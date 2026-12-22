@@ -128,15 +128,25 @@ void SurfaceNode::paint(render::Renderer &renderer, const base::Rect &absoluteGe
     // The wait is queued on the GPU, so composition does not block.
     renderer.waitFence(m_acquireFence);
     const float alpha = m_alpha * renderer.opacityScale;
-    if (m_contentShape) {
-        const auto region = *m_contentShape & base::Region(base::Rect(base::Point(), absoluteGeometry.size()));
-        for (const auto &rect : region) {
-            renderer.pushRoundedClip({base::RectF(rect.translated(absoluteGeometry.topLeft())), 0});
+    {
+        // Color metadata belongs to this surface, not to a buffer that other
+        // surfaces can share. Restore the caller's tag before drawing effects.
+        struct RestoreSourceColor {
+            render::Renderer &renderer;
+            render::ColorDescription previous;
+            ~RestoreSourceColor() { renderer.setSourceColorDescription(previous); }
+        } restore {renderer, renderer.sourceColorDescription()};
+        renderer.setSourceColorDescription(m_colorDescription);
+        if (m_contentShape) {
+            const auto region = *m_contentShape & base::Region(base::Rect(base::Point(), absoluteGeometry.size()));
+            for (const auto &rect : region) {
+                renderer.pushRoundedClip({base::RectF(rect.translated(absoluteGeometry.topLeft())), 0});
+                renderer.drawTextureMapped(m_texture.get(), absoluteGeometry, alpha, m_textureMapping);
+                renderer.popRoundedClip();
+            }
+        } else {
             renderer.drawTextureMapped(m_texture.get(), absoluteGeometry, alpha, m_textureMapping);
-            renderer.popRoundedClip();
         }
-    } else {
-        renderer.drawTextureMapped(m_texture.get(), absoluteGeometry, alpha, m_textureMapping);
     }
     paintContentGlass(renderer, absoluteGeometry);
     if (m_alpha > 0)

@@ -44,6 +44,21 @@ bool Scene::requiresFullRepaint(const base::Rect &viewport) const
     return visit(*m_root);
 }
 
+bool Scene::hasColorManagedContent(const base::Rect &viewport) const
+{
+    const auto visit = [&](const auto &self, const Node &node) -> bool {
+        if (node.hasNonDefaultColorDescription()
+            && (viewport.isEmpty() || node.absoluteGeometry().intersects(viewport)))
+            return true;
+        for (const Node *child : node.children()) {
+            if (self(self, *child))
+                return true;
+        }
+        return false;
+    };
+    return visit(visit, *m_root);
+}
+
 bool Scene::hasDamage(const render::OutputRenderContext &context) const
 {
     const auto tracker = m_damageTrackers.find(context.outputId);

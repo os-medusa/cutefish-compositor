@@ -92,6 +92,9 @@ public:
 
     virtual Content content() const { return Content::None; }
 
+    // Tags are applied with surface state, independently of texture upload.
+    virtual bool hasNonDefaultColorDescription() const { return false; }
+
     // Nothing inside can go on a hardware plane.
     virtual bool paintsSubtree() const { return false; }
 
