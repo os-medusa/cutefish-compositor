@@ -50,7 +50,9 @@ std::unique_ptr<EglRenderTarget> EglRenderTarget::createPbuffer(EGLDisplay displ
     const EGLSurface surface = eglCreatePbufferSurface(display, config, attributes);
     if (surface == EGL_NO_SURFACE)
         return nullptr;
-    return std::make_unique<EglRenderTarget>(display, surface, nullptr, size);
+    auto target = std::make_unique<EglRenderTarget>(display, surface, nullptr, size);
+    target->m_tenBitColor = configHasTenBitColor(display, config);
+    return target;
 }
 
 std::unique_ptr<EglRenderTarget> EglRenderTarget::create(EGLDisplay display, EGLConfig config,
@@ -73,8 +75,20 @@ std::unique_ptr<EglRenderTarget> EglRenderTarget::create(EGLDisplay display, EGL
     }
 
     auto target = std::make_unique<EglRenderTarget>(display, eglSurface, surface, size);
-
+    target->m_tenBitColor = configHasTenBitColor(display, config);
     return target;
+}
+
+bool EglRenderTarget::configHasTenBitColor(EGLDisplay display, EGLConfig config)
+{
+    if (!config)
+        return false;
+    for (EGLint channel : {EGL_RED_SIZE, EGL_GREEN_SIZE, EGL_BLUE_SIZE}) {
+        EGLint bits = 0;
+        if (!eglGetConfigAttrib(display, config, channel, &bits) || bits < 10)
+            return false;
+    }
+    return true;
 }
 
 base::Rect EglRenderTarget::prepareDamage(const base::Region &damage, const std::vector<base::Rect> &samples,

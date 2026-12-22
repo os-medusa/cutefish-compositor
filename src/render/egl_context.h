@@ -6,6 +6,7 @@
 
 #include <EGL/egl.h>
 #include <cstdint>
+#include <map>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -23,7 +24,8 @@ bool hasExtension(std::string_view list, std::string_view extension);
 class EglContext
 {
 public:
-    static std::shared_ptr<EglContext> create(gbm_device *device, uint32_t format);
+    static std::shared_ptr<EglContext> create(gbm_device *device, uint32_t format,
+                                              bool alternateFormats = false);
     static std::shared_ptr<EglContext> createSurfaceless(int alphaSize = 8);
     ~EglContext();
     EglContext(const EglContext &) = delete;
@@ -35,6 +37,10 @@ public:
 
     EGLConfig config() const { return m_config; }
 
+    // Zero selects the original visual. Changing visual is safe only with a
+    // configless context, so textures and GL state remain in the same context.
+    EGLConfig windowConfig(uint32_t format) const;
+
     bool supports(const char *extension) const;
     bool supportsGl(const char *extension) const;
 
@@ -44,10 +50,14 @@ public:
 
 private:
     EglContext() = default;
-    bool initialize(EGLDisplay display, uint32_t format, int alphaSize);
+    bool initialize(EGLDisplay display, uint32_t format, int alphaSize,
+                    bool alternateFormats = false);
     std::shared_ptr<EglDisplay> m_displayOwner;
     EGLDisplay m_display = EGL_NO_DISPLAY;
     EGLConfig m_config = nullptr;
+    uint32_t m_windowFormat = 0;
+    bool m_configless = false;
+    mutable std::map<uint32_t, EGLConfig> m_windowConfigs;
     EGLContext m_context = EGL_NO_CONTEXT;
     std::unique_ptr<EglRenderTarget> m_retirementTarget;
     std::string m_extensions;

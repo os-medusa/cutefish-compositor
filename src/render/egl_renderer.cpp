@@ -51,17 +51,22 @@ EglRenderer::~EglRenderer()
     m_externalProgram.reset();
 }
 
-std::unique_ptr<EglRenderer> EglRenderer::create(gbm_device *device, uint32_t format)
+std::unique_ptr<EglRenderer> EglRenderer::create(gbm_device *device, uint32_t format,
+                                                  bool alternateFormats)
 {
-    auto context = EglContext::create(device, format);
+    auto context = EglContext::create(device, format, alternateFormats);
     if (!context)
         return nullptr;
     return std::unique_ptr<EglRenderer>(new EglRenderer(std::move(context), device));
 }
 
-std::unique_ptr<EglRenderTarget> EglRenderer::createTarget(gbm_surface *surface, const base::Size &size)
+std::unique_ptr<EglRenderTarget> EglRenderer::createTarget(gbm_surface *surface,
+                                                          const base::Size &size, uint32_t format)
 {
-    auto target = EglRenderTarget::create(m_context->display(), m_context->config(), surface, size);
+    const auto config = m_context->windowConfig(format);
+    if (!config)
+        return nullptr;
+    auto target = EglRenderTarget::create(m_context->display(), config, surface, size);
     if (!target || !m_context->makeCurrent(target->eglSurface()))
         return nullptr;
     if (!m_colorProgram && !initPrograms()) {

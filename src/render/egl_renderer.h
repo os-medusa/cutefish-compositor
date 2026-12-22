@@ -45,9 +45,15 @@ public:
 
     // `format` is the DRM fourcc of the GBM surfaces; the EGL config is matched
     // through EGL_NATIVE_VISUAL_ID.
-    static std::unique_ptr<EglRenderer> create(gbm_device *device, uint32_t format);
+    static std::unique_ptr<EglRenderer> create(gbm_device *device, uint32_t format,
+                                               bool alternateFormats = false);
 
-    std::unique_ptr<EglRenderTarget> createTarget(gbm_surface *surface, const base::Size &size);
+    std::unique_ptr<EglRenderTarget> createTarget(gbm_surface *surface, const base::Size &size,
+                                                  uint32_t format = 0);
+    bool supportsTenBitTargetFormat(uint32_t format) const
+    {
+        return EglRenderTarget::configHasTenBitColor(eglDisplay(), m_context->windowConfig(format));
+    }
 
     // Must be called before an output destroys its target.
     void releaseTarget(EglRenderTarget *target);
