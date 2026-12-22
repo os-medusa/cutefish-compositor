@@ -34,8 +34,11 @@ std::array<float, 2> layerDescription(const GlTexture &texture, ColorDescription
 
 bool compatibleWorkingTexture(const GlTexture &texture, const OutputRenderContext &context)
 {
+    // This predicate is for retained render passes. Replaying an old
+    // encoded SDR snapshot as a graphic is safe for a frozen transition, but
+    // a live snapshot must be redrawn to recover its HDR source precision.
     if (!texture.workingColor)
-        return true;
+        return !requiresColorManagement(context);
     return requiresColorManagement(context) && *texture.workingColor == context.colorMode
             && texture.workingWhite == workingReferenceWhite(context);
 }
