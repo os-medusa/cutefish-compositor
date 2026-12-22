@@ -931,6 +931,10 @@ void OverviewDeskBarNode::updatePreview(render::Renderer &renderer, const Bar &b
         return;
     const base::RectF bounds = bar.desks[desk].bounds;
     Preview &preview = m_previews[previewKey(bar, bar.desks[desk].id)];
+    if (preview.texture && !renderer.canReuseTexture(preview.texture.get())) {
+        preview.texture.reset();
+        preview.stale = true;
+    }
     const bool live = bar.desks[desk].active && now - preview.drawnAt >= kPreviewRefreshMs;
     const bool sameSize = std::abs(preview.bounds.width() - bounds.width()) < 1e-6
             && std::abs(preview.bounds.height() - bounds.height()) < 1e-6;
