@@ -164,7 +164,13 @@ def run(argv):
     write('/proc/self/uid_map', '%d %d 1' % (uid, uid))
     write('/proc/self/gid_map', '%d %d 1' % (gid, gid))
     mount(None, '/', None, MS_REC | MS_PRIVATE)
-    mount('none', '/run/user', 'tmpfs', MS_NOSUID | MS_NODEV, 'mode=755')
+    if os.path.isdir('/run/user'):
+        mount('none', '/run/user', 'tmpfs', MS_NOSUID | MS_NODEV, 'mode=755')
+    else:
+        # Minimal containers may have no /run/user mount point. Create it on
+        # a private /run rather than modifying the host or requiring root.
+        mount('none', '/run', 'tmpfs', MS_NOSUID | MS_NODEV, 'mode=755')
+        os.mkdir('/run/user', 0o755)
     runtime = '/run/user/%d' % uid
     os.mkdir(runtime, 0o700)
     scratch = runtime + '/home'
