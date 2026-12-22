@@ -504,18 +504,30 @@ void DndBridge::onDragDropped(input::DragOffer *offer)
 
 void DndBridge::onFinished(const xcb_client_message_event_t &event)
 {
-    if (!m_dropped)
+    if (!m_dropped || event.data.data32[0] != m_dropped->window)
         return;
     CF_DEBUG(cfWayland) << "XDND finished" << event.data.data32[1];
-    // Version 5 says whether the drop was taken; older targets only finish.
-    completeDrop(m_dropped->version < 5 || (event.data.data32[1] & 1));
+    // Older targets tell the source only that they are done, not the performed action.
+    if (m_dropped->version < 5) {
+        completeDrop(true);
+        return;
+    }
+    const xcb_atom_t performed = event.data.data32[2];
+    const uint32_t action = performed == atom("XdndActionCopy") ? kCopy
+            : performed == atom("XdndActionMove")               ? kMove
+                                                                 : 0;
+    completeDrop(event.data.data32[1] & 1, action);
 }
 
-void DndBridge::completeDrop(bool success)
+void DndBridge::completeDrop(bool success, uint32_t action)
 {
     m_finishTimeout.stop();
     auto dropped = std::move(m_dropped);
     if (dropped && dropped->offer) {
+        // Wayland can only finish an Ask offer after it resolves to a supported action.
+        if (success && dropped->offer->action() == kAsk
+            && (dropped->offer->sourceActions() & action))
+            dropped->offer->setActions(action, action);
         if (!success || !dropped->offer->finish())
             dropped->offer->invalidate();
     }

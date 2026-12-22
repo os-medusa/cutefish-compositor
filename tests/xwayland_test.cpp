@@ -3208,13 +3208,19 @@ compositor::Surface *mapNativeSurface(clipboard_test::Client &native, scene::Nod
     return surface;
 }
 
-class WaylandToXdndTest : public XwaylandTest, public testing::WithParamInterface<bool>
+struct WaylandDragScenario {
+    bool touch;
+    bool ask;
+};
+
+class WaylandToXdndTest : public XwaylandTest,
+                          public testing::WithParamInterface<WaylandDragScenario>
 {
 };
 
 TEST_P(WaylandToXdndTest, WaylandDragDropsOnAnX11Window)
 {
-    const bool touch = GetParam();
+    const auto [touch, ask] = GetParam();
     ASSERT_TRUE(start());
     seat->setHasTouch(touch);
     ASSERT_TRUE(wayland::createDataDeviceManagerGlobal(server->display(), waylandSeat.get()));
@@ -3259,8 +3265,10 @@ TEST_P(WaylandToXdndTest, WaylandDragDropsOnAnX11Window)
         return (touch ? native.touchSerial : native.buttonSerial) != 0;
     }));
     auto *source = native.source({{"text/plain", "drag bytes"}});
-    wl_data_source_set_actions(source, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
-                                               | WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE);
+    uint32_t actions = WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY | WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE;
+    if (ask)
+        actions |= WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK;
+    wl_data_source_set_actions(source, actions);
     wl_data_device_start_drag(native.devices.front(), source, native.surface, nullptr,
                               touch ? native.touchSerial : native.buttonSerial);
     ASSERT_TRUE(until([&] {
@@ -3288,11 +3296,14 @@ TEST_P(WaylandToXdndTest, WaylandDragDropsOnAnX11Window)
     EXPECT_EQ(position.data.data32[2], uint32_t(over.x() << 16 | over.y()));
     EXPECT_EQ(position.data.data32[4], x["XdndActionCopy"]);
 
-    x.send(dragSource, "XdndStatus", {x.window, 3, 0, 0, x["XdndActionCopy"]});
+    const uint32_t acceptedAction =
+            ask ? WL_DATA_DEVICE_MANAGER_DND_ACTION_ASK : WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
+    x.send(dragSource, "XdndStatus",
+           {x.window, 3, 0, 0, x[ask ? "XdndActionAsk" : "XdndActionCopy"]});
     ASSERT_TRUE(until([&] {
         native.pump();
         x.poll();
-        return native.sourceAction == WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
+        return native.sourceAction == acceptedAction;
     }));
     if (touch)
         seat->onTouchUp(std::chrono::steady_clock::now(), touchId);
@@ -3318,17 +3329,23 @@ TEST_P(WaylandToXdndTest, WaylandDragDropsOnAnX11Window)
         return x.converted;
     }));
     EXPECT_EQ(x.received, "drag bytes");
-    x.send(dragSource, "XdndFinished", {x.window, 1, x["XdndActionCopy"]});
+    x.send(dragSource, "XdndFinished",
+           {x.window, 1, x[ask ? "XdndActionMove" : "XdndActionCopy"]});
     ASSERT_TRUE(until([&] {
         native.pump();
         x.poll();
         return native.finished == 1;
     }));
+    EXPECT_EQ(native.sourceAction,
+              ask ? WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE : WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY);
     EXPECT_EQ(native.cancelled, 0u);
     EXPECT_FALSE(seat->drag()->active());
 }
 
-INSTANTIATE_TEST_SUITE_P(PointerAndTouch, WaylandToXdndTest, testing::Bool());
+INSTANTIATE_TEST_SUITE_P(PointerAndTouch, WaylandToXdndTest,
+                         testing::Values(WaylandDragScenario {false, false},
+                                         WaylandDragScenario {true, false},
+                                         WaylandDragScenario {false, true}));
 
 TEST_F(XwaylandTest, X11DragDropsOnAWaylandSurface)
 {

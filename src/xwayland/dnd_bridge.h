@@ -84,7 +84,7 @@ private:
     void sendPosition();
     void onStatus(const xcb_client_message_event_t &event);
     void onFinished(const xcb_client_message_event_t &event);
-    void completeDrop(bool success);
+    void completeDrop(bool success, uint32_t action = 0);
     void clearExport();
 
     void onOwnerChanged(xcb_window_t owner);
