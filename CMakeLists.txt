@@ -868,7 +868,7 @@ add_library(cutefish-backend STATIC
 )
 target_link_libraries(cutefish-backend
     PUBLIC cutefish-core cutefish-render cutefish-input cutefish-mouse-settings PkgConfig::Libdrm
-    PRIVATE PkgConfig::Libseat PkgConfig::Gbm PkgConfig::Libinput PkgConfig::Libudev
+    PRIVATE cutefish-display PkgConfig::Libseat PkgConfig::Gbm PkgConfig::Libinput PkgConfig::Libudev
 )
 set_target_properties(cutefish-backend PROPERTIES POSITION_INDEPENDENT_CODE ON)
 

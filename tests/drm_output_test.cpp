@@ -392,6 +392,68 @@ protected:
     }
 };
 
+TEST_F(DrmOutputTest, HdrRequestWithoutActivationSupportDoesNotChangeSdr)
+{
+    ASSERT_TRUE(drm->enable());
+    const auto commits = device.realCommitCount();
+    backend::DrmCommitStatus status;
+    std::string error;
+    EXPECT_FALSE(Output::configure({{drm.get(), drm->mode(), true, false, true}},
+                                   false, &status, &error));
+    EXPECT_EQ(status, backend::DrmCommitStatus::InvalidRequest);
+    EXPECT_NE(error.find("10-bit"), std::string::npos);
+    EXPECT_EQ(device.realCommitCount(), commits);
+    EXPECT_TRUE(drm->isEnabled());
+    EXPECT_FALSE(drm->hdrActive());
+}
+
+TEST_F(DrmOutputTest, NativeHdrModesetClearsSdrColorAndCursorPlaneInTheSameCommit)
+{
+    backend::ScanoutController::Config config;
+    config.connectorId = initialConfig.connectorId;
+    config.crtcId = initialConfig.crtcId;
+    config.crtcIndex = initialConfig.crtcIndex;
+    config.crtcProperties = initialConfig.crtcProperties;
+    config.connectorProperties = initialConfig.connectorProperties;
+    config.planes = initialConfig.planes;
+    config.modeSize = {16, 16};
+    auto cursor = config.planes.front();
+    cursor.id = 12;
+    cursor.type = DRM_PLANE_TYPE_CURSOR;
+    config.planes.push_back(cursor);
+    config.connectorProperties.insert("HDR_OUTPUT_METADATA", {30, 0, DRM_MODE_PROP_BLOB, {}, {}});
+    config.connectorProperties.insert(
+            "Colorspace", {31, 0, DRM_MODE_PROP_ENUM, {}, {{"Default", 0}, {"BT2020_RGB", 19}}});
+    config.connectorProperties.insert("max bpc", {32, 8, DRM_MODE_PROP_RANGE, std::pair{6u, 12u}, {}});
+    backend::ScanoutController scanout(&device, std::move(config));
+    scanout.setHardwareCursor(true);
+    ASSERT_TRUE(scanout.setColorTransform({1.0f, 0.5f, 0.25f}));
+
+    uint32_t blob = 0;
+    const auto metadata = backend::makeHdr10Metadata(1000);
+    ASSERT_TRUE(device.createPropertyBlob(&metadata, sizeof(metadata), &blob));
+    const backend::PlaneContent primary {10, 100, DRM_FORMAT_XRGB2101010, DRM_FORMAT_MOD_LINEAR,
+                                         base::Rect(16, 16), base::Rect(16, 16)};
+    ASSERT_TRUE(scanout.commit({primary}, true, nullptr, 5, nullptr, false, blob));
+    const auto &hdr = device.commits.back().request;
+    EXPECT_EQ(propertyValue(hdr, 3, 30), blob);
+    EXPECT_EQ(propertyValue(hdr, 3, 31), 19u);
+    EXPECT_EQ(propertyValue(hdr, 3, 32), 10u);
+    bool found = false;
+    EXPECT_EQ(propertyValue(hdr, 7, 24, &found), 0u);
+    EXPECT_TRUE(found);
+    EXPECT_EQ(propertyValue(hdr, 12, cursor.properties.id("FB_ID"), &found), 0u);
+    EXPECT_TRUE(found);
+
+    ASSERT_TRUE(scanout.commit({primary}, true, nullptr, 5, nullptr, false, 0u));
+    const auto &sdr = device.commits.back().request;
+    EXPECT_EQ(propertyValue(sdr, 3, 30, &found), 0u);
+    EXPECT_TRUE(found);
+    EXPECT_EQ(propertyValue(sdr, 3, 31), 0u);
+    EXPECT_EQ(propertyValue(sdr, 3, 32), 8u);
+    EXPECT_NE(propertyValue(sdr, 7, 24), 0u);
+}
+
 TEST_F(DrmOutputTest, ProbedCursorIsThePreviousMastersCursorPlane)
 {
     auto config = initialConfig;

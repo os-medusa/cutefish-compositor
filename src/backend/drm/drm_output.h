@@ -5,6 +5,7 @@
 #ifndef CUTEFISH_BACKEND_DRM_DRM_OUTPUT_H_
 #define CUTEFISH_BACKEND_DRM_DRM_OUTPUT_H_
 
+#include <algorithm>
 #include <chrono>
 #include <ctime>
 #include <functional>
@@ -69,6 +70,7 @@ public:
         DrmPropertyMap crtcProperties;
         DrmPropertyMap planeProperties;
         std::vector<DrmPlane> planes;
+        bool experimentalHdr = false;
     };
 
     static std::vector<std::string> requiredConnectorProperties();
@@ -159,13 +161,21 @@ public:
     bool requiresSoftwareBlanking() const;
 
     void setLinearBuffers(bool linear) { m_linearBuffers = linear; }
-    gbm_surface *createSurface(const base::Size &size) const;
+    gbm_surface *createSurface(const base::Size &size, uint32_t format = 0) const;
+
+    bool supportsHdr() const;
+    bool hdrActive() const { return m_enabled && !m_blanked && m_hdrMetadataBlob; }
+    float hdrPeakLuminance() const { return m_hdrPeakLuminance; }
+    float hdrReferenceWhite() const { return std::min(203.0f, m_hdrPeakLuminance); }
+    // After repeated unsuccessful HDR frames; request a return to SDR.
+    base::Signal<> hdrRenderFailed;
 
     struct Configuration {
         DrmOutput *output;
         drmModeModeInfo mode;
         bool enabled;
         bool blanked = false;
+        bool hdr = false;
     };
 
     static bool configure(const std::vector<Configuration> &configuration, bool testOnly,
@@ -221,7 +231,7 @@ public:
 
     bool blendsColorTransform() const
     {
-        return !m_colorTransform.isIdentity() && !supportsColorTransform();
+        return !hdrActive() && !m_colorTransform.isIdentity() && !supportsColorTransform();
     }
 
     // Applied through KMS from the next frame on; a CRTC with neither CTM nor
@@ -321,7 +331,11 @@ private:
     bool commit(const std::vector<PlaneContent> &planes, bool modeset, uint64_t frame = 0);
     // Copies the CRTC's current framebuffer when the sizes match and clears it
     // black otherwise.
-    bool fillModesetBuffer(render::EglRenderTarget *target, const base::Size &size, bool copyScanout);
+    bool fillModesetBuffer(render::EglRenderTarget *target, const base::Size &size, bool copyScanout,
+                           bool hdr = false);
+    std::vector<uint32_t> hdrFormats() const;
+    void destroyHdrBlob();
+    void noteHdrFailure();
     bool createModeBlob();
     void destroyModeBlob();
     void releaseScanoutBuffers();
@@ -343,6 +357,12 @@ private:
     std::unique_ptr<render::EglRenderTarget> m_target;
 
     uint32_t m_modeBlobId = 0;
+    uint32_t m_hdrMetadataBlob = 0;
+    unsigned m_hdrFailures = 0;
+    bool m_hdrSink = false;
+    bool m_clearInheritedHdr = false;
+    float m_hdrPeakLuminance = 1000.0f;
+    std::optional<DrmHdrProperties> m_hdrProperties;
 
     // Scanning out now; released only once KMS has moved on.
     gbm_bo *m_scanoutBuffer = nullptr;

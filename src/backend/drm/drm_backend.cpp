@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <drm_fourcc.h>
 #include <filesystem>
@@ -41,6 +42,12 @@ namespace cutefish::backend {
 namespace {
 
 constexpr uint32_t kScanoutFormat = DRM_FORMAT_XRGB8888;
+
+bool experimentalHdr()
+{
+    const char *value = std::getenv("CUTEFISH_EXPERIMENTAL_HDR");
+    return value && std::string_view(value) == "1";
+}
 
 std::string readDriverName(int fd)
 {
@@ -498,6 +505,7 @@ bool DrmBackend::queryOutputs(std::vector<std::unique_ptr<DrmOutput>> &outputs)
                 config.physicalSizeMm = base::Size(int(connector.connector->mmWidth),
                                                    int(connector.connector->mmHeight));
                 config.subpixel = connector.connector->subpixel;
+                config.experimentalHdr = !m_renderBackend && experimentalHdr();
                 config.connectorProperties = DrmPropertyMap::fromObject(
                         m_fd, connector.connector->connector_id, DRM_MODE_OBJECT_CONNECTOR);
                 const auto edidBlob = config.connectorProperties.value("EDID");
@@ -637,7 +645,7 @@ bool DrmBackend::reprobe()
 bool DrmBackend::initRenderer()
 {
     if (!m_renderBackend)
-        m_renderer = render::EglRenderer::create(m_gbm, m_format);
+        m_renderer = render::EglRenderer::create(m_gbm, m_format, experimentalHdr());
     if (!renderer())
         return false;
     for (const auto &output : m_outputs) {
