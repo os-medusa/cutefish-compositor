@@ -164,8 +164,11 @@ Cursor::Cursor(input::Seat &seat, scene::Node &container, int size)
 {
     m_seat.addObserver(this);
     m_node->onFrameChanged = [this] {
-        if (!m_hardware || !pushToSink())
-            updatePresentation();
+        updatePresentation();
+        if (m_node->isVisible()) {
+            m_node->setPointerPosition(m_seat.cursorPosition());
+            m_node->notifyChanged();
+        }
     };
     onCursorChanged();
 }
@@ -247,10 +250,12 @@ void Cursor::setSink(render::CursorSink *sink)
 {
     if (m_sink == sink)
         return;
-    if (m_sink && m_hardware)
+    if (m_sink && !m_held)
         m_sink->hideCursor();
     m_sink = sink;
     m_hardware = false;
+    if (m_sink && !m_held)
+        m_sink->moveCursor(m_seat.cursorPosition());
     updatePresentation();
     onCursorPositionChanged();
 }
@@ -290,7 +295,8 @@ void Cursor::updatePresentation()
     const bool wantsHardware = m_sink && m_node->wantsDisplay();
     m_hardware = wantsHardware && pushToSink();
 
-    if (m_sink && !m_hardware)
+    if (m_sink && (!wantsHardware
+                   || (!m_hardware && !m_sink->hardwareCursorActive().has_value())))
         m_sink->hideCursor();
     m_node->setVisible(m_node->wantsDisplay() && !m_hardware);
 }
@@ -320,12 +326,19 @@ void Cursor::onCursorChanged()
 
 void Cursor::onCursorPositionChanged()
 {
-    if (m_hardware) {
-        // The sink maps the logical position onto each output itself.
-        m_sink->moveCursor(m_seat.cursorPosition());
-        return;
+    const auto position = m_seat.cursorPosition();
+    std::optional<bool> routed;
+    if (!m_held && m_sink && m_node->wantsDisplay()
+        && (m_hardware || m_sink->hardwareCursorActive().has_value())) {
+        m_sink->moveCursor(position);
+        routed = m_sink->hardwareCursorActive();
+        if (routed)
+            m_hardware = *routed;
     }
-    m_node->setPointerPosition(m_seat.cursorPosition());
+    if (!m_hardware)
+        m_node->setPointerPosition(position);
+    if (routed)
+        m_node->setVisible(!m_hardware);
 }
 
 } // namespace cutefish::cursor

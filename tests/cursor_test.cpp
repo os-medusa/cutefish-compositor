@@ -11,9 +11,11 @@
 #include "base/byte_stream.h"
 #include "compositor/compositor.h"
 #include "cursor/cursor.h"
+#include "cursor/output_cursor_router.h"
 #include "input/input_manager.h"
 #include "input/seat.h"
 #include "input_test_util.h"
+#include "loop_test_util.h"
 #include "scene/scene.h"
 
 using namespace cutefish;
@@ -282,4 +284,63 @@ TEST_F(CursorSearchTest, AShapeIsReadOncePerThemeAndSize)
     EXPECT_EQ(sink.image.pixel(0, 0), 0xff123478u);
     cursor.setTheme("First", 24);
     EXPECT_EQ(sink.image.pixel(0, 0), 0xff12349au);
+}
+
+TEST(CursorScene, CrossOutputCursorFallsBackToSoftwareAndRestoresHardware)
+{
+    CopyingSink hardware;
+    cursor::OutputCursorRouter router;
+    router.setTargets({{base::Rect(0, 0, 100, 100), &hardware},
+                       {base::Rect(100, 0, 100, 100), nullptr}});
+    scene::Scene scene;
+    compositor::Compositor compositor(nullptr);
+    input::Seat seat(&compositor);
+    input::InputManager input(&seat);
+    cursor::Cursor cursor(seat, *scene.root(), 24);
+    auto *node = scene.root()->children().back();
+    input.warpPointer({20, 30});
+    cursor.setSink(&router);
+    ASSERT_TRUE(cursor.isHardware());
+    ASSERT_FALSE(node->isVisible());
+
+    input.warpPointer({120, 30});
+    EXPECT_FALSE(cursor.isHardware());
+    ASSERT_TRUE(node->isVisible());
+    EXPECT_EQ(router.activeTarget(), -1);
+    EXPECT_EQ(node->position(),
+              base::Point(120, 30) - cursor::load(input::CursorShape::Default, 24).front().hotspot);
+
+    input.warpPointer({20, 30});
+    EXPECT_TRUE(cursor.isHardware());
+    EXPECT_FALSE(node->isVisible());
+    EXPECT_EQ(router.activeTarget(), 0);
+}
+
+TEST_F(CursorSearchTest, StationarySoftwareCursorInvalidatesTheSceneOnEachAnimationTick)
+{
+    base::ByteWriter bytes(std::endian::little);
+    for (const uint32_t value : {0x72756358u, 16u, 1u, 2u,
+                                 0xfffd0002u, 24u, 40u,
+                                 0xfffd0002u, 24u, 80u,
+                                 36u, 0xfffd0002u, 24u, 1u, 1u, 1u, 0u, 0u, 20u, 0xff123456u,
+                                 36u, 0xfffd0002u, 24u, 1u, 1u, 1u, 0u, 0u, 20u, 0xffabcdefu})
+        bytes.write(value);
+    ASSERT_TRUE(input_test::writeFile(directory.filePath("Animated/cursors/left_ptr"),
+                                     bytes.bytes()));
+    ASSERT_EQ(cursor::load(input::CursorShape::Default, 24, "Animated").size(), 2u);
+
+    scene::Scene scene;
+    compositor::Compositor compositor(nullptr);
+    input::Seat seat(&compositor);
+    cursor::Cursor cursor(seat, *scene.root(), 24);
+    cursor.setTheme("Animated", 24);
+    const auto *node = scene.root()->children().back();
+    ASSERT_TRUE(node->isVisible());
+    const auto revision = node->revision();
+
+    ASSERT_TRUE(test::runUntil([&] { return node->revision() > revision; },
+                               std::chrono::milliseconds(500)));
+    const auto firstTick = node->revision();
+    EXPECT_TRUE(test::runUntil([&] { return node->revision() > firstTick; },
+                               std::chrono::milliseconds(500)));
 }

@@ -7,6 +7,7 @@
 
 
 #include <cstdint>
+#include <optional>
 #include "base/geometry.h"
 
 namespace cutefish::render {
@@ -35,6 +36,10 @@ public:
     // Logical desktop coordinates for the cursor's own sink, output pixels for
     // an output.
     virtual void moveCursor(const base::PointF& position) = 0;
+
+    // A routing sink can gain or lose hardware presentation on pointer motion.
+    // Other sinks only report availability when an image is uploaded.
+    virtual std::optional<bool> hardwareCursorActive() const { return std::nullopt; }
 };
 
 } // namespace cutefish::render

@@ -19,11 +19,10 @@ static bool contains(const base::Rect &bounds, const base::PointF &position)
 
 void OutputCursorRouter::setTargets(std::vector<Target> targets)
 {
-    const bool visible = !m_activeTargets.empty();
-    hideCursor();
+    hideActiveTargets();
     m_targets = std::move(targets);
-    m_activeTargets.clear();
-    if (visible)
+    m_positionTargets.clear();
+    if (!m_pixels.empty())
         moveCursor(m_position);
 }
 
@@ -53,6 +52,7 @@ bool OutputCursorRouter::setCursorImage(const render::CursorImage& image)
         targets = m_activeTargets;
     if (targets.empty() && !m_targets.empty())
         targets.push_back(0);
+    m_positionTargets = targets;
     std::vector<int> uploaded;
     for (int target : targets)
         if (upload(target))
@@ -67,6 +67,14 @@ bool OutputCursorRouter::setCursorImage(const render::CursorImage& image)
 }
 
 void OutputCursorRouter::hideCursor()
+{
+    hideActiveTargets();
+    m_positionTargets.clear();
+    m_pixels.clear();
+    m_image = {};
+}
+
+void OutputCursorRouter::hideActiveTargets()
 {
     for (int target : m_activeTargets)
         if (target >= 0 && target < static_cast<int>(m_targets.size()) && m_targets[target].sink)
@@ -84,8 +92,9 @@ void OutputCursorRouter::moveCursor(const base::PointF& position)
     }
     if (targets.empty())
         return;
-    if (targets != m_activeTargets) {
-        hideCursor();
+    if (targets != m_positionTargets) {
+        hideActiveTargets();
+        m_positionTargets = targets;
         for (int target : targets)
             if (upload(target))
                 m_activeTargets.push_back(target);

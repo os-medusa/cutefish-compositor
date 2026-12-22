@@ -36,15 +36,19 @@ public:
     void hideCursor() override;
     void moveCursor(const base::PointF &position) override;
 
+    std::optional<bool> hardwareCursorActive() const override { return !m_activeTargets.empty(); }
+
     int activeTarget() const { return m_activeTargets.empty() ? -1 : m_activeTargets.front(); }
 
 private:
     bool upload(int index);
+    void hideActiveTargets();
 
     std::vector<Target> m_targets;
     std::vector<uint8_t> m_pixels;
     render::CursorImage m_image;
     base::PointF m_position;
+    std::vector<int> m_positionTargets;
     std::vector<int> m_activeTargets;
 };
 
