@@ -64,9 +64,11 @@ void ShellSurface::dismissPopup()
     if (m_popupDismissed)
         return;
     m_popupDismissed = true;
+    const auto alive = m_self;
     if (m_popupMapped || m_hasGrab)
         unmapPopup();
-    close();
+    if (*alive)
+        close();
 }
 
 void ShellSurface::reposition(const base::Rect &bounds)

@@ -156,6 +156,7 @@ void ShellSurface::clearRole()
             m_parentShell = nullptr;
         }
         m_popupBounds = base::Rect();
+        m_popupAnchorSurface = nullptr;
     } else {
         if (m_window)
             unmapToplevel();

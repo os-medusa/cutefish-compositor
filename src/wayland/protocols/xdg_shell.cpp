@@ -782,7 +782,7 @@ void xdg_surface_destroy(wl_client*, wl_resource* resource)
 void xdg_surface_get_toplevel(wl_client* client, wl_resource* xdgSurfaceResource, uint32_t id)
 {
     auto* surfaceData = getUserDataAs<WaylandXdgSurface>(xdgSurfaceResource);
-    if (surfaceData->shellSurface->hasRole()) {
+    if (surfaceData->hasRoleObject || surfaceData->shellSurface->hasRole()) {
         wl_resource_post_error(xdgSurfaceResource, XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED,
                                "surface has already been constructed");
         return;
@@ -805,7 +805,7 @@ void xdg_surface_get_popup(wl_client* client, wl_resource* resource, uint32_t id
                            wl_resource* parentResource, wl_resource* positionerResource)
 {
     auto* surfaceData = getUserDataAs<WaylandXdgSurface>(resource);
-    if (surfaceData->shellSurface->hasRole()) {
+    if (surfaceData->hasRoleObject || surfaceData->shellSurface->hasRole()) {
         wl_resource_post_error(resource, XDG_SURFACE_ERROR_ALREADY_CONSTRUCTED,
                                "surface has already been constructed");
         return;
