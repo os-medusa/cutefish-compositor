@@ -87,7 +87,8 @@ cutefish_wayland_protocol(presentation-time
 # installations still build normally, without the experimental color global.
 set(CUTEFISH_COLOR_MANAGEMENT_XML
     ${WAYLAND_PROTOCOLS_DATADIR}/staging/color-management/color-management-v1.xml)
-if(EXISTS "${CUTEFISH_COLOR_MANAGEMENT_XML}")
+option(CUTEFISH_ENABLE_COLOR_MANAGEMENT "Build optional Wayland color-management support" ON)
+if(CUTEFISH_ENABLE_COLOR_MANAGEMENT AND EXISTS "${CUTEFISH_COLOR_MANAGEMENT_XML}")
     set(CUTEFISH_HAVE_COLOR_MANAGEMENT ON)
     cutefish_wayland_protocol(color-management-v1 ${CUTEFISH_COLOR_MANAGEMENT_XML})
 endif()
@@ -200,7 +201,8 @@ add_library(cutefish-protocols STATIC
     ${cutefish-computer-control-v1_SOURCES})
 target_include_directories(cutefish-protocols PUBLIC ${CUTEFISH_PROTOCOL_DIR})
 if(CUTEFISH_HAVE_COLOR_MANAGEMENT)
-    target_compile_definitions(cutefish-protocols PUBLIC CUTEFISH_HAVE_COLOR_MANAGEMENT)
+    set_source_files_properties(src/wayland/protocols/color_management.cpp
+        PROPERTIES COMPILE_DEFINITIONS CUTEFISH_HAVE_COLOR_MANAGEMENT)
 endif()
 target_link_libraries(cutefish-protocols PUBLIC PkgConfig::WaylandServer)
 set_target_properties(cutefish-protocols PROPERTIES POSITION_INDEPENDENT_CODE ON)
