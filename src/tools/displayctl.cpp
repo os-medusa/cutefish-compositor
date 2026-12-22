@@ -24,6 +24,7 @@
 #include "base/strings.h"
 #include "base/timer.h"
 #include "ipc/display_dbus_types.h"
+#include "displayctl_hdr.h"
 
 namespace ipc = cutefish::display::ipc;
 namespace base = cutefish::base;
@@ -298,7 +299,8 @@ int main(int argc, char **argv)
     parser.addHelpOption();
     parser.addOption({"service", "D-Bus service name", "name", "org.cutefish.DisplayConfig"});
     parser.addPositionalArgument("command", "list, test FILE, apply FILE (preview and confirm), "
-                                             "set FILE (save immediately), or power STATE [DISPLAY...]");
+                                             "set FILE (save immediately), power STATE [DISPLAY...], "
+                                             "or hdr [DISPLAY_ID on|off]");
     parser.addPositionalArgument("arguments", "Command arguments", "[arguments...]");
     parser.process(argc, argv);
     const std::vector<std::string> args = parser.positionalArguments();
@@ -319,6 +321,9 @@ int main(int argc, char **argv)
     }
     const dbus::Proxy service(bus.get(), parser.value("service"),
                               "/org/cutefish/DisplayConfig1", "org.cutefish.DisplayConfig1");
+    if (command == "hdr")
+        return cutefish::tools::displayHdrCommand(service, args);
+
     if (command == "list" && args.size() == 1) {
         const auto reply = service.call("GetState");
         if (!printState(reply)) {

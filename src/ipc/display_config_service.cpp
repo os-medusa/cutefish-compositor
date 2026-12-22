@@ -24,6 +24,38 @@ static constexpr const char* kPath = "/org/cutefish/DisplayConfig1";
 static constexpr const char* kInterface = "org.cutefish.DisplayConfig1";
 static constexpr const char* kUnauthorized = "org.cutefish.DisplayConfig1.Error.Unauthorized";
 
+static HdrState hdrToWire(const DisplayId &id, const HdrOutputState &state)
+{
+    const char *status = "unsupported";
+    switch (state.status) {
+    case HdrStatus::Unsupported:
+        break;
+    case HdrStatus::Off:
+        status = "off";
+        break;
+    case HdrStatus::Requested:
+        status = "requested";
+        break;
+    case HdrStatus::Active:
+        status = "active";
+        break;
+    case HdrStatus::Reverted:
+        status = "reverted";
+        break;
+    case HdrStatus::Failed:
+        status = "failed";
+        break;
+    }
+    return {id.value(), state.supported, state.requested, state.active, status, state.detail};
+}
+
+static HdrOutputState hdrUnavailable()
+{
+    HdrOutputState state;
+    state.detail = "HDR is unavailable on this backend";
+    return state;
+}
+
 DisplayConfigService::DisplayConfigService(DisplayManager* manager,
                                            DisplayConfigurationController* controller,
                                            dbus::Connection* connection,
@@ -271,6 +303,47 @@ void DisplayConfigService::addMethods()
             m_nightLight(std::clamp(strength, 0.0, 1.0), std::chrono::milliseconds(durationMs));
         call.reply();
     }, dbus::ArgumentNames {{"strength", "durationMs"}, {}});
+
+    m_object->addMethod("GetHdrState", [this] {
+        std::vector<HdrState> rows;
+        if (const auto &hardware = m_manager->hardware()) {
+            for (const auto &output : hardware->displays) {
+                rows.push_back(hdrToWire(output.sessionId, m_readHdr
+                        ? m_readHdr(output.sessionId) : hdrUnavailable()));
+            }
+        }
+        return rows;
+    }, dbus::ArgumentNames {{}, {"outputs"}});
+
+    m_object->addMethod("SetHdrEnabled", "sb", "b(sbbbss)", [this](dbus::MethodCall &call) {
+        if (!authorizeWrite(call))
+            return;
+        std::string value;
+        bool enabled = false;
+        if (!call.read(value, enabled) || value.empty()) {
+            call.replyError("org.freedesktop.DBus.Error.InvalidArgs",
+                            "Specify one physical display ID");
+            return;
+        }
+        const DisplayId id(value);
+        const auto &hardware = m_manager->hardware();
+        if (!hardware || std::ranges::none_of(hardware->displays, [&](const auto &output) {
+                return output.sessionId == id;
+            })) {
+            call.replyError("org.freedesktop.DBus.Error.InvalidArgs",
+                            "The physical display ID is not present");
+            return;
+        }
+        if (!m_controller->canChangeOutputColorMode()) {
+            auto state = m_readHdr ? m_readHdr(id) : hdrUnavailable();
+            state.detail = "A display configuration, preview, or topology change is in progress";
+            call.reply(false, hdrToWire(id, state));
+            return;
+        }
+        const auto result = m_writeHdr ? m_writeHdr(id, enabled)
+                                       : HdrRequestResult {false, hdrUnavailable()};
+        call.reply(result.accepted, hdrToWire(id, result.state));
+    }, dbus::ArgumentNames {{"physicalDisplayId", "enabled"}, {"accepted", "output"}});
 
     m_object->addSignal("StateChanged", "tt", {"topologyGeneration", "appliedRevision"});
     m_object->addSignal("OperationFinished", "sbbusastt",
