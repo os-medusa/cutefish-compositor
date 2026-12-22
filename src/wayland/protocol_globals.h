@@ -12,6 +12,8 @@
 
 #include "base/signal.h"
 
+struct wl_global;
+
 namespace cutefish {
 
 namespace compositor {
@@ -88,6 +90,10 @@ public:
     // Call once the server is listening. On false the reason has already been logged.
     bool initialize();
 
+    // Opt in only after the production renderer has initialized both HDR and
+    // SDR color paths. False if protocol XML was not available at build time.
+    bool registerColorManagement();
+
     // Releases the globals. Must run after the clients are gone and before the
     // display is destroyed.
     void shutdown();
@@ -127,6 +133,10 @@ private:
 
     const Dependencies m_deps;
     bool m_inputMethodStarted = false;
+    struct ColorGlobalDeleter {
+        void operator()(wl_global *global) const;
+    };
+    std::unique_ptr<wl_global, ColorGlobalDeleter> m_colorManagementGlobal;
 
     // Declaration order is destruction order reversed, and it matters.
     std::unique_ptr<PrivilegedClients> m_privileged;

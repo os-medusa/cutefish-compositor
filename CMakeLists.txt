@@ -83,6 +83,14 @@ cutefish_wayland_protocol(keyboard-shortcuts-inhibit-unstable-v1
 
 cutefish_wayland_protocol(presentation-time
     ${WAYLAND_PROTOCOLS_DATADIR}/stable/presentation-time/presentation-time.xml)
+# color-management-v1 was introduced in wayland-protocols 1.41. Older
+# installations still build normally, without the experimental color global.
+set(CUTEFISH_COLOR_MANAGEMENT_XML
+    ${WAYLAND_PROTOCOLS_DATADIR}/staging/color-management/color-management-v1.xml)
+if(EXISTS "${CUTEFISH_COLOR_MANAGEMENT_XML}")
+    set(CUTEFISH_HAVE_COLOR_MANAGEMENT ON)
+    cutefish_wayland_protocol(color-management-v1 ${CUTEFISH_COLOR_MANAGEMENT_XML})
+endif()
 cutefish_wayland_protocol(fractional-scale-v1
     ${WAYLAND_PROTOCOLS_DATADIR}/staging/fractional-scale/fractional-scale-v1.xml)
 cutefish_wayland_protocol(xdg-output-unstable-v1
@@ -174,6 +182,7 @@ add_library(cutefish-protocols STATIC
     ${gtk-shell_SOURCES}
     ${primary-selection-unstable-v1_SOURCES}
     ${presentation-time_SOURCES}
+    ${color-management-v1_SOURCES}
     ${viewporter_SOURCES}
     ${fractional-scale-v1_SOURCES}
     ${xdg-output-unstable-v1_SOURCES}
@@ -190,6 +199,9 @@ add_library(cutefish-protocols STATIC
     ${linux-drm-syncobj-v1_SOURCES} ${cutefish-shell-v1_SOURCES}
     ${cutefish-computer-control-v1_SOURCES})
 target_include_directories(cutefish-protocols PUBLIC ${CUTEFISH_PROTOCOL_DIR})
+if(CUTEFISH_HAVE_COLOR_MANAGEMENT)
+    target_compile_definitions(cutefish-protocols PUBLIC CUTEFISH_HAVE_COLOR_MANAGEMENT)
+endif()
 target_link_libraries(cutefish-protocols PUBLIC PkgConfig::WaylandServer)
 set_target_properties(cutefish-protocols PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
@@ -358,6 +370,8 @@ add_library(cutefish-compositor-core STATIC
     src/wayland/protocols/wl_output.h
     src/wayland/protocols/wp_viewporter.cpp
     src/wayland/protocols/wp_viewporter.h
+    src/wayland/protocols/color_management.cpp
+    src/wayland/protocols/color_management.h
     src/compositor/surface.cpp
     src/compositor/surface.h
     src/compositor/menu_model.h

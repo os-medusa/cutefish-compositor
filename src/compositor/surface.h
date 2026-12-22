@@ -24,6 +24,7 @@
 
 #include "compositor/buffer.h"
 #include "compositor/menu_model.h"
+#include "render/color_description.h"
 #include "render/glass.h"
 #include "render/presentation.h"
 #include "ui/path.h"
@@ -277,6 +278,10 @@ public:
     void setBufferScale(int scale);
     void setClientScale(double scale);
     void setBufferTransform(Transform transform);
+    void setColorDescription(render::ColorDescription description);
+
+    bool hasColorManagement() const { return m_hasColorManagement; }
+    void setHasColorManagement(bool value) { m_hasColorManagement = value; }
 
     // Double-buffered and applied to the buffer attached in the same commit.
     void setAcquireFence(render::SyncFence fence);
@@ -345,6 +350,8 @@ public:
     base::Point offset() const { return m_state.basicState.offset; }
 
     int bufferScale() const { return m_state.basicState.bufferScale; }
+
+    render::ColorDescription colorDescription() const { return m_state.basicState.colorDescription; }
 
     double clientScale() const { return m_state.basicState.clientScale; }
 
@@ -468,6 +475,7 @@ private:
         // clientScale logical units.
         double clientScale = 1;
         Transform bufferTransform = Transform::Normal;
+        render::ColorDescription colorDescription;
         base::Point offset;
     };
 
@@ -518,6 +526,7 @@ private:
     std::shared_ptr<Buffer> m_cachedBuffer;
     std::shared_ptr<Buffer> m_uploadBuffer;
     bool m_textureDirty = false;
+    bool m_hasColorManagement = false;
     // In buffer pixels.
     base::Region m_uploadDamage;
     bool m_uploadAll = true;
