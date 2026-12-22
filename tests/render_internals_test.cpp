@@ -127,7 +127,7 @@ TEST_F(RenderInternals, ManagedCaptureDecodesAndBlendsThenReturnsSrgb)
     ASSERT_TRUE(texture);
     const auto result = renderer->captureImage(context, {32, 32}, [&] {
         renderer->clear({0, 0, 0, 1});
-        renderer->drawTexture(texture.get(), context.logicalViewport);
+        renderer->drawTexture(texture.get(), context.logicalViewport, 1.0f);
     });
     ASSERT_FALSE(result.isNull());
     const uint32_t pixel = result.pixel(16, 16);
@@ -140,7 +140,7 @@ TEST_F(RenderInternals, ManagedCaptureDecodesAndBlendsThenReturnsSrgb)
     ASSERT_TRUE(texture);
     const auto toneMapped = renderer->captureImage(context, {32, 32}, [&] {
         renderer->setSourceColorDescription({ColorPrimaries::Bt2020, ColorTransfer::Pq});
-        renderer->drawTexture(texture.get(), context.logicalViewport);
+        renderer->drawTexture(texture.get(), context.logicalViewport, 1.0f);
     });
     ASSERT_FALSE(toneMapped.isNull());
     EXPECT_GE(int((uint32_t(toneMapped.pixel(16, 16)) >> 16) & 255u), 250);
