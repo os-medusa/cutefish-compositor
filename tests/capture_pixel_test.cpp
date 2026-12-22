@@ -2,6 +2,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <bit>
 #include <vector>
 
 #include <GLES3/gl3.h>
@@ -38,6 +39,48 @@ uint32_t turnedPixel(const ui::Bitmap &image, int quarters, int x, int y)
 }
 
 } // namespace
+
+TEST(CapturePixels, PackedXrgb2101010UploadKeepsRgbOrderAndIgnoresPadding)
+{
+    if (std::endian::native != std::endian::little)
+        GTEST_SKIP() << "XR30 shared-memory input requires little-endian storage";
+    auto renderer = render::EglRendererTestAccess::create();
+    ASSERT_NE(renderer, nullptr);
+    const EGLint attributes[] = {EGL_WIDTH, 8, EGL_HEIGHT, 8, EGL_NONE};
+    auto surface = eglCreatePbufferSurface(renderer->eglDisplay(), renderer->eglConfig(), attributes);
+    ASSERT_NE(surface, EGL_NO_SURFACE);
+    auto target = std::make_unique<render::EglRenderTarget>(renderer->eglDisplay(), surface,
+                                                            nullptr, base::Size(8, 8));
+    render::TargetRetirement retire {renderer.get(), target.get()};
+    renderer->setOutputContext({"xr30", base::Rect(0, 0, 8, 8), {8, 8}, 1, 0, 1});
+    ASSERT_TRUE(renderer->beginFrame(target.get()));
+    GLint major = 0;
+    glGetIntegerv(GL_MAJOR_VERSION, &major);
+    if (major < 3) {
+        renderer->cancelFrame();
+        GTEST_SKIP() << "Packed ten-bit upload requires OpenGL ES 3";
+    }
+
+    const auto red = uint32_t{0x3ff} << 20; // Padding deliberately zero, not alpha.
+    auto texture = renderer->createTexture(base::Size(1, 1),
+            reinterpret_cast<const uint8_t *>(&red), 4, render::PixelFormat::Xrgb2101010);
+    ASSERT_NE(texture, nullptr);
+    const auto paint = [&] {
+        renderer->clear({0, 0, 0, 1});
+        renderer->drawTexture(texture.get(), base::Rect(0, 0, 8, 8), 1);
+    };
+    const auto first = renderer->captureFrame(paint);
+    ASSERT_EQ(first.size(), base::Size(8, 8));
+    EXPECT_EQ(first.pixel(4, 4), kRed);
+
+    const uint32_t blue = 0x3ff;
+    ASSERT_TRUE(renderer->updateTexture(texture.get(), reinterpret_cast<const uint8_t *>(&blue),
+                                        4, render::PixelFormat::Xrgb2101010));
+    const auto second = renderer->captureFrame(paint);
+    ASSERT_EQ(second.size(), base::Size(8, 8));
+    EXPECT_EQ(second.pixel(4, 4), kBlue);
+    renderer->cancelFrame();
+}
 
 TEST(CapturePixels, IndependentTargetAndRepeatedFrames)
 {
