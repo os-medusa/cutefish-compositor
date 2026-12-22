@@ -3208,9 +3208,15 @@ compositor::Surface *mapNativeSurface(clipboard_test::Client &native, scene::Nod
     return surface;
 }
 
-TEST_F(XwaylandTest, WaylandDragDropsOnAnX11Window)
+class WaylandToXdndTest : public XwaylandTest, public testing::WithParamInterface<bool>
 {
+};
+
+TEST_P(WaylandToXdndTest, WaylandDragDropsOnAnX11Window)
+{
+    const bool touch = GetParam();
     ASSERT_TRUE(start());
+    seat->setHasTouch(touch);
     ASSERT_TRUE(wayland::createDataDeviceManagerGlobal(server->display(), waylandSeat.get()));
     clipboard_test::Client native(*server);
     ASSERT_TRUE(until([&] {
@@ -3218,6 +3224,8 @@ TEST_F(XwaylandTest, WaylandDragDropsOnAnX11Window)
         return native.manager && native.compositor && native.seat;
     }));
     native.initialize();
+    if (touch)
+        native.getTouch();
     ASSERT_TRUE(until([&] {
         native.pump();
         return mapNativeSurface(native, compositor->surfaceContainer(), {500, 0});
@@ -3237,23 +3245,35 @@ TEST_F(XwaylandTest, WaylandDragDropsOnAnX11Window)
     }));
     const base::Point over = wm::centerPixel(manager->windows()[0]->contentBounds());
 
-    seat->onPointerMotion(std::chrono::steady_clock::now(), base::PointF(550, 50));
-    seat->onPointerButton(std::chrono::steady_clock::now(), base::PointF(550, 50), BTN_LEFT, true);
+    const base::PointF origin(550, 50);
+    constexpr int touchId = 1;
+    seat->onPointerMotion(std::chrono::steady_clock::now(), origin);
+    if (touch) {
+        seat->onTouchDown(std::chrono::steady_clock::now(), touchId, origin);
+        seat->onTouchFrame();
+    } else {
+        seat->onPointerButton(std::chrono::steady_clock::now(), origin, BTN_LEFT, true);
+    }
     ASSERT_TRUE(until([&] {
         native.pump();
-        return native.buttonSerial != 0;
+        return (touch ? native.touchSerial : native.buttonSerial) != 0;
     }));
     auto *source = native.source({{"text/plain", "drag bytes"}});
     wl_data_source_set_actions(source, WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY
                                                | WL_DATA_DEVICE_MANAGER_DND_ACTION_MOVE);
     wl_data_device_start_drag(native.devices.front(), source, native.surface, nullptr,
-                              native.buttonSerial);
+                              touch ? native.touchSerial : native.buttonSerial);
     ASSERT_TRUE(until([&] {
         native.pump();
         return seat->drag()->active();
     }));
 
-    seat->onPointerMotion(std::chrono::steady_clock::now(), base::PointF(over));
+    if (touch) {
+        seat->onTouchMotion(std::chrono::steady_clock::now(), touchId, base::PointF(over));
+        EXPECT_EQ(seat->pointerLocation(), origin);
+    } else {
+        seat->onPointerMotion(std::chrono::steady_clock::now(), base::PointF(over));
+    }
     ASSERT_TRUE(until([&] {
         native.pump();
         x.poll();
@@ -3274,7 +3294,10 @@ TEST_F(XwaylandTest, WaylandDragDropsOnAnX11Window)
         x.poll();
         return native.sourceAction == WL_DATA_DEVICE_MANAGER_DND_ACTION_COPY;
     }));
-    seat->onPointerButton(std::chrono::steady_clock::now(), base::PointF(over), BTN_LEFT, false);
+    if (touch)
+        seat->onTouchUp(std::chrono::steady_clock::now(), touchId);
+    else
+        seat->onPointerButton(std::chrono::steady_clock::now(), base::PointF(over), BTN_LEFT, false);
     ASSERT_TRUE(until([&] {
         native.pump();
         x.poll();
@@ -3304,6 +3327,8 @@ TEST_F(XwaylandTest, WaylandDragDropsOnAnX11Window)
     EXPECT_EQ(native.cancelled, 0u);
     EXPECT_FALSE(seat->drag()->active());
 }
+
+INSTANTIATE_TEST_SUITE_P(PointerAndTouch, WaylandToXdndTest, testing::Bool());
 
 TEST_F(XwaylandTest, X11DragDropsOnAWaylandSurface)
 {

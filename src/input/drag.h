@@ -114,6 +114,9 @@ public:
 
     compositor::Surface* target() const { return m_target; }
 
+    // Global position of this drag, whether it follows a pointer or a touch point.
+    const base::PointF& location() const { return m_location; }
+
     bool targetAcceptsDrop() const
     {
         const DragOffer* offer = selectedOffer();

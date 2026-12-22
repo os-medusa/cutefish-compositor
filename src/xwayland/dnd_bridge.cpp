@@ -454,13 +454,13 @@ void DndBridge::sendPosition()
             : (actions & kCopy)                  ? kCopy
             : (actions & kMove)                  ? kMove
                                                  : actions & kAsk;
-    const base::Point root = toRoot(m_manager->seat()->pointerLocation().toPoint());
+    const base::Point root = toRoot(drag->location().toPoint());
     m_out->waiting = true;
     m_out->queued = false;
     // The ownership time: a target converting at CurrentTime may substitute
     // a time of its own from before the selection was taken.
     send(m_out->window, m_out->target, "XdndPosition",
-         {m_selection->window(), 0, uint32_t(root.x() << 16) | uint32_t(root.y() & 0xffff),
+         {m_selection->window(), 0, (uint32_t(root.x()) << 16) | uint32_t(root.y() & 0xffff),
           m_selection->timestamp(), actionAtom(action)});
 }
 
