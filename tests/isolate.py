@@ -10,7 +10,7 @@
 # /tmp are empty (no session bus, Wayland display, X server, Mach broker,
 # keyring or sound server), HOME, CFFIXED_USER_HOME and XDG_RUNTIME_DIR are
 # fresh, and the account's home is an empty tmpfs that holds only the
-# directories of the kept paths, so what a program writes into the account's
+# explicitly kept directories, so what a program writes into the account's
 # home goes nowhere. Every process the command starts dies with it, also when
 # the launcher itself is killed. A write into the account's home under a
 # watched path (relative to the home) fails the run and is appended to the
@@ -79,33 +79,46 @@ def write(path, text):
         file.write(text)
 
 
-def hide_home(home, kept):
-    """Puts an empty tmpfs over the home with the kept paths' top directories
-    bound back into it, and returns their names."""
-    names = sorted({path[len(home) + 1:].split('/')[0] for path in kept if path.startswith(home + '/')})
-    names = [name for name in names if os.path.isdir(os.path.join(home, name))]
+def preserved_directories(root, kept):
+    """Select only the directories that will be hidden by a mount over root."""
+    paths = []
+    for path in sorted(set(kept)):
+        if not path.startswith(root + '/') or not os.path.isdir(path):
+            continue
+        if not any(path.startswith(parent + '/') for parent in paths):
+            paths.append(path)
+    return paths
+
+
+def hide_directory(root, kept, flags, mode):
+    """Mount a clean directory without losing the explicitly kept paths."""
+    paths = preserved_directories(root, kept)
     staging = '/run/user/.kept'
     os.mkdir(staging, 0o700)
-    for name in names:
-        os.mkdir(os.path.join(staging, name))
-        mount(os.path.join(home, name), os.path.join(staging, name), None, MS_BIND | MS_REC)
-    mount('none', home, 'tmpfs', MS_NOSUID | MS_NODEV, 'mode=%o' % (os.stat(home).st_mode & 0o7777))
-    for name in names:
-        os.mkdir(os.path.join(home, name))
-        mount(os.path.join(staging, name), os.path.join(home, name), None, MS_BIND | MS_REC)
-        libc.umount2(os.path.join(staging, name).encode(), MNT_DETACH)
-        os.rmdir(os.path.join(staging, name))
+    for i, path in enumerate(paths):
+        slot = os.path.join(staging, str(i))
+        os.mkdir(slot)
+        mount(path, slot, None, MS_BIND | MS_REC)
+    mount('none', root, 'tmpfs', flags, mode)
+    for i, path in enumerate(paths):
+        slot = os.path.join(staging, str(i))
+        os.makedirs(path, exist_ok=True)
+        mount(slot, path, None, MS_BIND | MS_REC)
+        if libc.umount2(slot.encode(), MNT_DETACH) != 0:
+            fail('cannot release staging mount: ' + os.strerror(ctypes.get_errno()))
+        os.rmdir(slot)
     os.rmdir(staging)
-    return names
-
+    return paths
 
 def written(home, kept, watched):
     found = []
     for root, folders, files in os.walk(home):
-        if root == home:
-            folders[:] = [name for name in folders if name not in kept]
+        folders[:] = [name for name in folders if os.path.join(root, name) not in kept]
         for name in folders + files:
             path = os.path.join(root, name)
+            # Parent directories of kept paths were created by the launcher.
+            if any(directory.startswith(path + '/') for directory in kept):
+                continue
             relative = path[len(home) + 1:]
             if any(relative == watch or relative.startswith(watch + '/') for watch in watched):
                 found.append(path)
@@ -140,6 +153,8 @@ def run(argv):
         kept.append(here)
     if home in kept or home == '/':
         fail('the account home %s cannot be kept whole' % home)
+    if '/tmp' in kept:
+        fail('/tmp cannot be kept whole; choose a test directory below it')
 
     try:
         os.unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID)
@@ -154,8 +169,15 @@ def run(argv):
     os.mkdir(runtime, 0o700)
     scratch = runtime + '/home'
     os.mkdir(scratch, 0o700)
-    mount('none', '/tmp', 'tmpfs', MS_NOSUID | MS_NODEV, 'mode=1777')
-    kept = hide_home(home, kept)
+    home_mode = 'mode=%o' % (os.stat(home).st_mode & 0o7777)
+    # If the account home itself is under /tmp, preserve the home mount
+    # temporarily, then hide it separately. Restore exact build/fixture paths.
+    if home.startswith('/tmp/'):
+        hide_directory('/tmp', [*kept, home], MS_NOSUID | MS_NODEV, 'mode=1777')
+    else:
+        hide_directory('/tmp', kept, MS_NOSUID | MS_NODEV, 'mode=1777')
+    kept = hide_directory(home, kept, MS_NOSUID | MS_NODEV, home_mode)
+    os.chdir(here)
 
     environment = {name: value for name, value in os.environ.items() if name not in DROPPED}
     environment.update(HOME=scratch, CFFIXED_USER_HOME=scratch, XDG_RUNTIME_DIR=runtime)
