@@ -1108,8 +1108,10 @@ ConfigurationResult DisplayRuntime::setPower(const std::vector<DisplayId> &displ
         }
     }
 
-    if (cursorRouter)
+    if (cursorRouter) {
         cursorRouter->refresh();
+        cursor.onCursorPositionChanged();
+    }
     return {true, false, {}, displayManager.applied()};
 }
 
@@ -1256,6 +1258,7 @@ void DisplayRuntime::publish()
         cursor.setSink(uniform ? cursorRouter : nullptr);
         if (primary)
             cursor.setScale(primary->scale.value());
+        cursor.onCursorPositionChanged();
     }
     updatingOutput = false;
     for (auto *global : outputGlobals)

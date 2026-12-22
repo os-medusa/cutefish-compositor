@@ -49,7 +49,7 @@ bool OutputCursorRouter::setCursorImage(const render::CursorImage& image)
             targets.push_back(index);
     // Between outputs moveCursor keeps the cursor where it is, so the new image goes there too.
     if (targets.empty())
-        targets = m_activeTargets;
+        targets = m_positionTargets;
     if (targets.empty() && !m_targets.empty())
         targets.push_back(0);
     m_positionTargets = targets;

@@ -72,15 +72,20 @@ class CopyingSink : public render::CursorSink
 public:
     bool setCursorImage(const render::CursorImage &frame) override
     {
+        ++attempts;
+        if (!accept)
+            return false;
         image = ui::Bitmap::copyOf(frame.pixels, frame.size.width(), frame.size.height(),
                                    size_t(frame.stride), ui::Bitmap::Format::Argb32Premultiplied);
         return true;
     }
 
-    void hideCursor() override { }
+    void hideCursor() override { image = {}; }
 
     void moveCursor(const base::PointF &) override { }
 
+    bool accept = true;
+    int attempts = 0;
     ui::Bitmap image;
 };
 } // namespace
@@ -288,10 +293,11 @@ TEST_F(CursorSearchTest, AShapeIsReadOncePerThemeAndSize)
 
 TEST(CursorScene, CrossOutputCursorFallsBackToSoftwareAndRestoresHardware)
 {
-    CopyingSink hardware;
+    CopyingSink hardware, refusing;
+    refusing.accept = false;
     cursor::OutputCursorRouter router;
     router.setTargets({{base::Rect(0, 0, 100, 100), &hardware},
-                       {base::Rect(100, 0, 100, 100), nullptr}});
+                       {base::Rect(100, 0, 100, 100), &refusing}});
     scene::Scene scene;
     compositor::Compositor compositor(nullptr);
     input::Seat seat(&compositor);
@@ -307,8 +313,11 @@ TEST(CursorScene, CrossOutputCursorFallsBackToSoftwareAndRestoresHardware)
     EXPECT_FALSE(cursor.isHardware());
     ASSERT_TRUE(node->isVisible());
     EXPECT_EQ(router.activeTarget(), -1);
+    EXPECT_TRUE(hardware.image.isNull());
     EXPECT_EQ(node->position(),
               base::Point(120, 30) - cursor::load(input::CursorShape::Default, 24).front().hotspot);
+    input.warpPointer({121, 30});
+    EXPECT_EQ(refusing.attempts, 1); // Do not retry an unsupported output on each movement.
 
     input.warpPointer({20, 30});
     EXPECT_TRUE(cursor.isHardware());
