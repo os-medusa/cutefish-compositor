@@ -18,6 +18,8 @@ struct DrmRouteCandidate {
     uint32_t connectorId = 0;
     uint32_t possibleCrtcs = 0;
     uint32_t currentCrtcId = 0;
+    uint32_t currentPrimaryPlaneId = 0;
+    bool wasEnabled = false;
 };
 
 struct DrmCrtcCandidate {
@@ -39,6 +41,12 @@ public:
     static std::optional<std::vector<DrmRouteAssignment>>
     assign(const std::vector<DrmRouteCandidate> &routes, const std::vector<DrmCrtcCandidate> &crtcs,
            int alternative = 0);
+
+    // The maximum routable subset, retaining already-enabled connectors in
+    // preference to new ones when the device cannot drive them all.
+    static std::optional<std::vector<DrmRouteAssignment>>
+    assignAvailable(const std::vector<DrmRouteCandidate> &routes,
+                    const std::vector<DrmCrtcCandidate> &crtcs, int alternative = 0);
 };
 
 } // namespace cutefish::backend

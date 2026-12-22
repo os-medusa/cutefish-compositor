@@ -105,6 +105,8 @@ public:
 
     uint32_t crtcId() const { return m_config.crtcId; }
 
+    uint32_t primaryPlaneId() const { return m_config.planeId; }
+
     // In CRTC pixels: the cursor the previous DRM master left at startup.
     std::optional<base::Point> probedCursor() const;
 

@@ -97,6 +97,7 @@ public:
     void invalidateOutputsLater();
 
 private:
+    bool queryOutputs(std::vector<std::unique_ptr<DrmOutput>> &outputs);
     void invalidateOutputs();
     void stopWatching();
     void onDrmEvent();

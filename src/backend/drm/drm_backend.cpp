@@ -356,6 +356,21 @@ std::vector<DrmPlane> enumeratePlanes(int fd)
 
 bool DrmBackend::createOutputs()
 {
+    std::vector<std::unique_ptr<DrmOutput>> next;
+    if (!queryOutputs(next))
+        return false;
+    m_outputs = std::move(next);
+    return true;
+}
+
+bool DrmBackend::queryOutputs(std::vector<std::unique_ptr<DrmOutput>> &outputs)
+{
+    std::map<uint32_t, const DrmOutput *> existing;
+    for (const auto &output : m_retiringOutputs)
+        existing.emplace(output->connectorId(), output.get());
+    for (const auto &output : m_outputs)
+        existing.insert_or_assign(output->connectorId(), output.get());
+
     drmModeRes *resources = drmModeGetResources(m_fd);
     if (!resources) {
         CF_CRITICAL(cfDrm) << "Failed to read DRM resources";
@@ -413,7 +428,7 @@ bool DrmBackend::createOutputs()
 
     bool ok = false;
     if (connected.empty()) {
-        ok = true;
+        ok = m_routeAlternative == 0;
     } else {
         std::vector<DrmPlane> planes = enumeratePlanes(m_fd);
         bool hasPrimary = false;
@@ -444,19 +459,35 @@ bool DrmBackend::createOutputs()
             }
         }
         std::vector<DrmRouteCandidate> routeCandidates;
-        for (const ConnectedConnector &connector : connected)
-            routeCandidates.push_back({connector.connector->connector_id, connector.possibleCrtcs,
-                                    connector.currentCrtc});
-        const auto assignments = DrmConfigurationPlanner::assign(routeCandidates, crtcCandidates,
-                                                                 m_routeAlternative);
-        if (!assignments) {
-            CF_CRITICAL(cfDrm) << "No device-wide CRTC and primary-plane assignment";
+        for (const ConnectedConnector &connector : connected) {
+            const uint32_t id = connector.connector->connector_id;
+            auto &candidate = routeCandidates.emplace_back(
+                    DrmRouteCandidate {id, connector.possibleCrtcs, connector.currentCrtc});
+            if (const auto previous = existing.find(id); previous != existing.end()) {
+                candidate.wasEnabled = previous->second->isEnabled();
+                if (previous->second->crtcId() == connector.currentCrtc)
+                    candidate.currentPrimaryPlaneId = previous->second->primaryPlaneId();
+            }
+        }
+        const auto assignments = DrmConfigurationPlanner::assignAvailable(
+                routeCandidates, crtcCandidates, m_routeAlternative);
+        if (!assignments || assignments->empty()) {
+            CF_CRITICAL(cfDrm) << "No usable CRTC and primary-plane assignment";
         } else {
-            m_outputs.clear();
             std::set<uint32_t> claimedPlanes;
-            for (size_t index = 0; index < connected.size(); ++index) {
-                const ConnectedConnector &connector = connected[index];
-                const DrmRouteAssignment &assignment = assignments->at(index);
+            for (const ConnectedConnector &connector : connected) {
+                const auto route = std::find_if(assignments->begin(), assignments->end(),
+                                                [&](const auto &assignment) {
+                    return assignment.connectorId == connector.connector->connector_id;
+                });
+                if (route == assignments->end()) {
+                    // DisplayRuntime publishes one model per native output.
+                    // Report a connected but unroutable head without publishing
+                    // a model that cannot accept display configuration.
+                    CF_WARNING(cfDrm) << "No free CRTC or primary plane for" << connector.name;
+                    continue;
+                }
+                const DrmRouteAssignment &assignment = *route;
                 DrmOutput::Config config;
                 config.connectorId = connector.connector->connector_id;
                 config.crtcId = assignment.crtcId;
@@ -538,12 +569,10 @@ bool DrmBackend::createOutputs()
                     const DrmBackend *rendering = m_renderBackend ? m_renderBackend : this;
                     if (AmdgpuBoost *boost = rendering->m_boost.get())
                         output->compositorFrameDrawn = [boost] { boost->compositorFrame(); };
-                    m_outputs.push_back(std::move(output));
+                    outputs.push_back(std::move(output));
                 }
             }
-            ok = m_outputs.size() == connected.size();
-            if (!ok)
-                m_outputs.clear();
+            ok = outputs.size() == assignments->size();
         }
     }
 
@@ -578,30 +607,30 @@ bool DrmBackend::reprobe()
     for (int i = 0; i < resources->count_connectors; ++i)
         connectors.insert(resources->connectors[i]);
     drmModeFreeResources(resources);
+    // Plan and allocate first. Failed discovery or target allocation must not
+    // retire still-working outputs, including ones affected by hotplug.
+    std::vector<std::unique_ptr<DrmOutput>> next;
+    if (!queryOutputs(next))
+        return false;
+    for (const auto &output : next)
+        if (!output->init(renderer()))
+            return false;
+
     for (auto &output : m_outputs)
         m_retiringOutputs.push_back(std::move(output));
     m_outputs.clear();
-    // Routes are planned while the old ones are still lit, so a route that
-    // survives is never turned off.
-    const bool planned = createOutputs();
+    // A surviving route can remain lit until the replacement takes over.
     for (const auto &output : m_retiringOutputs) {
-        const bool keepRoute =
-                planned && std::any_of(m_outputs.begin(), m_outputs.end(), [&](const auto &next) {
-                    return next->connectorId() == output->connectorId()
-                            && next->crtcId() == output->crtcId();
-                });
-        if (!output->retireForReprobe(connectors.contains(output->connectorId()), keepRoute)) {
-            m_outputs.clear();
+        const bool keepRoute = std::any_of(next.begin(), next.end(), [&](const auto &replacement) {
+            return replacement->connectorId() == output->connectorId()
+                    && replacement->crtcId() == output->crtcId()
+                    && replacement->primaryPlaneId() == output->primaryPlaneId();
+        });
+        if (!output->retireForReprobe(connectors.contains(output->connectorId()), keepRoute))
             return false;
-        }
     }
     m_retiringOutputs.clear();
-    if (!planned)
-        return false;
-    for (const auto &output : m_outputs) {
-        if (!output->init(renderer()))
-            return false;
-    }
+    m_outputs = std::move(next);
     return true;
 }
 

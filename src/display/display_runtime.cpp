@@ -340,8 +340,14 @@ std::optional<HardwareSnapshot> DisplayRuntime::reprobe()
     cursor.setSink(nullptr);
     if (cursorRouter)
         cursorRouter->setTargets({});
-    if (!backend->reprobe())
+    const auto previous = backend->allOutputs();
+    if (!backend->reprobe()) {
+        // A failure before touching the routes leaves the last layout in use;
+        // if some routes did change (e.g. a device disappeared), unpublish it.
+        if (previous != backend->allOutputs())
+            displayManager.clearApplied(displayManager.hardware()->topologyGeneration);
         return std::nullopt;
+    }
     std::vector<std::unique_ptr<compositor::Output>> replacement;
     std::vector<compositor::Output *> models;
     for (const auto &output : backend->allOutputs()) {

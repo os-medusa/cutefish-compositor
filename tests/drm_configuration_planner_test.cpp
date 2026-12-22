@@ -73,6 +73,47 @@ TEST(DrmConfigurationPlanner, RejectsSharedOrInsufficientResources)
     EXPECT_FALSE(backend::DrmConfigurationPlanner::assign(routes, crtcs));
 }
 
+TEST(DrmConfigurationPlanner, OverbookedTopologyKeepsEnabledConnectorRoutes)
+{
+    const std::vector<backend::DrmRouteCandidate> routes = {
+            {30, 0b11, 0}, {10, 0b11, 100, 1000, true}, {20, 0b11, 200, 2000, true}};
+    const std::vector<backend::DrmCrtcCandidate> crtcs = {{100, 0, {2000, 1000}},
+                                                          {200, 1, {1000, 2000}}};
+    EXPECT_FALSE(backend::DrmConfigurationPlanner::assign(routes, crtcs));
+    const auto plan = backend::DrmConfigurationPlanner::assignAvailable(routes, crtcs);
+    ASSERT_TRUE(plan);
+    ASSERT_EQ(plan->size(), 2u);
+    EXPECT_EQ(plan->at(0).connectorId, 10u);
+    EXPECT_EQ(plan->at(0).crtcId, 100u);
+    EXPECT_EQ(plan->at(0).primaryPlaneId, 1000u);
+    EXPECT_EQ(plan->at(1).connectorId, 20u);
+    EXPECT_EQ(plan->at(1).crtcId, 200u);
+    EXPECT_EQ(plan->at(1).primaryPlaneId, 2000u);
+
+    const auto alternate = backend::DrmConfigurationPlanner::assignAvailable(routes, crtcs, 1);
+    ASSERT_TRUE(alternate);
+    ASSERT_EQ(alternate->size(), 2u);
+    EXPECT_NE(alternate->front().primaryPlaneId, plan->front().primaryPlaneId);
+}
+
+TEST(DrmConfigurationPlanner, AdmitsReachableConnectorsDespiteSharedAndMissingResources)
+{
+    const std::vector<backend::DrmRouteCandidate> routes = {
+            {10, 0b011, 100, 1000, true}, {20, 0b001, 0}, {30, 0b100, 0}};
+    const std::vector<backend::DrmCrtcCandidate> crtcs = {{100, 0, {1000, 2000}},
+                                                          {200, 1, {1000}},
+                                                          {300, 2, {}}};
+    const auto plan = backend::DrmConfigurationPlanner::assignAvailable(routes, crtcs);
+    ASSERT_TRUE(plan);
+    ASSERT_EQ(plan->size(), 2u);
+    EXPECT_EQ(plan->at(0).connectorId, 10u);
+    EXPECT_EQ(plan->at(0).crtcId, 200u);
+    EXPECT_EQ(plan->at(0).primaryPlaneId, 1000u);
+    EXPECT_EQ(plan->at(1).connectorId, 20u);
+    EXPECT_EQ(plan->at(1).crtcId, 100u);
+    EXPECT_EQ(plan->at(1).primaryPlaneId, 2000u);
+}
+
 TEST(DrmCommitCoordinator, TestAndCommitAreAtomicFromPublishedStatesPerspective)
 {
     cutefish::testing::FakeDrmDevice device;

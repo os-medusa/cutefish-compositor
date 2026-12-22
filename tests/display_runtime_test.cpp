@@ -772,6 +772,8 @@ TEST_F(DisplayRuntimeTest, TopologyWaitsForActiveOperationAndRecoversAfterProbeF
             &manager, delegate.get(), controller.get(),
             [&]() -> std::optional<display::HardwareSnapshot> {
                 EXPECT_FALSE(controller->busy());
+                EXPECT_TRUE(manager.applied());
+                EXPECT_EQ(input.topology().size(), 2u);
                 if (++calls == 1)
                     return std::nullopt;
                 auto hardware = original;

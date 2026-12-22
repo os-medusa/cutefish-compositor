@@ -166,7 +166,8 @@ void DisplayTopologyCoordinator::run()
         return;
     if (m_manager->applied())
         m_revision = std::max(m_revision, m_manager->applied()->revision);
-    m_manager->clearApplied(m_manager->hardware()->topologyGeneration);
+    // A failed probe can leave the previous routes intact. Installing a
+    // successful new snapshot will clear the obsolete applied generation.
     auto hardware = m_probe();
     if (!hardware || !hardware->isValid()) {
         if (++m_attempts < 3)
