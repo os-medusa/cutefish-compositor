@@ -403,6 +403,10 @@ if(CUTEFISH_XGETTEXT AND CUTEFISH_MSGCMP)
             ${CUTEFISH_TRANSLATION_DESKTOP_FILES})
 endif()
 
+add_test(NAME isolation-kept-paths
+    COMMAND ${CMAKE_TEST_LAUNCHER} ${CUTEFISH_PYTHON} -B
+        "${CMAKE_CURRENT_SOURCE_DIR}/isolate_test.py")
+
 # The last test fails when a test left a process behind or ran outside the
 # launcher; ctest runs it after every other test, also when only some are
 # chosen.
