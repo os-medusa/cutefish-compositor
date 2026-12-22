@@ -1,0 +1,105 @@
+# Experimental HDR10 hardware validation
+
+These checks require a native DRM session and a real HDR-capable monitor. A
+successful compile, software EGL test, virtual output, or HDR icon in the
+monitor's OSD is not a substitute for proving the full display path.
+
+## Before enabling HDR
+
+- Start in a disposable test session on a spare VT or a machine not in use.
+  Keep a tested text console or another independent way to end that session.
+  Preserve the current display configuration (normally
+  `$XDG_CONFIG_HOME/cutefish/display.json` or
+  `~/.config/cutefish/display.json`) or use a fresh XDG config directory.
+  Keep the previous SDR compositor runnable. Confirm that it can still light
+  the display before changing HDR modes.
+- Start with the display connected directly, without a dock, KVM, or
+  converter. Check that HDR is enabled for that input in the display's own
+  settings. Record the GPU and driver, kernel, display model, cable/input,
+  resolution and refresh rate. Keep an SDR display connected for the mixed
+  output checks if available.
+- With the compositor started normally, verify the layout and SDR UI.
+  Then start the *test compositor process* with
+  `CUTEFISH_EXPERIMENTAL_HDR=1`; the switch must not alter the ordinary
+  session by itself. Identify the **physical** output ID with
+  `cutefish-displayctl list`. Apply HDR only to that connector:
+  `cutefish-displayctl hdr <physical-id> on`. Do not apply an unrelated
+  mode, rotation or scaling change in the same first experiment.
+- Capture before/after state using the display CLI and, where available, a
+  read-only DRM property dump. Note the monitor's detected EOTF / input
+  format, active scanout format, and actual link bpc or equivalent driver
+  diagnostic separately. `max bpc=10` is a limit, not proof that the link
+  trained at 10 bpc. A 10-bit client buffer or KMS framebuffer also does not
+  prove 10-bit link transmission. If no link diagnostic exists, mark that
+  part unverified. See the [Linux KMS property documentation](https://docs.kernel.org/gpu/drm-kms.html).
+
+## Reference signal
+
+Prefer a purpose-built native Wayland pattern client to a video player for
+the first test, to avoid player conversion and metadata ambiguity. Use an
+opaque 10-bit RGB surface (e.g. XRGB2101010 if the compositor offers it) and
+use the upstream color-management protocol to attach a parametric image
+description with BT.2020 primaries and ST 2084 (PQ). Wait for the image
+description's ready event before committing its image description and
+buffer together. This assumes the client and compositor advertise the
+required features and 10-bit format. If absent, record a skipped native
+signal test, not a pass. The canonical protocol first shipped in
+[wayland-protocols 1.41](https://wayland.freedesktop.org/releases.html);
+Debian 13's 1.44 protocol data has it.
+
+For neutral patches, set R, G and B to the same integer in the buffer.
+These are **full-range 10-bit RGB** codes from the inverse PQ EOTF in
+[ITU-R BT.2100](https://www.itu.int/rec/R-REC-BT.2100/en); don't put
+limited-range video codes into the RGB surface.
+
+| Nominal luminance (cd/m²) | 10-bit RGB code |
+| ---: | ---: |
+| 0 | 0 |
+| 0.01 | 22 |
+| 0.1 | 64 |
+| 1 | 153 |
+| 10 | 307 |
+| 100 | 520 |
+| 203 | 594 |
+| 400 | 668 |
+| 1000 | 769 |
+
+Use small identical patches on a dark background; full-screen white can
+trigger the panel's automatic brightness limiter. Keep patches below the
+panel's measured or advertised peak when judging luminance. Highlight
+roll-off near or above that peak, display black level, HDR picture settings
+and panel calibration affect absolute results. On a capable set, black
+should not turn gray, midtones should not become washed out, and 400 cd/m²
+should be visibly brighter than 100 cd/m². Use a meter for an absolute
+luminance claim. Include a smooth ramp with adjacent 10-bit increments for
+visual banding checks, but do not use the ramp alone as proof of link bpc.
+
+An ordinary, untagged SDR app beside the PQ pattern is the reference for SDR
+UI. Do not reuse the raw PQ codes in an SDR window as a brightness
+reference. Under HDR, compare the app white with the PQ patch corresponding
+to the compositor's configured SDR white level, if known. Shell text, icons
+and gradients should stay legible and neutral, without excessively bright
+whites or visibly lifted blacks.
+
+## Hardware checklist
+
+| Step | Expected result |
+| --- | --- |
+| Start with opt-in unset, then set it without enabling any connector | Prior SDR behavior; no spurious HDR signal or status. Legacy clients work. |
+| Enable HDR on one capable output at a conservative mode | Compositor reports it active only after successful commit. Record the actual bit depth and monitor input mode independently. Display the neutral PQ patches and ramp. |
+| Try a link/mode known to allow only 8 bpc, then return to a workable 10 bpc mode | HDR enable is reported unavailable/rejected or stays disabled at 8 bpc. No silent use of an 8-bit framebuffer/link with a successful HDR claim. Verify recovery at a known-good mode. |
+| Put SDR UI and the PQ window side by side, then drag the PQ window to the SDR monitor | HDR output keeps SDR UI legible; SDR output itself never enters HDR and receives appropriately mapped content. Verify hotplug and moving a window that straddles the boundary. |
+| Change resolution or refresh while HDR is active; test an unsupported transition | Successful transitions show consistent mode and color status. Failed ones must preserve or restore the prior usable picture, metadata, bit depth and applied configuration. Exercise preview expiry, explicit revert and preview-owner disconnect if supported. |
+| Turn the HDR output off and on through DPMS, then unplug/replug | No stuck black frame or stale HDR metadata. Recheck effective HDR status and test patches after the display wakes/reappears. |
+| Toggle HDR off, then restart without opt-in | The SDR signal, previous UI and valid layout return. Make sure configuration or hotplug handling cannot silently reactivate HDR in the ordinary session. |
+| Try screenshot and screen recording on both outputs | Where only SDR capture is supported, normal SDR files must be watchable in a normal viewer, without PQ values incorrectly labeled as SDR; if HDR-output capture is unsupported, expect a clear failure/no frame rather than a corrupted image. Test the mixed-output case and cursor capture where applicable. |
+| Try mirrored outputs or VRR if offered | Confirm only advertised combinations; test explicit refusal or safe SDR fallback where those combinations are unsupported. Do not count a disabled feature as verified. |
+
+For recovery, do not confirm a preview with a blank, unstable, or incorrectly
+identified picture. If the display does not return by the preview deadline,
+use the verified separate console to end the test compositor, then restart
+the known-good SDR session without the experimental opt-in. Restore the
+saved test configuration if necessary. A software rollback cannot guarantee
+recovery from a kernel/driver hang or a disconnected monitor. Record the
+failing operation, applied versus requested state and recovery used, along
+with whether the panel and driver independently reported actual HDR/10 bpc.
