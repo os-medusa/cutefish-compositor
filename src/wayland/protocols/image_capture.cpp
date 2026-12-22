@@ -657,6 +657,15 @@ void ImageCaptureManager::renderPending(render::Renderer &renderer, const Painte
             frame->fail(EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED);
             continue;
         }
+        // The legacy frame-copy path can reuse the output's pixels. Until
+        // capture has a verified SDR resolve (including DMA-BUF clients), do
+        // not return PQ or linear pixels in an untagged SDR buffer. The lock
+        // and per-client authorization checks above still take precedence.
+        if (outputContext.colorMode == render::OutputColorMode::HdrPq
+            || outputContext.hasHdrContent) {
+            frame->fail(EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED);
+            continue;
+        }
         const bool window = source->kind == compositor::CaptureSource::Kind::Window;
         const base::Size size = window || !frame->internal ? source->pixelSize()
                                                            : outputContext.nativeTargetSize;
