@@ -8,6 +8,7 @@
 
 #include "clipboard/selection.h"
 #include "input/drag.h"
+#include "input/input_manager.h"
 #include "input/seat.h"
 #include "wm/activation.h"
 #include "wm/window.h"
@@ -16,8 +17,10 @@
 
 namespace cutefish::session {
 
-SessionTeardown::SessionTeardown(input::Seat *seat, wm::WindowManager *windowManager)
-    : m_seat(seat)
+SessionTeardown::SessionTeardown(input::Seat *seat, wm::WindowManager *windowManager,
+                                 input::InputManager *input)
+    : m_input(input)
+    , m_seat(seat)
     , m_windowManager(windowManager)
 {
 }
@@ -52,6 +55,12 @@ void SessionTeardown::clearCursor()
 
 void SessionTeardown::onSessionBlocked()
 {
+    if (m_input)
+        m_input->onTouchCancel(std::chrono::steady_clock::now());
+    else {
+        m_windowManager->onTouchCancel(std::chrono::steady_clock::now());
+        m_seat->onTouchCancel();
+    }
     m_windowManager->dismissPopupGrabs();
     m_windowManager->cancelInteractions();
     if (m_windowCycle)
@@ -71,6 +80,8 @@ void SessionTeardown::onSessionBlocked()
 
 void SessionTeardown::onSessionUnblocked()
 {
+    if (m_input)
+        m_input->onTouchCancel(std::chrono::steady_clock::now());
     m_seat->selection()->setIsolated(false);
     m_seat->primarySelection()->setIsolated(false);
     clearCursor();

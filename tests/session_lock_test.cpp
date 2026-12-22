@@ -167,7 +167,8 @@ protected:
     wm::WindowManager manager {&compositor, &seat};
 
     session::SecureContainer secure {secureNode};
-    session::SessionTeardown teardown {&seat, &manager};
+    input::InputManager inputManager {&seat};
+    session::SessionTeardown teardown {&seat, &manager, &inputManager};
     session::SessionController controller {&secure, &teardown};
 
     std::vector<std::unique_ptr<compositor::Surface>> surfaces;
@@ -222,6 +223,21 @@ protected:
                 location, &local);
     }
 };
+
+TEST_F(SessionLockTest, LockImmediatelyCancelsAnExistingDesktopTouch)
+{
+    makeWindow(base::Rect(0, 0, 400, 300));
+    inputManager.setBounds(kPrimary.size());
+    inputManager.setEventSink(&manager);
+    const auto timestamp = std::chrono::steady_clock::now();
+    inputManager.onTouchDown(timestamp, 1, base::PointF(0.1, 0.1));
+    compositor::Surface *surface = surfaceAt(base::PointF(100, 80));
+    ASSERT_TRUE(surface);
+    ASSERT_TRUE(seat.touchPointOn(surface));
+
+    ASSERT_TRUE(controller.requestLock());
+    EXPECT_FALSE(seat.touchPointOn(surface));
+}
 
 TEST_F(SessionLockTest, LockAndUnlockOnlyCompleteOnAPresentedFrame)
 {

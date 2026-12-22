@@ -355,8 +355,7 @@ void InputManager::onTouchDown(Timestamp timestamp, int32_t id, const base::Poin
         if (!sink || m_secureTouch)
             return;
         m_secureTouch = id;
-        sink->onPointerMotion(timestamp, *location);
-        sink->onPointerButton(timestamp, *location, BTN_LEFT, true);
+        sink->onTouchDown(timestamp, id, *location);
         return;
     }
     if (m_eventSink && !m_seat->drag()->grabsInput()
@@ -377,7 +376,7 @@ void InputManager::onTouchMotion(Timestamp timestamp, int32_t id, const base::Po
     if (auto *gate = m_seat->sessionGate(); gate && gate->restrictsInput()) {
         m_seat->onTouchCancel();
         if (auto *sink = gate->secureInput(); sink && m_secureTouch == id)
-            sink->onPointerMotion(timestamp, *location);
+            sink->onTouchMotion(timestamp, id, *location);
         return;
     }
     if (m_consumedTouches.contains(id)) {
@@ -397,13 +396,16 @@ void InputManager::onTouchUp(Timestamp timestamp, int32_t id)
     const auto it = m_touchLocations.find(id);
     if (it == m_touchLocations.end())
         return;
-    const base::PointF location = it->second;
     m_touchLocations.erase(it);
     userActivity();
     if (m_secureTouch == id) {
         m_secureTouch.reset();
-        if (auto *gate = m_seat->sessionGate(); gate && gate->secureInput())
-            gate->secureInput()->onPointerButton(timestamp, location, BTN_LEFT, false);
+        if (auto *gate = m_seat->sessionGate(); gate && gate->restrictsInput() && gate->secureInput())
+            gate->secureInput()->onTouchUp(timestamp, id);
+        return;
+    }
+    if (auto *gate = m_seat->sessionGate(); gate && gate->restrictsInput()) {
+        onTouchCancel(timestamp);
         return;
     }
     if (m_consumedTouches.erase(id)) {
@@ -419,10 +421,9 @@ void InputManager::onTouchUp(Timestamp timestamp, int32_t id)
 void InputManager::onTouchCancel(Timestamp timestamp)
 {
     if (m_secureTouch) {
-        const base::PointF location = m_touchLocations[*m_secureTouch];
         m_secureTouch.reset();
         if (auto *gate = m_seat->sessionGate(); gate && gate->secureInput())
-            gate->secureInput()->onPointerButton(timestamp, location, BTN_LEFT, false);
+            gate->secureInput()->onTouchCancel(timestamp);
     }
     // The sink may hold a point it has not been handed an event of yet.
     if (m_eventSink)

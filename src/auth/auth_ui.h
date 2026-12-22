@@ -67,6 +67,11 @@ public:
     bool onPointerButton(input::Timestamp, const base::PointF &position, uint32_t button,
                          bool pressed) override;
 
+    bool onTouchDown(input::Timestamp, int32_t id, const base::PointF &position) override;
+    bool onTouchMotion(input::Timestamp, int32_t id, const base::PointF &position) override;
+    bool onTouchUp(input::Timestamp, int32_t id) override;
+    void onTouchCancel(input::Timestamp) override;
+
     ui::EmbeddedWindow *window() const { return m_window.get(); }
     ui::View *focusView() const;
 

@@ -570,7 +570,7 @@ TEST_F(TouchTest, TheEventSinkCanTakeAPointAClientHas)
     EXPECT_EQ(Calls({"down", "motion", "frame"}), delegate.calls);
 }
 
-TEST_F(TouchTest, ALockedSessionTakesTheFirstPointAsItsPointer)
+TEST_F(TouchTest, ALockedSessionRoutesOnlyTheFirstTouchToItsSink)
 {
     auto surface = compositor.createSurface();
     map(surface.get(), base::Point(0, 0), base::Size(400, 300));
@@ -592,9 +592,14 @@ TEST_F(TouchTest, ALockedSessionTakesTheFirstPointAsItsPointer)
     manager.onTouchUp(at(4), 2);
     manager.onTouchFrame(at(4));
     EXPECT_EQ(Calls({"down", "frame", "cancel"}), delegate.calls);
-    EXPECT_EQ(Calls({"pointer-motion", "pointer-button", "pointer-motion", "pointer-button"}),
-              lockScreen.calls);
-    EXPECT_EQ((std::vector<std::pair<uint32_t, bool>>({{BTN_LEFT, true}, {BTN_LEFT, false}})),
-              lockScreen.buttons);
+    EXPECT_EQ(Calls({"touch-down", "touch-motion 2", "touch-up 2"}), lockScreen.calls);
+    EXPECT_TRUE(lockScreen.buttons.empty());
+
+    lockScreen.calls.clear();
+    manager.onTouchDown(at(5), 4, base::PointF(0.5, 0.5));
+    manager.onTouchCancel(at(6));
+    manager.onTouchUp(at(7), 4);
+    EXPECT_EQ(Calls({"touch-down", "touch-cancel"}), lockScreen.calls);
+    EXPECT_TRUE(lockScreen.buttons.empty());
     seat.setSessionGate(nullptr);
 }

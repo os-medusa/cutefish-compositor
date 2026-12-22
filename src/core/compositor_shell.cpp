@@ -287,7 +287,7 @@ CompositorShell::CompositorShell(const CompositorOptions &options)
     , m_dockLayout(&m_windowManager)
     , m_dockPreferences(m_dockLayout, m_windowManager)
     , m_secureScene(m_secureContainer)
-    , m_sessionTeardown(&m_seat, &m_windowManager)
+    , m_sessionTeardown(&m_seat, &m_windowManager, &m_inputManager)
     , m_sessionController(&m_secureScene, &m_sessionTeardown,
                           options.login ? session::SessionState::Login
                                         : session::SessionState::Active)

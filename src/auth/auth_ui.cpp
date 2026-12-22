@@ -662,4 +662,46 @@ bool AuthUi::onPointerButton(input::Timestamp, const base::PointF &position, uin
     m_window->pointerButton(ui::MouseButton::Left, pressed, m_xkb ? toolkitModifiers(m_xkb, m_convention) : 0);
     return true;
 }
+namespace {
+
+uint32_t touchTimeMs(input::Timestamp timestamp)
+{
+    return uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+            timestamp.time_since_epoch()).count());
+}
+
+} // namespace
+
+bool AuthUi::onTouchDown(input::Timestamp timestamp, int32_t id, const base::PointF &position)
+{
+    if (m_resetPending || !m_window || !m_node->isEffectivelyVisible())
+        return true;
+    const base::PointF local = position - base::PointF(m_node->absolutePosition());
+    m_controller->userActive();
+    m_window->updateLayout();
+    m_window->touchDown(id, {local.x(), local.y()}, touchTimeMs(timestamp));
+    return true;
+}
+
+bool AuthUi::onTouchMotion(input::Timestamp timestamp, int32_t id, const base::PointF &position)
+{
+    if (!m_resetPending && m_window) {
+        const base::PointF local = position - base::PointF(m_node->absolutePosition());
+        m_window->touchMotion(id, {local.x(), local.y()}, touchTimeMs(timestamp));
+    }
+    return true;
+}
+
+bool AuthUi::onTouchUp(input::Timestamp timestamp, int32_t id)
+{
+    if (!m_resetPending && m_window)
+        m_window->touchUp(id, touchTimeMs(timestamp));
+    return true;
+}
+
+void AuthUi::onTouchCancel(input::Timestamp)
+{
+    if (m_window)
+        m_window->touchCancel();
+}
 } // namespace cutefish::auth

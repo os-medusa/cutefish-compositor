@@ -18,6 +18,7 @@
 #include "session/session_controller.h"
 
 namespace cutefish::input {
+class InputManager;
 class Seat;
 }
 
@@ -33,7 +34,8 @@ namespace cutefish::session {
 class SessionTeardown : public SessionController::Delegate
 {
 public:
-    SessionTeardown(input::Seat *seat, wm::WindowManager *windowManager);
+    SessionTeardown(input::Seat *seat, wm::WindowManager *windowManager,
+                    input::InputManager *input = nullptr);
 
     // Without it only the hardware cursor plane is not refreshed.
     void setCursorReset(std::function<void()> reset);
@@ -50,6 +52,7 @@ public:
 private:
     void clearCursor();
 
+    input::InputManager *m_input;
     input::Seat *m_seat = nullptr;
     wm::WindowManager *m_windowManager = nullptr;
     wm::WindowCycleController *m_windowCycle = nullptr;
