@@ -1943,6 +1943,22 @@ TEST_F(XdgShellProtocolTest, DestroyingTheWmBaseBeforeItsSurfacesIsAnError)
     });
 }
 
+TEST_F(XdgShellProtocolTest, UnusedWmBaseCanBeDestroyedWhileAnotherBindingOwnsASurface)
+{
+    run([&](Client &c) {
+        c.makeMappedToplevel(base::Size(200, 150));
+        auto *second = static_cast<xdg_wm_base *>(
+                wl_registry_bind(c.registry, c.globals["xdg_wm_base"].first,
+                                 &xdg_wm_base_interface, 1));
+        xdg_wm_base_destroy(second);
+        c.sync();
+        EXPECT_EQ(0, wl_display_get_error(c.display));
+        check([&] {
+            EXPECT_EQ(1u, windowManager.windows().size());
+        });
+    });
+}
+
 TEST_F(XdgShellProtocolTest, DestroyingTheWmBaseAfterItsSurfacesIsAllowed)
 {
     run([&](Client &c) {

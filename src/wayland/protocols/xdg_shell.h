@@ -12,7 +12,6 @@
 
 #include <cstdint>
 #include <functional>
-#include <vector>
 
 #include "base/geometry.h"
 
@@ -56,18 +55,11 @@ public:
 
     void setPingTimeout(int milliseconds) { m_pingTimeoutMs = milliseconds; }
 
-    // Live xdg_surface resources, so xdg_wm_base.destroy can raise
-    // defunct_surfaces.
-    void addXdgSurface(wl_resource* resource);
-    void removeXdgSurface(wl_resource* resource);
-    bool hasXdgSurfaceForClient(wl_client* client) const;
-
 private:
     wm::WindowManager* m_windowManager = nullptr;
     input::Seat* m_seat = nullptr;
     SerialTracker* m_serialTracker = nullptr;
     int m_pingTimeoutMs = kXdgPingTimeoutMs;
-    std::vector<wl_resource*> m_xdgSurfaces;
 };
 
 wl_global* createXdgShellGlobal(wl_display* display, WaylandXdgShell* shell);

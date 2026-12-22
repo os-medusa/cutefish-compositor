@@ -160,15 +160,12 @@ struct WaylandWmBase {
 };
 
 struct WaylandXdgSurface {
-    WaylandXdgSurface(WaylandWmBase* wmBase, std::unique_ptr<ShellSurface> shellSurface,
-                      wl_resource* resource)
+    WaylandXdgSurface(WaylandWmBase* wmBase, std::unique_ptr<ShellSurface> shellSurface)
         : shell(wmBase->shell)
         , wmBase(wmBase->token)
         , shellSurface(std::move(shellSurface))
-        , resource(resource)
         , token(std::make_shared<WaylandXdgSurface*>(this))
     {
-        shell->addXdgSurface(resource);
         liveXdgSurfaces().push_back(this);
     }
 
@@ -176,9 +173,7 @@ struct WaylandXdgSurface {
     {
         auto& surfaces = liveXdgSurfaces();
         surfaces.erase(std::remove(surfaces.begin(), surfaces.end(), this), surfaces.end());
-        // Out of the shell's registry, and unreachable through the token,
-        // before the shell surface tears down its window.
-        shell->removeXdgSurface(resource);
+        // Unreachable through the token before the shell surface tears down its window.
         *token = nullptr;
     }
 
@@ -186,7 +181,6 @@ struct WaylandXdgSurface {
     // Null once the client is being torn down and its xdg_wm_base went first.
     std::shared_ptr<WaylandWmBase*> wmBase;
     std::unique_ptr<ShellSurface> shellSurface;
-    wl_resource* resource;
     std::shared_ptr<WaylandXdgSurface*> token;
     bool hasRoleObject = false;
 };
@@ -842,9 +836,13 @@ const struct xdg_surface_interface xdg_surface_implementation = {
     xdg_surface_set_window_geometry, xdg_surface_ack_configure,
 };
 
-void xdg_wm_base_destroy(wl_client* client, wl_resource* resource)
+void xdg_wm_base_destroy(wl_client*, wl_resource* resource)
 {
-    if (getUserDataAs<WaylandWmBase>(resource)->shell->hasXdgSurfaceForClient(client)) {
+    auto* wmBase = getUserDataAs<WaylandWmBase>(resource);
+    const auto& surfaces = liveXdgSurfaces();
+    if (std::any_of(surfaces.begin(), surfaces.end(), [wmBase](const auto* surface) {
+            return *surface->wmBase == wmBase;
+        })) {
         wl_resource_post_error(resource, XDG_WM_BASE_ERROR_DEFUNCT_SURFACES,
                                "xdg_wm_base was destroyed before its surfaces");
         return;
@@ -896,7 +894,7 @@ void xdg_wm_base_get_xdg_surface(wl_client* client, wl_resource* resource, uint3
     // the surface is an xdg_surface with nothing to show.
     setImplementation(
         xdgSurfaceResource, &xdg_surface_implementation,
-        std::make_unique<WaylandXdgSurface>(wmBase, std::move(shellSurface), xdgSurfaceResource));
+        std::make_unique<WaylandXdgSurface>(wmBase, std::move(shellSurface)));
 }
 
 void xdg_wm_base_pong(wl_client*, wl_resource* resource, uint32_t serial)
@@ -936,24 +934,6 @@ WaylandXdgShell::WaylandXdgShell(compositor::Compositor* compositor,
 }
 
 WaylandXdgShell::~WaylandXdgShell() = default;
-
-void WaylandXdgShell::addXdgSurface(wl_resource* resource)
-{
-    m_xdgSurfaces.push_back(resource);
-}
-
-void WaylandXdgShell::removeXdgSurface(wl_resource* resource)
-{
-    m_xdgSurfaces.erase(std::remove(m_xdgSurfaces.begin(), m_xdgSurfaces.end(), resource),
-                        m_xdgSurfaces.end());
-}
-
-bool WaylandXdgShell::hasXdgSurfaceForClient(wl_client* client) const
-{
-    return std::any_of(m_xdgSurfaces.begin(), m_xdgSurfaces.end(), [client](wl_resource* resource) {
-        return wl_resource_get_client(resource) == client;
-    });
-}
 
 wm::ShellSurface* toplevelShellSurfaceForSurface(wl_resource* surfaceResource)
 {
