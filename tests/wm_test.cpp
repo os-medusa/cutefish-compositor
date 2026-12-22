@@ -331,6 +331,34 @@ TEST_F(QuitAllTest, AWindowThatNeitherClosesNorAsksStoppedResponding)
     EXPECT_EQ("frozen", result->applicationId);
 }
 
+TEST_F(QuitAllTest, OpenUtilityWindowsDoNotPreventAnUnresponsiveResult)
+{
+    Window *editor = make("frozen", 20);
+    make("frozen", 20, editor);
+    Window *hidden = make("frozen", 20, editor);
+    hidden->setHidden(true);
+    start();
+
+    now += QuitAll::kUnresponsiveAfterMs + 1;
+    settle();
+    ASSERT_TRUE(result);
+    EXPECT_EQ(QuitAll::Outcome::Unresponsive, result->outcome);
+    EXPECT_EQ("frozen", result->applicationId);
+}
+
+TEST_F(QuitAllTest, AnAlreadyOpenModalConfirmationStillWaitsForTheUser)
+{
+    Window *editor = make("editor", 20);
+    Window *prompt = make("editor", 20, editor);
+    prompt->setModal(true);
+    start();
+
+    now += QuitAll::kUnresponsiveAfterMs + 1;
+    settle();
+    EXPECT_FALSE(result);
+    EXPECT_TRUE(quitAll.isRunning());
+}
+
 TEST_F(QuitAllTest, AWindowOpenedMeanwhileIsAskedOnce)
 {
     Window *editor = make("kate", 20);
@@ -676,6 +704,23 @@ TEST_F(WmTest, MinimizeAndRestorePreserveGeometry)
     EXPECT_EQ(WindowStateType::Normal, window->stateType());
     EXPECT_TRUE(window->isVisible());
     EXPECT_EQ(base::Rect(40, 50, 300, 200), window->bounds());
+}
+
+TEST_F(WmTest, RestoreSkipsASnapThatNoLongerFitsTheWorkArea)
+{
+    const base::Rect initial(100, 100, 300, 200);
+    Window *window = makeWindow(initial);
+    window->setMinimumSize({300, 200});
+    window->snapPrimary();
+    ASSERT_EQ(WindowStateType::PrimarySnapped, window->stateType());
+    window->minimize();
+    manager.setOutputBounds({0, 0, 500, 800});
+    ASSERT_FALSE(window->state()->canSnap());
+
+    window->restore();
+    EXPECT_EQ(WindowStateType::Normal, window->stateType());
+    EXPECT_EQ(initial, window->bounds());
+    EXPECT_TRUE(window->isVisible());
 }
 
 TEST_F(WmTest, RestoreUsesLatestDockGeometryOrOutputFallback)

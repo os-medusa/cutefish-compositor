@@ -113,7 +113,8 @@ bool OverviewController::isOverviewWindow(const Window *window) const
         || window->isHidden() || window->isDragPreview()
         || !animationOf(window) || window->bounds().isEmpty())
         return false;
-    return m_manager->desks()->belongsToActiveDesk(window);
+    const DesksController *desks = m_manager->desks();
+    return desks->belongsToActiveDesk(window) || desks->isVisibleOnAllDesks(window);
 }
 
 std::string OverviewController::deskName(int index) const
@@ -793,12 +794,18 @@ void OverviewController::move(const base::PointF &location)
     m_pointer = location;
     if (m_press && m_dragged < 0 && m_press->hit.type == Hit::Type::Item
         && m_state == State::Shown && distance(location, m_press->location) >= kDragThreshold) {
-        m_dragged = m_press->hit.index;
-        const base::RectF &bounds = m_items[m_dragged].bounds;
-        const base::PointF grab = m_press->location - bounds.topLeft();
-        m_dragOffset = base::PointF(std::clamp(grab.x(), 0.0, bounds.width()),
-                               std::clamp(grab.y(), 0.0, bounds.height()));
-        m_hovered = -1;
+        const Item &item = m_items[m_press->hit.index];
+        if (m_manager->desks()->isVisibleOnAllDesks(item.window)) {
+            // Pinned windows have no desk to drag them from.
+            cancelPress();
+        } else {
+            m_dragged = m_press->hit.index;
+            const base::RectF &bounds = item.bounds;
+            const base::PointF grab = m_press->location - bounds.topLeft();
+            m_dragOffset = base::PointF(std::clamp(grab.x(), 0.0, bounds.width()),
+                                       std::clamp(grab.y(), 0.0, bounds.height()));
+            m_hovered = -1;
+        }
     }
     if (m_press && m_dragged < 0 && !m_deskDrag && m_press->hit.type == Hit::Type::Desk
         && m_state == State::Shown && m_manager->desks()->desks().size() > 1

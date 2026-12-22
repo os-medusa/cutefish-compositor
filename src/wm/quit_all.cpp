@@ -19,10 +19,24 @@ namespace {
 
 constexpr int kPollMs = 100;
 
-bool hasPrompt(const Window *window)
+std::set<uint64_t> openNonModalWindows(const Window *window)
+{
+    std::set<uint64_t> result;
+    for (const Window *child : window->transientChildren()) {
+        if (!child->isPopup() && !child->isModal() && child->targetVisibility())
+            result.insert(child->id());
+        result.merge(openNonModalWindows(child));
+    }
+    return result;
+}
+
+bool hasPrompt(const Window *window, const std::set<uint64_t> &alreadyOpen)
 {
     for (const Window *child : window->transientChildren()) {
-        if (!child->isPopup() || hasPrompt(child))
+        if (!child->isPopup() && child->targetVisibility()
+            && (child->isModal() || !alreadyOpen.contains(child->id())))
+            return true;
+        if (hasPrompt(child, alreadyOpen))
             return true;
     }
     return false;
@@ -77,7 +91,7 @@ void QuitAll::ask(Window *window, int64_t now)
 {
     for (const Window *candidate : m_manager->windows()) {
         if (isApplicationWindow(candidate) && m_manager->belongsToApplication(candidate, window))
-            m_asked[candidate->id()] = Asked {now, std::nullopt};
+            m_asked[candidate->id()] = Asked {now, std::nullopt, openNonModalWindows(candidate)};
     }
     m_manager->quitApplication(window);
 }
@@ -107,13 +121,13 @@ void QuitAll::update()
             ask(window, now);
             continue;
         }
-        m_asked[window->id()] = Asked {now, std::nullopt};
+        m_asked[window->id()] = Asked {now, std::nullopt, openNonModalWindows(window)};
         if (window->canClose())
             window->requestClose();
     }
     for (Window *window : windows) {
         Asked &asked = m_asked[window->id()];
-        if (hasPrompt(window)) {
+        if (hasPrompt(window, asked.openNonModalWindows)) {
             asked.promptSeen = now;
             continue;
         }

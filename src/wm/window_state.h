@@ -59,6 +59,7 @@ public:
 
 private:
     void requestMinimizedSnapshot(scene::WindowAnimation* animation);
+    bool canEnterState(WindowStateType next) const;
     void enterState(WindowStateType next);
     void updateBoundsFromState(WindowStateType previous);
     void updateVisibility(WindowStateType previous);

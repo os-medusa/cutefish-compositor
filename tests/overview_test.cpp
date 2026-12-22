@@ -237,6 +237,32 @@ protected:
 
 } // namespace
 
+TEST_F(OverviewTest, PinnedWindowsCanBeSelectedOnEveryDesk)
+{
+    Window *pinned = makeWindow({100, 100, 350, 300});
+    Window *local = makeWindow({350, 250, 350, 300});
+    desks->setVisibleOnAllDesks(pinned, true);
+    Desk *other = desks->newDesk(DesksCreationRemovalSource::Keyboard);
+    ASSERT_NE(nullptr, other);
+
+    show();
+    ASSERT_EQ(2u, overview->items().size());
+    ASSERT_GE(indexOf(pinned), 0);
+    ASSERT_GE(indexOf(local), 0);
+    click(placeOf(pinned).center());
+    settle();
+    EXPECT_EQ(pinned, active());
+    EXPECT_EQ(State::Hidden, overview->state());
+
+    desks->activateDesk(other, DesksSwitchSource::DeskRestored);
+    show();
+    ASSERT_EQ(1u, overview->items().size());
+    EXPECT_EQ(pinned, overview->items().front().window);
+    click(placeOf(pinned).center());
+    settle();
+    EXPECT_EQ(pinned, active());
+}
+
 TEST_F(OverviewTest, TheShortcutBringsItInAndTakesItAway)
 {
     Window *first = makeWindow(base::Rect(100, 100, 500, 400));

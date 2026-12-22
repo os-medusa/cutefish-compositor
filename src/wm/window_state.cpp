@@ -98,7 +98,13 @@ bool WindowState::canSnap() const
 
 WindowStateType WindowState::restoreStateType() const
 {
-    return m_restoreHistory.empty() ? WindowStateType::Normal : m_restoreHistory.back();
+    // A saved snap or maximize can cease to be available while minimized,
+    // for example after the output changes or the application fixes its size.
+    for (auto it = m_restoreHistory.rbegin(); it != m_restoreHistory.rend(); ++it) {
+        if (canEnterState(*it))
+            return *it;
+    }
+    return WindowStateType::Normal;
 }
 
 void WindowState::onEvent(const WMEvent &event)
@@ -156,13 +162,16 @@ void WindowState::onEvent(const WMEvent &event)
     }
 }
 
+bool WindowState::canEnterState(WindowStateType next) const
+{
+    if (next == WindowStateType::Maximized)
+        return m_window->isResizable();
+    return !isSnappedStateType(next) || canSnap();
+}
+
 void WindowState::enterState(WindowStateType next)
 {
-    if (next == WindowStateType::Maximized && !m_window->isResizable())
-        return;
-    if (isSnappedStateType(next) && !canSnap())
-        return;
-    if (next == m_type)
+    if (next == m_type || !canEnterState(next))
         return;
 
     const WindowStateType previous = m_type;

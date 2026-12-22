@@ -9,6 +9,7 @@
 #include <functional>
 #include <map>
 #include <optional>
+#include <set>
 #include <string>
 
 #include "base/signal.h"
@@ -50,6 +51,7 @@ private:
     struct Asked {
         int64_t at = 0;
         std::optional<int64_t> promptSeen;
+        std::set<uint64_t> openNonModalWindows;
     };
 
     bool isApplicationWindow(const Window *window) const;
