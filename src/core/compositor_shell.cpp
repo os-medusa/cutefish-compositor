@@ -1242,16 +1242,17 @@ bool CompositorShell::initDrm()
     if (!m_backend->initRenderer() || !m_backend->refreshDevices())
         return false;
 
-    // linux-dmabuf can only be advertised once the renderer exists: what it
-    // advertises is exactly what this EGL/GBM stack can import.
     if (m_options.experimentalHdr) {
         auto *renderer = m_backend->renderer();
         m_hdrColorManagementRegistered = renderer && renderer->supportsManagedColor()
                 && m_globals->registerColorManagement();
+        m_compositor.setPackedRgb10ShmEnabled(m_hdrColorManagementRegistered);
         if (!m_hdrColorManagementRegistered)
             CF_WARNING(cfWayland) << "Experimental HDR unavailable; keeping displays in SDR";
     }
 
+    // linux-dmabuf can only be advertised once the renderer exists: what it
+    // advertises is exactly what this EGL/GBM stack can import.
     m_compositor.setDmaBufDevice(m_backend->renderer());
     m_globals->imageCapture()->setRenderer(m_backend->renderer());
     m_dmabufGlobal = wayland::LinuxDmabufGlobal::create(m_server->display(), &m_compositor,

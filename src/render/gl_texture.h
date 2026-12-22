@@ -96,7 +96,7 @@ public:
 
 private:
     void uploadPixels(const base::Size &size, const base::Rect &rect, const uint8_t *pixels, int stride,
-                      bool create);
+                      PixelFormat format, bool create);
     bool unpacksRows();
     std::shared_ptr<EglContext> m_context;
     std::vector<uint8_t> m_uploadScratch;

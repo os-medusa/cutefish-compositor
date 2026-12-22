@@ -72,6 +72,9 @@ public:
 
     // Takes ownership of `fd` in every case, including failure.
     std::shared_ptr<ShmPool> createShmPool(int fd, int32_t size);
+    // Enabled before accepting clients, only with the verified GLES3 color path.
+    void setPackedRgb10ShmEnabled(bool enabled) { m_packedRgb10ShmEnabled = enabled; }
+    bool packedRgb10ShmEnabled() const { return m_packedRgb10ShmEnabled; }
 
     // Null when there is no GPU renderer, in which case no linux-dmabuf global
     // is advertised.
@@ -147,6 +150,7 @@ private:
     scene::Node *m_surfaceContainer = nullptr;
     scene::Node *m_inputMethodContainer = nullptr;
     render::DmaBufDevice *m_dmaBufDevice = nullptr;
+    bool m_packedRgb10ShmEnabled = false;
     ContentProducer *m_contentProducer = nullptr;
     std::vector<Surface *> m_surfaces;
     std::unordered_map<const scene::Node *, Surface *> m_surfaceByNode;

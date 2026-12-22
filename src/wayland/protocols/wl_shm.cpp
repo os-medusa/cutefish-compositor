@@ -10,6 +10,7 @@
 #include <wayland-server-protocol.h>
 
 #include <algorithm>
+#include <bit>
 #include <memory>
 
 #include "compositor/buffer.h"
@@ -23,7 +24,10 @@ namespace cutefish::wayland {
 
 namespace {
 
-using PoolRef = std::shared_ptr<compositor::ShmPool>;
+struct ShmPoolBinding {
+    std::shared_ptr<compositor::ShmPool> pool;
+    bool packedRgb10 = false;
+};
 
 void buffer_destroy(wl_client*, wl_resource* resource)
 {
@@ -50,6 +54,7 @@ struct SupportedFormat {
 constexpr SupportedFormat kSupportedFormats[] = {
     { WL_SHM_FORMAT_XRGB8888, render::PixelFormat::Bgrx8888 },
     { WL_SHM_FORMAT_ARGB8888, render::PixelFormat::Bgra8888 },
+    { WL_SHM_FORMAT_XRGB2101010, render::PixelFormat::Xrgb2101010 },
 };
 
 void shm_pool_create_buffer(wl_client* client, wl_resource* resource, uint32_t id,
@@ -61,7 +66,9 @@ void shm_pool_create_buffer(wl_client* client, wl_resource* resource, uint32_t i
                                          [format](const SupportedFormat& candidate) {
                                              return candidate.shmFormat == format;
                                          });
-    if (supported == std::end(kSupportedFormats)) {
+    const auto *pool = getUserDataAs<ShmPoolBinding>(resource);
+    if (supported == std::end(kSupportedFormats)
+        || (format == WL_SHM_FORMAT_XRGB2101010 && !pool->packedRgb10)) {
         CF_WARNING(cfWayland).printf("wl_shm_pool.create_buffer: invalid format 0x%x", format);
         wl_resource_post_error(resource, WL_SHM_ERROR_INVALID_FORMAT, "invalid format 0x%x",
                                format);
@@ -70,9 +77,8 @@ void shm_pool_create_buffer(wl_client* client, wl_resource* resource, uint32_t i
 
     compositor::ShmBufferError error = compositor::ShmBufferError::None;
     std::shared_ptr<compositor::ShmBuffer> buffer =
-        (*getUserDataAs<PoolRef>(resource))
-            ->createBuffer(base::Size(width, height), offset, stride, supported->pixelFormat,
-                           &error);
+        pool->pool->createBuffer(base::Size(width, height), offset, stride, supported->pixelFormat,
+                                 &error);
     if (!buffer) {
         CF_WARNING(cfWayland).printf(
                 "wl_shm_pool.create_buffer: rejected %dx%d stride %d offset %d", width, height,
@@ -108,13 +114,13 @@ void shm_pool_destroy(wl_client*, wl_resource* resource)
 
 void shm_pool_resize(wl_client*, wl_resource* resource, int32_t size)
 {
-    PoolRef* pool = getUserDataAs<PoolRef>(resource);
-    if (size < 0 || static_cast<size_t>(size) < (*pool)->size()) {
+    const auto &pool = getUserDataAs<ShmPoolBinding>(resource)->pool;
+    if (size < 0 || static_cast<size_t>(size) < pool->size()) {
         wl_resource_post_error(resource, WL_SHM_ERROR_INVALID_FD, "can't shrink a shm pool");
         return;
     }
 
-    if (!(*pool)->resize(size)) {
+    if (!pool->resize(size)) {
         wl_resource_post_error(resource, WL_SHM_ERROR_INVALID_FD,
                                "failed to grow the pool to %d bytes", size);
     }
@@ -128,7 +134,8 @@ void shm_create_pool(wl_client* client, wl_resource* resource, uint32_t id, int 
                      int32_t size)
 {
     // createShmPool() closes the fd on every path, including failure.
-    PoolRef pool = getUserDataAs<compositor::Compositor>(resource)->createShmPool(fd, size);
+    auto *owner = getUserDataAs<compositor::Compositor>(resource);
+    auto pool = owner->createShmPool(fd, size);
     if (!pool) {
         wl_resource_post_error(resource, WL_SHM_ERROR_INVALID_FD,
                                "failed to map a pool of %d bytes", size);
@@ -141,8 +148,10 @@ void shm_create_pool(wl_client* client, wl_resource* resource, uint32_t id, int 
         return;
     }
 
+    const bool packedRgb10 = std::endian::native == std::endian::little
+            && owner->packedRgb10ShmEnabled();
     setImplementation(poolResource, &shm_pool_implementation,
-                      std::make_unique<PoolRef>(std::move(pool)));
+                      std::make_unique<ShmPoolBinding>(ShmPoolBinding{std::move(pool), packedRgb10}));
 }
 
 const struct wl_shm_interface shm_implementation = { shm_create_pool };
@@ -158,8 +167,13 @@ void bind_shm(wl_client* client, void* data, uint32_t version, uint32_t id)
 
     wl_resource_set_implementation(resource, &shm_implementation, data, nullptr);
 
-    for (const SupportedFormat& format : kSupportedFormats)
-        wl_shm_send_format(resource, format.shmFormat);
+    const auto *owner = static_cast<const compositor::Compositor *>(data);
+    const bool packedRgb10 = std::endian::native == std::endian::little
+            && owner->packedRgb10ShmEnabled();
+    for (const SupportedFormat& format : kSupportedFormats) {
+        if (format.shmFormat != WL_SHM_FORMAT_XRGB2101010 || packedRgb10)
+            wl_shm_send_format(resource, format.shmFormat);
+    }
 }
 
 } // namespace

@@ -18,6 +18,8 @@ enum class PixelFormat {
     Rgbx8888,
     Bgra8888,
     Bgrx8888,
+    // Little-endian 32-bit word, bits 29:20 R, 19:10 G, 9:0 B.
+    Xrgb2101010,
 };
 
 inline bool pixelFormatHasAlpha(PixelFormat format)
@@ -28,7 +30,9 @@ inline bool pixelFormatHasAlpha(PixelFormat format)
 // DMA-BUF imports never do: EGL knows the DRM fourcc.
 inline bool pixelFormatIsBgr(PixelFormat format)
 {
-    return format == PixelFormat::Bgra8888 || format == PixelFormat::Bgrx8888;
+    // GL's packed REV upload maps the low 10 bits to the first component.
+    return format == PixelFormat::Bgra8888 || format == PixelFormat::Bgrx8888
+            || format == PixelFormat::Xrgb2101010;
 }
 
 class Texture
