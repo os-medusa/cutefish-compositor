@@ -769,3 +769,39 @@ msgstr ""
 #: data/cutefish-screenshot.desktop
 msgid "screenshot;screen recording;capture;record;"
 msgstr ""
+
+#: src/shell/controlcenter/status_panels.cpp
+msgid "Ethernet"
+msgstr ""
+
+#: src/shell/controlcenter/status_panels.cpp
+msgid "Ethernet Settings"
+msgstr ""
+
+#: src/shell/controlcenter/status_panels.cpp
+msgid "Connected"
+msgstr ""
+
+#: src/shell/controlcenter/status_panels.cpp
+msgid "Connecting"
+msgstr ""
+
+#: src/shell/controlcenter/status_panels.cpp
+msgid "Disconnecting"
+msgstr ""
+
+#: src/shell/controlcenter/status_panels.cpp
+msgid "Disconnected"
+msgstr ""
+
+#: data/cutefish-overview.desktop
+msgid "Overview"
+msgstr ""
+
+#: data/cutefish-overview.desktop
+msgid "See all open windows and desktops at once"
+msgstr ""
+
+#: data/cutefish-overview.desktop
+msgid "overview;windows;desktops;desks;switch;"
+msgstr ""

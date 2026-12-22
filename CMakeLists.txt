@@ -21,7 +21,11 @@ include(CTest)
 # session bus, runtime directory and home, with the account's home out of
 # reach.
 if(BUILD_TESTING)
-    find_program(CUTEFISH_PYTHON python3 REQUIRED)
+    if(CMAKE_VERSION VERSION_LESS 3.29)
+        message(FATAL_ERROR "BUILD_TESTING=ON requires CMake 3.29 or later for test isolation")
+    endif()
+    find_package(Python3 3.12 REQUIRED COMPONENTS Interpreter)
+    set(CUTEFISH_PYTHON ${Python3_EXECUTABLE})
     find_program(CUTEFISH_DBUS_RUN_SESSION dbus-run-session REQUIRED)
     set(CUTEFISH_TEST_RECORD ${CMAKE_BINARY_DIR}/Testing/isolation)
     set(CMAKE_TEST_LAUNCHER ${CUTEFISH_PYTHON} ${PROJECT_SOURCE_DIR}/tests/isolate.py
@@ -966,7 +970,13 @@ add_executable(cutefish-compositor
 )
 target_link_libraries(cutefish-compositor PRIVATE cutefish-display-runtime
     cutefish-auth cutefish-switcher cutefish-shell cutefish-wayland-globals cutefish-headless)
+set(CUTEFISH_DEPENDENCY_BINDIR "${CMAKE_INSTALL_FULL_BINDIR}" CACHE PATH
+    "Absolute directory containing trusted Cutefish companion executables")
+if(NOT IS_ABSOLUTE "${CUTEFISH_DEPENDENCY_BINDIR}")
+    message(FATAL_ERROR "CUTEFISH_DEPENDENCY_BINDIR must be an absolute path")
+endif()
 target_compile_definitions(cutefish-compositor PRIVATE
+    CUTEFISH_DEPENDENCY_BINDIR="${CUTEFISH_DEPENDENCY_BINDIR}"
     CUTEFISH_PORTAL_BACKEND="${CMAKE_INSTALL_FULL_LIBEXECDIR}/xdg-desktop-portal-cutefish"
     CUTEFISH_SCREEN_RECORDER="${CMAKE_INSTALL_FULL_LIBEXECDIR}/cutefish-screenrecorder")
 target_link_libraries(cutefish-compositor
@@ -1019,7 +1029,7 @@ install(FILES
     ${CUTEFISH_PRIVATE_PROTOCOL_DIR}/virtual-keyboard-unstable-v1.xml
     ${CUTEFISH_PRIVATE_PROTOCOL_DIR}/ext-background-effect-v1.xml
     DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/cutefish-compositor)
-install(FILES LICENSE LICENSE.chromium LICENSE.sommelier DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/cutefish-compositor)
+install(FILES LICENSE LICENSE.apsl LICENSE.chromium LICENSE.sommelier DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/cutefish-compositor)
 install(FILES ${DISPLAY_CONFIG_XML} DESTINATION ${CMAKE_INSTALL_DATADIR}/dbus-1/interfaces)
 cutefish_add_translations(cutefish-compositor SOURCES src/shell src/auth src/wm/overview
     DESKTOP_FILES data/cutefish-screenshot.desktop data/cutefish-overview.desktop)

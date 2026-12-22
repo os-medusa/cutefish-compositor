@@ -22,7 +22,27 @@ make
 sudo make install
 ```
 
-Pass `-DBUILD_TESTING=ON` to build the tests.
+The default build enables Xwayland; use `-DCUTEFISH_ENABLE_XWAYLAND=OFF` for
+a native Wayland-only build. The compositor checks trusted companion tools by
+their absolute executable paths. If those tools are installed in a different
+prefix, set `-DCUTEFISH_DEPENDENCY_BINDIR=/path/to/bin` when configuring.
+
+Pass `-DBUILD_TESTING=ON` to build the tests. The test launcher requires
+CMake 3.29 or later, Python 3.12 or later, `dbus-run-session` and working
+unprivileged Linux user namespaces. Run tests through CTest, not by starting
+the binaries in a live desktop session. Check both Xwayland build settings
+and stage the install before making a release.
+
+For the real-device GBM release checks, configure the test build with
+`-DCUTEFISH_REQUIRE_GBM_TESTS=ON` and run the following on a machine with
+an accessible GBM-capable DRM device:
+
+```bash
+CUTEFISH_TEST_DRM_DEVICE=/dev/dri/renderD128 ctest --test-dir build -L gbm --output-on-failure
+```
+
+Use the device appropriate for the target GPU. In this mode a skipped GBM
+test fails the check instead of being mistaken for hardware coverage.
 
 ## Display managers
 

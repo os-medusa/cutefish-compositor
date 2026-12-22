@@ -925,13 +925,13 @@ bool CompositorShell::initWayland()
         return false;
 
     m_security = std::make_unique<wayland::ExecutableSecurityDelegate>(
-            withExecutables({"/usr/bin/cutefish-services"}, m_options.clipboardClients),
+            withExecutables({CUTEFISH_DEPENDENCY_BINDIR "/cutefish-services"}, m_options.clipboardClients),
             captureExecutables(m_options),
-            std::vector<std::string> {"/usr/bin/cutefish-services",
-                                      "/usr/bin/cutefish-polkit-agent"},
+            std::vector<std::string> {CUTEFISH_DEPENDENCY_BINDIR "/cutefish-services",
+                                      CUTEFISH_DEPENDENCY_BINDIR "/cutefish-polkit-agent"},
             !m_options.noDrm,
-            withExecutables({"/usr/bin/cutefish-computer-use"}, m_options.computerControlClients),
-            withExecutables({"/usr/bin/reef"}, m_options.windowPlacementClients));
+            withExecutables({CUTEFISH_DEPENDENCY_BINDIR "/cutefish-computer-use"}, m_options.computerControlClients),
+            withExecutables({CUTEFISH_DEPENDENCY_BINDIR "/reef"}, m_options.windowPlacementClients));
 
     wayland::ProtocolGlobals::Dependencies dependencies;
     dependencies.server = m_server.get();
@@ -1520,7 +1520,9 @@ CompositorShell::~CompositorShell()
     m_scanoutTranchesUpdate.reset();
     m_scanoutPolicy.reset();
     m_dmabufGlobal.reset();
+#ifdef CUTEFISH_ENABLE_XWAYLAND
     m_xwayland.reset();
+#endif
     if (m_globals && m_globals->inputMethodLauncher())
         m_globals->inputMethodLauncher()->setCommand({});
     if (m_server)

@@ -344,7 +344,9 @@ private:
     base::Subscription m_scanoutTranchesUpdate;
     wl_global *m_syncobjGlobal = nullptr;
     std::unique_ptr<wayland::ProtocolGlobals> m_globals;
+#ifdef CUTEFISH_ENABLE_XWAYLAND
     std::unique_ptr<xwayland::XwaylandServer> m_xwayland;
+#endif
     std::unique_ptr<wayland::ShellControlChannel> m_shellControl;
     std::unique_ptr<backend::HeadlessBackend> m_headless;
 

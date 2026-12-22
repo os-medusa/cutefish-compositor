@@ -310,6 +310,14 @@ cutefish_add_test(damage_gbm_test cutefish-scene cutefish-render PkgConfig::Gbm)
 cutefish_add_test(dmabuf_format_gbm_test cutefish-render PkgConfig::Gbm)
 cutefish_add_test(capture_dmabuf_gbm_test cutefish-render PkgConfig::Gbm PkgConfig::Libdrm)
 
+set(cutefish_gbm_tests damage_gbm_test dmabuf_format_gbm_test capture_dmabuf_gbm_test)
+set_tests_properties(${cutefish_gbm_tests} PROPERTIES LABELS gbm)
+option(CUTEFISH_REQUIRE_GBM_TESTS "Fail if real-device GBM tests are skipped" OFF)
+if(CUTEFISH_REQUIRE_GBM_TESTS)
+    set_tests_properties(${cutefish_gbm_tests} PROPERTIES FAIL_REGULAR_EXPRESSION
+        "[[] *SKIPPED *[]]")
+endif()
+
 cutefish_add_test(idle_notify_protocol_test cutefish-wayland-input PkgConfig::WaylandClient)
 
 cutefish_add_test(auth_controller_test cutefish-auth)
