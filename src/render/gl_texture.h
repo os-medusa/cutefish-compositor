@@ -59,6 +59,9 @@ public:
     // Set only for renderer-owned, absolute BT.2020 linear render textures.
     std::optional<OutputColorMode> workingColor;
     float workingWhite = 1.0f;
+    // Generic EGL YUV imports do not have a client-selected matrix/range.
+    bool namedColorRgb = true;
+    bool warnedUnsupportedColor = false;
 
     uint32_t name() const { return m_name; }
 

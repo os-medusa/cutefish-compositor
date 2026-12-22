@@ -595,6 +595,11 @@ void EglRenderer::drawTextureTriangles(GlTexture *glTexture, const float *vertic
     const bool external = glTexture->target() == GL_TEXTURE_EXTERNAL_OES;
     if (external && !m_externalProgram)
         return;
+    if (!glTexture->namedColorRgb && sourceColorDescription() != ColorDescription()) {
+        if (!std::exchange(glTexture->warnedUnsupportedColor, true))
+            CF_WARNING(cfRender) << "A tagged DMA-BUF needs explicit color representation; skipping this layer";
+        return;
+    }
 
     const bool managed = colorManaged();
     if (!managed && sourceColorDescription() != ColorDescription()) {

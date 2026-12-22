@@ -156,6 +156,16 @@ TEST_F(RenderInternals, ManagedResolvePreservesPqCodesInRgb10)
     renderer->setOutputContext(context);
     renderer->clear({0, 0, 0, 1});
     renderer->fillRect(context.logicalViewport, {1, 1, 1, 0.5f});
+    const GLuint working = EglRendererTestAccess::workingTexture(*renderer);
+    ASSERT_NE(working, 0u);
+    // The SDR preview maps any PQ client layer at ingress. Add an absolute
+    // highlight directly to the working target to also test the HDR resolve
+    // above nominal SDR white without requiring a 10-bit EGL window.
+    const float highlight[] = {6, 6, 6, 1}; // 600 cd/m².
+    glBindTexture(GL_TEXTURE_2D, working);
+    glTexSubImage2D(GL_TEXTURE_2D, 0, 25, 16, 1, 1, GL_RGBA, GL_FLOAT, highlight);
+    glBindTexture(GL_TEXTURE_2D, 0);
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
 
     // Exercise the exact output resolve without a physical 10-bit connector.
     GLint previous = 0;
@@ -182,7 +192,7 @@ TEST_F(RenderInternals, ManagedResolvePreservesPqCodesInRgb10)
     context.colorMode = OutputColorMode::HdrPq;
     context.referenceWhite = 100;
     ASSERT_TRUE(resolveWorkingColor(EglRendererTestAccess::colorResolveProgram(*renderer),
-                                    EglRendererTestAccess::workingTexture(*renderer), {32, 32}, context));
+                                    working, {32, 32}, context));
     GLint format = 0, type = 0;
     glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_FORMAT, &format);
     glGetIntegerv(GL_IMPLEMENTATION_COLOR_READ_TYPE, &type);
@@ -195,6 +205,9 @@ TEST_F(RenderInternals, ManagedResolvePreservesPqCodesInRgb10)
     EXPECT_NEAR(double(pixel & 1023u), code, 1.5);
     EXPECT_NEAR(double((pixel >> 10) & 1023u), code, 1.5);
     EXPECT_NEAR(double((pixel >> 20) & 1023u), code, 1.5);
+    glReadPixels(25, 16, 1, 1, GL_RGBA, GL_UNSIGNED_INT_2_10_10_10_REV, &pixel);
+    ASSERT_EQ(glGetError(), GL_NO_ERROR);
+    EXPECT_NEAR(double(pixel & 1023u), 1023.0 * hdr::nitsToPq(600), 1.5);
 }
 
 // Textures named 0 delete nothing, so the list is checked without a GPU.
