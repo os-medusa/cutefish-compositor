@@ -233,7 +233,12 @@ wl_resource* create_buffer(wl_client* client, wl_resource* resource, uint32_t bu
     std::shared_ptr<compositor::Buffer> buffer =
         params->feedbackManager->compositor()->createDmaBufBuffer(std::move(attributes));
     if (!buffer) {
-        zwp_linux_buffer_params_v1_send_failed(resource);
+        if (bufferId != 0) {
+            wl_resource_post_error(resource, ZWP_LINUX_BUFFER_PARAMS_V1_ERROR_INVALID_WL_BUFFER,
+                                   "immediate DMA-BUF import failed");
+        } else {
+            zwp_linux_buffer_params_v1_send_failed(resource);
+        }
         return nullptr;
     }
 
