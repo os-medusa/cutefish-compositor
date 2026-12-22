@@ -161,13 +161,20 @@ bool EglContext::initialize(EGLDisplay display, uint32_t format, int alphaSize,
     const EGLint contextAttributes[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
     if (alternateFormats && format && supports("EGL_KHR_surfaceless_context")
         && (supports("EGL_KHR_no_config_context") || supports("EGL_MESA_configless_context"))) {
-        m_context = eglCreateContext(m_display, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT,
-                                     contextAttributes);
-        if (m_context != EGL_NO_CONTEXT) {
+        // Managed HDR needs GLES3; do not rely on drivers upgrading an ES2
+        // request to their latest supported context. Ordinary SDR keeps ES2.
+        for (const EGLint clientVersion : {3, 2}) {
+            const EGLint alternateAttributes[] = {EGL_CONTEXT_CLIENT_VERSION, clientVersion,
+                                                   EGL_NONE};
+            m_context = eglCreateContext(m_display, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT,
+                                         alternateAttributes);
+            if (m_context == EGL_NO_CONTEXT)
+                continue;
             const ScopedEglCurrent current(*this);
-            m_configless = current.valid();
-        }
-        if (!m_configless && m_context != EGL_NO_CONTEXT) {
+            if (current.valid()) {
+                m_configless = true;
+                break;
+            }
             eglDestroyContext(m_display, m_context);
             m_context = EGL_NO_CONTEXT;
         }
