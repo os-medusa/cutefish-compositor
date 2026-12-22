@@ -433,7 +433,8 @@ TEST_F(DrmOutputTest, NativeHdrModesetClearsSdrColorAndCursorPlaneInTheSameCommi
     const auto metadata = backend::makeHdr10Metadata(1000);
     ASSERT_TRUE(device.createPropertyBlob(&metadata, sizeof(metadata), &blob));
     const backend::PlaneContent primary {10, 100, DRM_FORMAT_XRGB2101010, DRM_FORMAT_MOD_LINEAR,
-                                         base::Rect(16, 16), base::Rect(16, 16)};
+                                         base::Rect(base::Size(16, 16)),
+                                         base::Rect(base::Size(16, 16))};
     ASSERT_TRUE(scanout.commit({primary}, true, nullptr, 5, nullptr, false, blob));
     const auto &hdr = device.commits.back().request;
     EXPECT_EQ(propertyValue(hdr, 3, 30), blob);

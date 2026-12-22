@@ -165,6 +165,12 @@ public:
 
     bool supportsHdr() const;
     bool hdrActive() const { return m_enabled && !m_blanked && m_hdrMetadataBlob; }
+    // Carry our saved SDR cap across reprobe while the HDR link is still lit.
+    std::optional<uint64_t> hdrOriginalMaxBpc() const
+    {
+        return m_hdrMetadataBlob && m_hdrProperties
+                ? std::optional(m_hdrProperties->previousMaxBpc) : std::nullopt;
+    }
     float hdrPeakLuminance() const { return m_hdrPeakLuminance; }
     float hdrReferenceWhite() const { return std::min(203.0f, m_hdrPeakLuminance); }
     // After repeated unsuccessful HDR frames; request a return to SDR.

@@ -99,7 +99,9 @@ base::Rect EglRenderTarget::prepareDamage(const base::Region &damage, const std:
     const auto &old = m_damageContext;
     if (old.logicalViewport != context.logicalViewport || old.scale != context.scale
         || old.transform != context.transform
-        || old.nativeContentRect != context.nativeContentRect) {
+        || old.nativeContentRect != context.nativeContentRect
+        || old.colorMode != context.colorMode || old.hasHdrContent != context.hasHdrContent
+        || old.referenceWhite != context.referenceWhite || old.peakLuminance != context.peakLuminance) {
         m_damageValid = false;
         m_damageHistory.reset();
     }

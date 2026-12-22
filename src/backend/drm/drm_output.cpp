@@ -380,7 +380,7 @@ gbm_surface *DrmOutput::createSurface(const base::Size &size, uint32_t format) c
         if (const auto it = formats.find(format);
             it != formats.end() && !it->second.empty()) {
             surface = gbm_surface_create_with_modifiers(
-                    m_backend->gbmDevice(), size.width(), size.height(), m_backend->format(),
+                    m_backend->gbmDevice(), size.width(), size.height(), format,
                     it->second.data(), static_cast<unsigned int>(it->second.size()));
         }
     }
