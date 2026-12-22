@@ -392,6 +392,17 @@ endif()
 
 add_subdirectory(shell)
 
+find_program(CUTEFISH_XGETTEXT xgettext)
+find_program(CUTEFISH_MSGCMP msgcmp)
+if(CUTEFISH_XGETTEXT AND CUTEFISH_MSGCMP)
+    add_test(NAME translation-template
+        COMMAND ${CMAKE_TEST_LAUNCHER} ${CUTEFISH_PYTHON}
+            "${CMAKE_CURRENT_SOURCE_DIR}/check_translation_template.py"
+            "${CUTEFISH_XGETTEXT}" "${CUTEFISH_MSGCMP}"
+            "${PROJECT_SOURCE_DIR}" ${CUTEFISH_TRANSLATION_SOURCES}
+            ${CUTEFISH_TRANSLATION_DESKTOP_FILES})
+endif()
+
 # The last test fails when a test left a process behind or ran outside the
 # launcher; ctest runs it after every other test, also when only some are
 # chosen.
@@ -402,8 +413,10 @@ add_test(NAME isolation-check
         --since ${CUTEFISH_TEST_RECORD}/since --ctest ${CMAKE_CTEST_COMMAND} ${CMAKE_BINARY_DIR})
 set_tests_properties(isolation-start PROPERTIES FIXTURES_SETUP isolation)
 set_tests_properties(isolation-check PROPERTIES FIXTURES_CLEANUP isolation)
-foreach(directory ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/shell)
+foreach(directory ${PROJECT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/shell)
     get_property(tests DIRECTORY ${directory} PROPERTY TESTS)
     list(REMOVE_ITEM tests isolation-start isolation-check)
-    set_property(TEST ${tests} DIRECTORY ${directory} APPEND PROPERTY FIXTURES_REQUIRED isolation)
+    if(tests)
+        set_property(TEST ${tests} DIRECTORY ${directory} APPEND PROPERTY FIXTURES_REQUIRED isolation)
+    endif()
 endforeach()

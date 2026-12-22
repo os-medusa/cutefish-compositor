@@ -38,7 +38,7 @@ For the real-device GBM release checks, configure the test build with
 an accessible GBM-capable DRM device:
 
 ```bash
-CUTEFISH_TEST_DRM_DEVICE=/dev/dri/renderD128 ctest --test-dir build -L gbm --output-on-failure
+CUTEFISH_TEST_DRM_DEVICE=/dev/dri/renderD128 ctest --test-dir build -L gbm --no-tests=error --output-on-failure
 ```
 
 Use the device appropriate for the target GPU. In this mode a skipped GBM

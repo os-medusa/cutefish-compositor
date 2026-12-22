@@ -2,7 +2,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: cutefish-compositor\n"
 "Report-Msgid-Bugs-To: https://github.com/cutefishos\n"
-"POT-Creation-Date: 2026-11-18 12:59+0800\n"
+"POT-Creation-Date: 2026-12-22 16:47-0500\n"
 "PO-Revision-Date: 2026-11-29 12:00+0800\n"
 "Last-Translator: \n"
 "Language-Team: \n"
@@ -25,12 +25,12 @@ msgid "Enter Password"
 msgstr "Введіть пароль"
 
 #: src/auth/auth_view.cpp
-msgid "Fingerprint or Password"
-msgstr "Відбиток пальця або пароль"
-
-#: src/auth/auth_view.cpp
 msgid "Password Required"
 msgstr "Потрібен пароль"
+
+#: src/auth/auth_view.cpp
+msgid "Fingerprint or Password"
+msgstr "Відбиток пальця або пароль"
 
 #: src/auth/greetd_backend.cpp
 msgid "Sign-in failed"
@@ -87,12 +87,17 @@ msgid "No Results"
 msgstr "Нічого не знайдено"
 
 #: src/shell/controlcenter/control_center_view.cpp
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Wi-Fi"
 msgstr "Wi-Fi"
 
 #: src/shell/controlcenter/control_center_view.cpp
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
+msgid "Ethernet"
+msgstr ""
+
+#: src/shell/controlcenter/control_center_view.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Bluetooth"
 msgstr "Bluetooth"
 
@@ -108,18 +113,18 @@ msgstr "Не турбувати"
 msgid "Camera"
 msgstr "Камера"
 
-#: src/shell/controlcenter/control_center_view.cpp
+#: src/shell/controlcenter/control_center_view.cpp src/shell/osd/osd.cpp
 #: src/shell/screenshot/capture_toolbar.cpp
 msgid "Microphone"
 msgstr "Мікрофон"
 
 #. TRANSLATORS: the title of the screen brightness slider.
-#: src/shell/controlcenter/control_center_view.cpp
+#: src/shell/controlcenter/control_center_view.cpp src/shell/osd/osd.cpp
 msgid "Display"
 msgstr "Дисплей"
 
 #: src/shell/controlcenter/control_center_view.cpp
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp src/shell/osd/osd.cpp
 msgid "Sound"
 msgstr "Звук"
 
@@ -160,60 +165,85 @@ msgstr "Вимкнути"
 msgid "Log Out"
 msgstr "Вийти"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
+#, fuzzy
+msgid "Connected"
+msgstr "Під’єднатися"
+
+#: src/shell/controlcenter/status_panels.cpp
+#, fuzzy
+msgid "Connecting"
+msgstr "Під’єднатися"
+
+#: src/shell/controlcenter/status_panels.cpp
+#, fuzzy
+msgid "Disconnecting"
+msgstr "Під’єднатися"
+
+#: src/shell/controlcenter/status_panels.cpp
+#, fuzzy
+msgid "Disconnected"
+msgstr "Під’єднатися"
+
+#: src/shell/controlcenter/status_panels.cpp
+#, fuzzy
+msgid "Ethernet Settings"
+msgstr "Налаштування акумулятора"
+
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Wi-Fi Settings"
 msgstr "Налаштування Wi-Fi"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Hotspot"
 msgstr "Точка доступу"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Sound Settings"
 msgstr "Налаштування звуку"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "No output device"
 msgstr "Немає пристрою виведення"
 
 #. TRANSLATORS: the heading above the list of sound output devices.
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Output"
 msgstr "Виведення"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Bluetooth Settings"
 msgstr "Налаштування Bluetooth"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Power save"
 msgstr "Енергоощадний"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Balanced"
 msgstr "Збалансований"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Performance"
 msgstr "Продуктивний"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Battery"
 msgstr "Акумулятор"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Battery Settings"
 msgstr "Налаштування акумулятора"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Power Mode"
 msgstr "Режим живлення"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Power Source: Battery"
 msgstr "Джерело живлення: акумулятор"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Power Source: Power Adapter"
 msgstr "Джерело живлення: адаптер живлення"
 
@@ -265,35 +295,40 @@ msgstr "Застосунки"
 msgid "Trash"
 msgstr "Смітник"
 
-#: src/shell/dock/dock_window.cpp src/shell/launchpad/launchpad_view.cpp
+#: src/shell/dock/dock_window_interaction.cpp
+#: src/shell/launchpad/launchpad_view.cpp
 msgid "Remove from Dock"
 msgstr "Вилучити з Dock"
 
-#: src/shell/dock/dock_window.cpp
+#: src/shell/dock/dock_window_interaction.cpp
 msgid "Keep in Dock"
 msgstr "Залишити в Dock"
 
-#: src/shell/dock/dock_window.cpp src/shell/launchpad/launchpad_view.cpp
+#: src/shell/dock/dock_window_interaction.cpp
+#: src/shell/launchpad/launchpad_view.cpp
 msgid "Open"
 msgstr "Відкрити"
 
-#: src/shell/dock/dock_window.cpp src/shell/menubar/app_menus_model.cpp
+#: src/shell/dock/dock_window_interaction.cpp
+#: src/shell/menubar/app_menus_model.cpp
 msgid "Quit"
 msgstr "Завершити"
 
-#: src/shell/dock/dock_window.cpp
+#: src/shell/dock/dock_window_interaction.cpp
 msgid "Restore"
 msgstr "Відновити"
 
-#: src/shell/dock/dock_window.cpp src/shell/screenshot/capture_toolbar.cpp
+#: src/shell/dock/dock_window_interaction.cpp
+#: src/shell/screenshot/capture_toolbar.cpp
 msgid "Close"
 msgstr "Закрити"
 
-#: src/shell/dock/dock_window.cpp
+#: src/shell/dock/dock_window_interaction.cpp
 msgid "Empty Trash"
 msgstr "Очистити смітник"
 
-#: src/shell/dock/dock_window.cpp src/shell/menubar/menu_bar_window.cpp
+#: src/shell/dock/dock_window_interaction.cpp
+#: src/shell/menubar/menu_bar_window.cpp
 msgid "Remove"
 msgstr "Вилучити"
 
@@ -318,12 +353,12 @@ msgid "Ungroup"
 msgstr "Розгрупувати"
 
 #: src/shell/launchpad/launchpad_view.cpp
-msgid "Move to Folder"
-msgstr "Перемістити до теки"
-
-#: src/shell/launchpad/launchpad_view.cpp
 msgid "Remove from Folder"
 msgstr "Вилучити з теки"
+
+#: src/shell/launchpad/launchpad_view.cpp
+msgid "Move to Folder"
+msgstr "Перемістити до теки"
 
 #: src/shell/launchpad/launchpad_view.cpp
 msgid "Send to Desktop"
@@ -386,6 +421,14 @@ msgid "VPN connection failed"
 msgstr "Не вдалося встановити VPN-з’єднання"
 
 #: src/shell/notification/notification_centre.cpp
+msgid "Notification Center"
+msgstr "Центр сповіщень"
+
+#: src/shell/notification/notification_centre.cpp
+msgid "No Notifications"
+msgstr "Немає сповіщень"
+
+#: src/shell/notification/notification_centre_items.cpp
 #, python-brace-format
 msgid "{n} more notification"
 msgid_plural "{n} more notifications"
@@ -393,17 +436,9 @@ msgstr[0] "Ще {n} сповіщення"
 msgstr[1] "Ще {n} сповіщення"
 msgstr[2] "Ще {n} сповіщень"
 
-#: src/shell/notification/notification_centre.cpp
+#: src/shell/notification/notification_centre_items.cpp
 msgid "Show Less"
 msgstr "Показати менше"
-
-#: src/shell/notification/notification_centre.cpp
-msgid "Notification Center"
-msgstr "Центр сповіщень"
-
-#: src/shell/notification/notification_centre.cpp
-msgid "No Notifications"
-msgstr "Немає сповіщень"
 
 #: src/shell/notification/notification_models.cpp
 msgid "Now"
@@ -449,6 +484,10 @@ msgstr "Примусово завершити"
 #: src/shell/notresponding/not_responding_sheets.cpp
 msgid "Wait"
 msgstr "Зачекати"
+
+#: src/shell/osd/osd.cpp
+msgid "Keyboard Brightness"
+msgstr ""
 
 #: src/shell/screenshot/capture_notifier.cpp
 msgid "Screen Recording"
@@ -768,3 +807,15 @@ msgstr "Знімок або запис екрана, вікна чи вибра�
 #: data/cutefish-screenshot.desktop
 msgid "screenshot;screen recording;capture;record;"
 msgstr "знімок екрана;запис екрана;захоплення;запис;screenshot;screen recording;"
+
+#: data/cutefish-overview.desktop
+msgid "Overview"
+msgstr ""
+
+#: data/cutefish-overview.desktop
+msgid "See all open windows and desktops at once"
+msgstr ""
+
+#: data/cutefish-overview.desktop
+msgid "overview;windows;desktops;desks;switch;"
+msgstr ""

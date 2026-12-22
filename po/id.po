@@ -2,7 +2,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: cutefish-compositor\n"
 "Report-Msgid-Bugs-To: https://github.com/cutefishos\n"
-"POT-Creation-Date: 2026-11-18 12:59+0800\n"
+"POT-Creation-Date: 2026-12-22 16:47-0500\n"
 "PO-Revision-Date: 2026-11-14 10:16+0800\n"
 "Last-Translator: \n"
 "Language-Team: \n"
@@ -25,12 +25,12 @@ msgid "Enter Password"
 msgstr "Masukkan Kata Sandi"
 
 #: src/auth/auth_view.cpp
-msgid "Fingerprint or Password"
-msgstr "Sidik Jari atau Kata Sandi"
-
-#: src/auth/auth_view.cpp
 msgid "Password Required"
 msgstr "Kata Sandi Diperlukan"
+
+#: src/auth/auth_view.cpp
+msgid "Fingerprint or Password"
+msgstr "Sidik Jari atau Kata Sandi"
 
 #: src/auth/greetd_backend.cpp
 msgid "Sign-in failed"
@@ -85,12 +85,17 @@ msgid "No Results"
 msgstr "Tidak Ada Hasil"
 
 #: src/shell/controlcenter/control_center_view.cpp
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Wi-Fi"
 msgstr "Wi-Fi"
 
 #: src/shell/controlcenter/control_center_view.cpp
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
+msgid "Ethernet"
+msgstr ""
+
+#: src/shell/controlcenter/control_center_view.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Bluetooth"
 msgstr "Bluetooth"
 
@@ -106,18 +111,18 @@ msgstr "Jangan Ganggu"
 msgid "Camera"
 msgstr "Kamera"
 
-#: src/shell/controlcenter/control_center_view.cpp
+#: src/shell/controlcenter/control_center_view.cpp src/shell/osd/osd.cpp
 #: src/shell/screenshot/capture_toolbar.cpp
 msgid "Microphone"
 msgstr "Mikrofon"
 
 #. TRANSLATORS: the title of the screen brightness slider.
-#: src/shell/controlcenter/control_center_view.cpp
+#: src/shell/controlcenter/control_center_view.cpp src/shell/osd/osd.cpp
 msgid "Display"
 msgstr "Layar"
 
 #: src/shell/controlcenter/control_center_view.cpp
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp src/shell/osd/osd.cpp
 msgid "Sound"
 msgstr "Suara"
 
@@ -158,60 +163,85 @@ msgstr "Matikan"
 msgid "Log Out"
 msgstr "Keluar Log"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
+#, fuzzy
+msgid "Connected"
+msgstr "Hubungkan"
+
+#: src/shell/controlcenter/status_panels.cpp
+#, fuzzy
+msgid "Connecting"
+msgstr "Hubungkan"
+
+#: src/shell/controlcenter/status_panels.cpp
+#, fuzzy
+msgid "Disconnecting"
+msgstr "Hubungkan"
+
+#: src/shell/controlcenter/status_panels.cpp
+#, fuzzy
+msgid "Disconnected"
+msgstr "Hubungkan"
+
+#: src/shell/controlcenter/status_panels.cpp
+#, fuzzy
+msgid "Ethernet Settings"
+msgstr "Pengaturan Baterai"
+
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Wi-Fi Settings"
 msgstr "Pengaturan Wi-Fi"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Hotspot"
 msgstr "Hotspot"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Sound Settings"
 msgstr "Pengaturan Suara"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "No output device"
 msgstr "Tidak ada perangkat keluaran"
 
 #. TRANSLATORS: the heading above the list of sound output devices.
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Output"
 msgstr "Keluaran"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Bluetooth Settings"
 msgstr "Pengaturan Bluetooth"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Power save"
 msgstr "Hemat daya"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Balanced"
 msgstr "Seimbang"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Performance"
 msgstr "Performa"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Battery"
 msgstr "Baterai"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Battery Settings"
 msgstr "Pengaturan Baterai"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Power Mode"
 msgstr "Mode Daya"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Power Source: Battery"
 msgstr "Sumber Daya: Baterai"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Power Source: Power Adapter"
 msgstr "Sumber Daya: Adaptor Daya"
 
@@ -263,35 +293,40 @@ msgstr "Aplikasi"
 msgid "Trash"
 msgstr "Tempat Sampah"
 
-#: src/shell/dock/dock_window.cpp src/shell/launchpad/launchpad_view.cpp
+#: src/shell/dock/dock_window_interaction.cpp
+#: src/shell/launchpad/launchpad_view.cpp
 msgid "Remove from Dock"
 msgstr "Hapus dari Dock"
 
-#: src/shell/dock/dock_window.cpp
+#: src/shell/dock/dock_window_interaction.cpp
 msgid "Keep in Dock"
 msgstr "Simpan di Dock"
 
-#: src/shell/dock/dock_window.cpp src/shell/launchpad/launchpad_view.cpp
+#: src/shell/dock/dock_window_interaction.cpp
+#: src/shell/launchpad/launchpad_view.cpp
 msgid "Open"
 msgstr "Buka"
 
-#: src/shell/dock/dock_window.cpp src/shell/menubar/app_menus_model.cpp
+#: src/shell/dock/dock_window_interaction.cpp
+#: src/shell/menubar/app_menus_model.cpp
 msgid "Quit"
 msgstr "Keluar"
 
-#: src/shell/dock/dock_window.cpp
+#: src/shell/dock/dock_window_interaction.cpp
 msgid "Restore"
 msgstr "Pulihkan"
 
-#: src/shell/dock/dock_window.cpp src/shell/screenshot/capture_toolbar.cpp
+#: src/shell/dock/dock_window_interaction.cpp
+#: src/shell/screenshot/capture_toolbar.cpp
 msgid "Close"
 msgstr "Tutup"
 
-#: src/shell/dock/dock_window.cpp
+#: src/shell/dock/dock_window_interaction.cpp
 msgid "Empty Trash"
 msgstr "Kosongkan Tempat Sampah"
 
-#: src/shell/dock/dock_window.cpp src/shell/menubar/menu_bar_window.cpp
+#: src/shell/dock/dock_window_interaction.cpp
+#: src/shell/menubar/menu_bar_window.cpp
 msgid "Remove"
 msgstr "Hapus"
 
@@ -316,12 +351,12 @@ msgid "Ungroup"
 msgstr "Pisahkan Grup"
 
 #: src/shell/launchpad/launchpad_view.cpp
-msgid "Move to Folder"
-msgstr "Pindahkan ke Folder"
-
-#: src/shell/launchpad/launchpad_view.cpp
 msgid "Remove from Folder"
 msgstr "Keluarkan dari Folder"
+
+#: src/shell/launchpad/launchpad_view.cpp
+msgid "Move to Folder"
+msgstr "Pindahkan ke Folder"
 
 #: src/shell/launchpad/launchpad_view.cpp
 msgid "Send to Desktop"
@@ -384,22 +419,22 @@ msgid "VPN connection failed"
 msgstr "Koneksi VPN gagal"
 
 #: src/shell/notification/notification_centre.cpp
-#, python-brace-format
-msgid "{n} more notification"
-msgid_plural "{n} more notifications"
-msgstr[0] "{n} notifikasi lainnya"
-
-#: src/shell/notification/notification_centre.cpp
-msgid "Show Less"
-msgstr "Tampilkan Lebih Sedikit"
-
-#: src/shell/notification/notification_centre.cpp
 msgid "Notification Center"
 msgstr "Pusat Notifikasi"
 
 #: src/shell/notification/notification_centre.cpp
 msgid "No Notifications"
 msgstr "Tidak Ada Notifikasi"
+
+#: src/shell/notification/notification_centre_items.cpp
+#, python-brace-format
+msgid "{n} more notification"
+msgid_plural "{n} more notifications"
+msgstr[0] "{n} notifikasi lainnya"
+
+#: src/shell/notification/notification_centre_items.cpp
+msgid "Show Less"
+msgstr "Tampilkan Lebih Sedikit"
 
 #: src/shell/notification/notification_models.cpp
 msgid "Now"
@@ -439,6 +474,10 @@ msgstr "Paksa Keluar"
 #: src/shell/notresponding/not_responding_sheets.cpp
 msgid "Wait"
 msgstr "Tunggu"
+
+#: src/shell/osd/osd.cpp
+msgid "Keyboard Brightness"
+msgstr ""
 
 #: src/shell/screenshot/capture_notifier.cpp
 msgid "Screen Recording"
@@ -754,3 +793,15 @@ msgstr "Tangkap atau rekam layar, jendela, atau bagian yang dipilih"
 #: data/cutefish-screenshot.desktop
 msgid "screenshot;screen recording;capture;record;"
 msgstr "screenshot;screen recording;capture;record;tangkapan layar;rekam layar;tangkap;rekam;"
+
+#: data/cutefish-overview.desktop
+msgid "Overview"
+msgstr ""
+
+#: data/cutefish-overview.desktop
+msgid "See all open windows and desktops at once"
+msgstr ""
+
+#: data/cutefish-overview.desktop
+msgid "overview;windows;desktops;desks;switch;"
+msgstr ""

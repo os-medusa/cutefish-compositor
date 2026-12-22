@@ -1031,8 +1031,10 @@ install(FILES
     DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/cutefish-compositor)
 install(FILES LICENSE LICENSE.apsl LICENSE.chromium LICENSE.sommelier DESTINATION ${CMAKE_INSTALL_DATADIR}/licenses/cutefish-compositor)
 install(FILES ${DISPLAY_CONFIG_XML} DESTINATION ${CMAKE_INSTALL_DATADIR}/dbus-1/interfaces)
-cutefish_add_translations(cutefish-compositor SOURCES src/shell src/auth src/wm/overview
-    DESKTOP_FILES data/cutefish-screenshot.desktop data/cutefish-overview.desktop)
+set(CUTEFISH_TRANSLATION_SOURCES src/shell src/auth src/wm/overview)
+set(CUTEFISH_TRANSLATION_DESKTOP_FILES data/cutefish-screenshot.desktop data/cutefish-overview.desktop)
+cutefish_add_translations(cutefish-compositor SOURCES ${CUTEFISH_TRANSLATION_SOURCES}
+    DESKTOP_FILES ${CUTEFISH_TRANSLATION_DESKTOP_FILES})
 install(FILES
     ${CMAKE_CURRENT_BINARY_DIR}/cutefish-screenshot.desktop
     ${CMAKE_CURRENT_BINARY_DIR}/cutefish-overview.desktop

@@ -2,7 +2,7 @@ msgid ""
 msgstr ""
 "Project-Id-Version: cutefish-compositor\n"
 "Report-Msgid-Bugs-To: https://github.com/cutefishos\n"
-"POT-Creation-Date: 2026-11-18 12:59+0800\n"
+"POT-Creation-Date: 2026-12-22 16:47-0500\n"
 "PO-Revision-Date: 2026-11-14 10:16+0800\n"
 "Last-Translator: \n"
 "Language-Team: \n"
@@ -25,12 +25,12 @@ msgid "Enter Password"
 msgstr "Zadejte heslo"
 
 #: src/auth/auth_view.cpp
-msgid "Fingerprint or Password"
-msgstr "Otisk prstu nebo heslo"
-
-#: src/auth/auth_view.cpp
 msgid "Password Required"
 msgstr "Vyžadováno heslo"
+
+#: src/auth/auth_view.cpp
+msgid "Fingerprint or Password"
+msgstr "Otisk prstu nebo heslo"
 
 #: src/auth/greetd_backend.cpp
 msgid "Sign-in failed"
@@ -87,12 +87,17 @@ msgid "No Results"
 msgstr "Žádné výsledky"
 
 #: src/shell/controlcenter/control_center_view.cpp
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Wi-Fi"
 msgstr "Wi-Fi"
 
 #: src/shell/controlcenter/control_center_view.cpp
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
+msgid "Ethernet"
+msgstr ""
+
+#: src/shell/controlcenter/control_center_view.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Bluetooth"
 msgstr "Bluetooth"
 
@@ -108,18 +113,18 @@ msgstr "Nerušit"
 msgid "Camera"
 msgstr "Kamera"
 
-#: src/shell/controlcenter/control_center_view.cpp
+#: src/shell/controlcenter/control_center_view.cpp src/shell/osd/osd.cpp
 #: src/shell/screenshot/capture_toolbar.cpp
 msgid "Microphone"
 msgstr "Mikrofon"
 
 #. TRANSLATORS: the title of the screen brightness slider.
-#: src/shell/controlcenter/control_center_view.cpp
+#: src/shell/controlcenter/control_center_view.cpp src/shell/osd/osd.cpp
 msgid "Display"
 msgstr "Obrazovka"
 
 #: src/shell/controlcenter/control_center_view.cpp
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp src/shell/osd/osd.cpp
 msgid "Sound"
 msgstr "Zvuk"
 
@@ -160,60 +165,85 @@ msgstr "Vypnout"
 msgid "Log Out"
 msgstr "Odhlásit se"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
+#, fuzzy
+msgid "Connected"
+msgstr "Připojit"
+
+#: src/shell/controlcenter/status_panels.cpp
+#, fuzzy
+msgid "Connecting"
+msgstr "Připojit"
+
+#: src/shell/controlcenter/status_panels.cpp
+#, fuzzy
+msgid "Disconnecting"
+msgstr "Připojit"
+
+#: src/shell/controlcenter/status_panels.cpp
+#, fuzzy
+msgid "Disconnected"
+msgstr "Připojit"
+
+#: src/shell/controlcenter/status_panels.cpp
+#, fuzzy
+msgid "Ethernet Settings"
+msgstr "Nastavení baterie"
+
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Wi-Fi Settings"
 msgstr "Nastavení Wi-Fi"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Hotspot"
 msgstr "Hotspot"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Sound Settings"
 msgstr "Nastavení zvuku"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "No output device"
 msgstr "Žádné výstupní zařízení"
 
 #. TRANSLATORS: the heading above the list of sound output devices.
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Output"
 msgstr "Výstup"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Bluetooth Settings"
 msgstr "Nastavení Bluetooth"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Power save"
 msgstr "Úspora energie"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Balanced"
 msgstr "Vyvážený"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Performance"
 msgstr "Výkon"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Battery"
 msgstr "Baterie"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Battery Settings"
 msgstr "Nastavení baterie"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Power Mode"
 msgstr "Režim napájení"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Power Source: Battery"
 msgstr "Zdroj napájení: baterie"
 
-#: src/shell/controlcenter/status_panel.cpp
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Power Source: Power Adapter"
 msgstr "Zdroj napájení: napájecí adaptér"
 
@@ -265,35 +295,40 @@ msgstr "Aplikace"
 msgid "Trash"
 msgstr "Koš"
 
-#: src/shell/dock/dock_window.cpp src/shell/launchpad/launchpad_view.cpp
+#: src/shell/dock/dock_window_interaction.cpp
+#: src/shell/launchpad/launchpad_view.cpp
 msgid "Remove from Dock"
 msgstr "Odebrat z Doku"
 
-#: src/shell/dock/dock_window.cpp
+#: src/shell/dock/dock_window_interaction.cpp
 msgid "Keep in Dock"
 msgstr "Ponechat v Doku"
 
-#: src/shell/dock/dock_window.cpp src/shell/launchpad/launchpad_view.cpp
+#: src/shell/dock/dock_window_interaction.cpp
+#: src/shell/launchpad/launchpad_view.cpp
 msgid "Open"
 msgstr "Otevřít"
 
-#: src/shell/dock/dock_window.cpp src/shell/menubar/app_menus_model.cpp
+#: src/shell/dock/dock_window_interaction.cpp
+#: src/shell/menubar/app_menus_model.cpp
 msgid "Quit"
 msgstr "Ukončit"
 
-#: src/shell/dock/dock_window.cpp
+#: src/shell/dock/dock_window_interaction.cpp
 msgid "Restore"
 msgstr "Obnovit"
 
-#: src/shell/dock/dock_window.cpp src/shell/screenshot/capture_toolbar.cpp
+#: src/shell/dock/dock_window_interaction.cpp
+#: src/shell/screenshot/capture_toolbar.cpp
 msgid "Close"
 msgstr "Zavřít"
 
-#: src/shell/dock/dock_window.cpp
+#: src/shell/dock/dock_window_interaction.cpp
 msgid "Empty Trash"
 msgstr "Vysypat koš"
 
-#: src/shell/dock/dock_window.cpp src/shell/menubar/menu_bar_window.cpp
+#: src/shell/dock/dock_window_interaction.cpp
+#: src/shell/menubar/menu_bar_window.cpp
 msgid "Remove"
 msgstr "Odebrat"
 
@@ -318,12 +353,12 @@ msgid "Ungroup"
 msgstr "Zrušit seskupení"
 
 #: src/shell/launchpad/launchpad_view.cpp
-msgid "Move to Folder"
-msgstr "Přesunout do složky"
-
-#: src/shell/launchpad/launchpad_view.cpp
 msgid "Remove from Folder"
 msgstr "Odebrat ze složky"
+
+#: src/shell/launchpad/launchpad_view.cpp
+msgid "Move to Folder"
+msgstr "Přesunout do složky"
 
 #: src/shell/launchpad/launchpad_view.cpp
 msgid "Send to Desktop"
@@ -386,6 +421,14 @@ msgid "VPN connection failed"
 msgstr "Připojení VPN selhalo"
 
 #: src/shell/notification/notification_centre.cpp
+msgid "Notification Center"
+msgstr "Centrum oznámení"
+
+#: src/shell/notification/notification_centre.cpp
+msgid "No Notifications"
+msgstr "Žádná oznámení"
+
+#: src/shell/notification/notification_centre_items.cpp
 #, python-brace-format
 msgid "{n} more notification"
 msgid_plural "{n} more notifications"
@@ -393,17 +436,9 @@ msgstr[0] "{n} další oznámení"
 msgstr[1] "{n} další oznámení"
 msgstr[2] "{n} dalších oznámení"
 
-#: src/shell/notification/notification_centre.cpp
+#: src/shell/notification/notification_centre_items.cpp
 msgid "Show Less"
 msgstr "Zobrazit méně"
-
-#: src/shell/notification/notification_centre.cpp
-msgid "Notification Center"
-msgstr "Centrum oznámení"
-
-#: src/shell/notification/notification_centre.cpp
-msgid "No Notifications"
-msgstr "Žádná oznámení"
 
 #: src/shell/notification/notification_models.cpp
 msgid "Now"
@@ -449,6 +484,10 @@ msgstr "Vynutit ukončení"
 #: src/shell/notresponding/not_responding_sheets.cpp
 msgid "Wait"
 msgstr "Počkat"
+
+#: src/shell/osd/osd.cpp
+msgid "Keyboard Brightness"
+msgstr ""
 
 #: src/shell/screenshot/capture_notifier.cpp
 msgid "Screen Recording"
@@ -768,3 +807,15 @@ msgstr "Zachycení nebo nahrání obrazovky, okna nebo vybrané části"
 #: data/cutefish-screenshot.desktop
 msgid "screenshot;screen recording;capture;record;"
 msgstr "snímek obrazovky;záznam obrazovky;zachytit;nahrát;screenshot;screen recording;capture;record;"
+
+#: data/cutefish-overview.desktop
+msgid "Overview"
+msgstr ""
+
+#: data/cutefish-overview.desktop
+msgid "See all open windows and desktops at once"
+msgstr ""
+
+#: data/cutefish-overview.desktop
+msgid "overview;windows;desktops;desks;switch;"
+msgstr ""
