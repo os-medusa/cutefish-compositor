@@ -453,6 +453,14 @@ TEST_F(DrmOutputTest, NativeHdrModesetClearsSdrColorAndCursorPlaneInTheSameCommi
     EXPECT_EQ(propertyValue(sdr, 3, 31), 0u);
     EXPECT_EQ(propertyValue(sdr, 3, 32), 8u);
     EXPECT_NE(propertyValue(sdr, 7, 24), 0u);
+
+    const auto attempts = device.commits.size();
+    accept = [](const auto &commit) {
+        return propertyValue(commit.request, 3, 30) == 0;
+    };
+    EXPECT_FALSE(scanout.commit({primary}, true, nullptr, 5, nullptr, false, blob));
+    // A rejected HDR stream is not silently reissued or mislabeled as SDR.
+    EXPECT_EQ(device.commits.size(), attempts + 1);
 }
 
 TEST_F(DrmOutputTest, ProbedCursorIsThePreviousMastersCursorPlane)

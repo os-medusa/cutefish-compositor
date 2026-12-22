@@ -25,6 +25,7 @@
 #include "backend/drm/drm_multi_device_planner.h"
 #include "backend/drm/drm_selection.h"
 #include "base/auto_reset.h"
+#include "base/event_loop.h"
 #include "base/strings.h"
 #include "backend/session/session.h"
 #include "core/logging.h"
