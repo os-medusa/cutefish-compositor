@@ -16,8 +16,8 @@ monitor's OSD is not a substitute for proving the full display path.
 - Start with the display connected directly, without a dock, KVM, or
   converter. Check that HDR is enabled for that input in the display's own
   settings. Record the GPU and driver, kernel, display model, cable/input,
-  resolution and refresh rate. Keep an SDR display connected for the mixed
-  output checks if available.
+  resolution and refresh rate. Start with one active connector. Keep an SDR
+  display available to plug in for the mixed-output / fallback check.
 - With the compositor started normally, verify the layout and SDR UI.
   Then start the *test compositor process* with
   `CUTEFISH_EXPERIMENTAL_HDR=1`; the switch must not alter the ordinary
@@ -106,8 +106,8 @@ whites or visibly lifted blacks.
 | --- | --- |
 | Start with opt-in unset, then set it without enabling any connector | Prior SDR behavior; no spurious HDR signal or status. Legacy clients work. |
 | Enable HDR on one capable output at a conservative mode | Compositor reports it active only after successful commit. Record the actual bit depth and monitor input mode independently. Display the neutral PQ patches and ramp. |
-| Try a link/mode known to allow only 8 bpc, then return to a workable 10 bpc mode | HDR enable is reported unavailable/rejected or stays disabled at 8 bpc. No silent use of an 8-bit framebuffer/link with a successful HDR claim. Verify recovery at a known-good mode. |
-| Put SDR UI and the PQ window side by side, then drag the PQ window to the SDR monitor | HDR output keeps SDR UI legible; SDR output itself never enters HDR and receives appropriately mapped content. Verify hotplug and moving a window that straddles the boundary. |
+| Try a link/mode known to allow only 8 bpc, then return to a workable 10 bpc mode | An 8-bit framebuffer must not be accepted for HDR. If an independently verified link remains at 8 bpc even though the compositor committed PQ signaling and a 10-bit framebuffer, physical HDR10 acceptance fails; the commit does not prove link depth. Verify a known-good mode separately. |
+| Put SDR UI and the PQ window side by side, then connect an SDR monitor | On the HDR display, ordinary SDR UI stays legible. If HDR is limited to a single active output, entering a mixed topology must safely fall back to SDR or refuse HDR activation there with a clear reason. The SDR monitor must never enter HDR. If simultaneous HDR/SDR is supported, drag the PQ window between outputs and check color conversion on both, including when it straddles the boundary. |
 | Change resolution or refresh while HDR is active; test an unsupported transition | Successful transitions show consistent mode and color status. Failed ones must preserve or restore the prior usable picture, metadata, bit depth and applied configuration. Exercise preview expiry, explicit revert and preview-owner disconnect if supported. |
 | Turn the HDR output off and on through DPMS, then unplug/replug | No stuck black frame or stale HDR metadata. Recheck effective HDR status and test patches after the display wakes/reappears. |
 | Toggle HDR off, then restart without opt-in | The SDR signal, previous UI and valid layout return. Make sure configuration or hotplug handling cannot silently reactivate HDR in the ordinary session. |
