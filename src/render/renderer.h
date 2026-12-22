@@ -115,6 +115,10 @@ public:
 
     const OutputRenderContext &outputContext() const { return m_outputContext; }
 
+    // A property of the submitted layer, not of a reusable texture or buffer.
+    ColorDescription sourceColorDescription() const { return m_sourceColorDescription; }
+    void setSourceColorDescription(ColorDescription color) { m_sourceColorDescription = color; }
+
     base::PointF pixelAligned(const base::PointF &logical) const
     {
         const base::PointF outputOrigin = m_outputContext.logicalViewport.topLeft();
@@ -447,6 +451,7 @@ protected:
 private:
     double m_rasterScale = 1;
     OutputRenderContext m_outputContext;
+    ColorDescription m_sourceColorDescription;
 
     struct CachedTextures {
         std::string key;

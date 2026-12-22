@@ -11,6 +11,7 @@
 
 #include <string>
 #include "base/geometry.h"
+#include "render/color_description.h"
 
 namespace cutefish::render {
 
@@ -22,6 +23,10 @@ struct OutputRenderContext {
     uint32_t transform = 0;
     uint64_t frame = 0;
     base::Rect nativeContentRect;
+    OutputColorMode colorMode = OutputColorMode::Sdr;
+    float peakLuminance = 1000.0f; // cd/m²
+    float referenceWhite = 203.0f; // cd/m² for SDR graphics on an HDR output
+    bool hasHdrContent = false; // Non-default descriptions also need managed composition on SDR.
 };
 
 } // namespace cutefish::render
