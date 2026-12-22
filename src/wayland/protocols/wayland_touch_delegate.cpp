@@ -55,7 +55,7 @@ void WaylandTouchDelegate::onTouchDown(compositor::Surface *surface, input::Time
 
 void WaylandTouchDelegate::onTouchUp(input::Timestamp timestamp, int32_t id)
 {
-    m_serialTracker->clearInteractions(m_touchResource, id);
+    m_serialTracker->endTouchInteraction(m_touchResource, id);
     const uint32_t serial = m_serialTracker->nextSerial(SerialTracker::TOUCH_UP);
     if (m_selection)
         m_selection->recordSerial(client(), serial);

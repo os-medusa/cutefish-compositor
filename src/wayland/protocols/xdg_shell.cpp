@@ -686,8 +686,6 @@ public:
             const auto* anchor = target->popupAnchorSurface();
             if (!surfaceWithin(source, anchor ? anchor : parent->rootSurface()))
                 return false;
-            if (action->touchId && !seat->touchPointOn(source, action->touchId))
-                return false;
             tracker->markPopupInteractionUsed(serial);
         }
         grantedGrab = serial;

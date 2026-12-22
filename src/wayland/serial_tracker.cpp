@@ -153,12 +153,22 @@ void SerialTracker::recordInteraction(uint32_t serial, wl_resource *device, wl_r
     entry.surface.reset(surface);
     entry.time = std::chrono::steady_clock::now();
     entry.touchId = touchId;
+    entry.touchEnded = false;
 }
 
-void SerialTracker::clearInteractions(wl_resource *device, std::optional<int32_t> touchId)
+void SerialTracker::endTouchInteraction(wl_resource *device, int32_t touchId)
+{
+    // A completed tap can open a popup, but can no longer move the window.
+    for (auto &entry : m_interactions) {
+        if (entry.device.get() == device && entry.touchId == touchId)
+            entry.touchEnded = true;
+    }
+}
+
+void SerialTracker::clearInteractions(wl_resource *device)
 {
     for (auto &entry : m_interactions) {
-        if (entry.device.get() == device && (!touchId || entry.touchId == touchId)) {
+        if (entry.device.get() == device) {
             entry.device.reset(nullptr);
             entry.surface.reset(nullptr);
         }
@@ -172,6 +182,7 @@ std::optional<SerialTracker::Interaction> SerialTracker::interaction(uint32_t se
     const auto &entry = m_interactions[serial % m_interactions.size()];
     if (entry.serial != serial || !entry.device.get() || !entry.surface.get()
         || wl_resource_get_client(entry.device.get()) != client
+        || (!forPopup && entry.touchEnded)
         || (forPopup && (entry.time <= m_lastPopupInteraction
                         || std::chrono::steady_clock::now() - entry.time > std::chrono::seconds(5))))
         return std::nullopt;

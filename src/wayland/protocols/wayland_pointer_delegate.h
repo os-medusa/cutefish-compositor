@@ -52,6 +52,7 @@ public:
 private:
     input::Seat* m_seat;
     std::optional<uint32_t> m_enterSerial;
+    input::ButtonFlags m_deliveredPresses = input::NoButton;
     wl_client* client() const;
     void sendWheelSteps(uint32_t axis, double value);
 
