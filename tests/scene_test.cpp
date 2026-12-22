@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <string>
 #include <vector>
 
@@ -43,6 +44,65 @@ NamedNode* addNamed(Node* parent, const std::string& name, std::vector<std::stri
 }
 
 } // namespace
+
+TEST(SceneColor, DetectsColorManagedContentPerViewport)
+{
+    Scene scene;
+    scene.setSize(base::Size(200, 100));
+    auto *node = static_cast<SurfaceNode *>(
+            scene.root()->addChild(std::make_unique<SurfaceNode>("PQ")));
+    node->setGeometry(base::Rect(100, 0, 100, 100));
+    EXPECT_FALSE(scene.hasColorManagedContent());
+
+    node->setColorDescription({render::ColorPrimaries::Bt2020, render::ColorTransfer::Pq});
+    EXPECT_TRUE(scene.hasColorManagedContent());
+    EXPECT_TRUE(scene.hasColorManagedContent(base::Rect(100, 0, 100, 100)));
+    EXPECT_FALSE(scene.hasColorManagedContent(base::Rect(0, 0, 100, 100)));
+
+    node->setVisible(false); // A capture or animation can still reveal it.
+    EXPECT_TRUE(scene.hasColorManagedContent());
+    node->setColorDescription({});
+    EXPECT_FALSE(scene.hasColorManagedContent());
+}
+
+TEST(SceneColor, AColorTagDoesNotLeakAcrossDrawsOfASharedTexture)
+{
+    class TestRenderer : public RecordingRenderer
+    {
+    public:
+        void drawTextureMapped(render::Texture *texture, const base::Rect &target, float alpha,
+                               const base::AffineTransform &mapping) override
+        {
+            descriptions.push_back(sourceColorDescription());
+            RecordingRenderer::drawTextureMapped(texture, target, alpha, mapping);
+        }
+
+        std::vector<render::ColorDescription> descriptions;
+    } renderer;
+
+    std::array<uint8_t, 4> pixel {0xff, 0xff, 0xff, 0xff};
+    std::shared_ptr<render::Texture> shared =
+            renderer.createTexture(base::Size(1, 1), pixel.data(), 4, render::PixelFormat::Rgba8888);
+    ASSERT_TRUE(shared);
+
+    SurfaceNode hdr;
+    SurfaceNode sdr;
+    const render::ColorDescription pq {render::ColorPrimaries::Bt2020, render::ColorTransfer::Pq};
+    const render::ColorDescription prior {render::ColorPrimaries::Srgb, render::ColorTransfer::Linear};
+    hdr.setGeometry(base::Rect(0, 0, 1, 1));
+    sdr.setGeometry(base::Rect(0, 0, 1, 1));
+    hdr.setColorDescription(pq);
+    hdr.setTexture(shared);
+    sdr.setTexture(shared);
+    renderer.setSourceColorDescription(prior);
+
+    hdr.render(renderer);
+    sdr.render(renderer);
+    ASSERT_EQ(renderer.descriptions.size(), 2u);
+    EXPECT_EQ(renderer.descriptions[0], pq);
+    EXPECT_EQ(renderer.descriptions[1], render::ColorDescription{});
+    EXPECT_EQ(renderer.sourceColorDescription(), prior);
+}
 
 TEST(SceneNode, TracksParentAndChildren)
 {
