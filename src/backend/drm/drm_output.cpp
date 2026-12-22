@@ -878,6 +878,13 @@ void DrmOutput::commitQueued()
         std::erase(m_outstanding, queued.frame);
         frameDiscarded(queued.frame);
         m_scheduler.failed(queued.frame);
+        if (m_enabled && !m_blanked) {
+            // Rendering this queued frame already consumed the demand and
+            // advanced the scene's damage history. Submit its replacement
+            // even if nothing in the scene changes again.
+            m_forceFrame = m_retryFullRepaint = true;
+            m_scheduler.request(Reason::Scene, true);
+        }
         return;
     }
     m_presentations.submitted(queued.frame, queued.submitted.presentation);
@@ -953,7 +960,7 @@ void DrmOutput::wakeup()
     } else if (frame) {
         const auto started = m_now();
         if (renderFrame(frame, false)) {
-            m_forceFrame = false;
+            m_forceFrame = m_retryFullRepaint = false;
             m_scheduler.submitted(frame);
             frameDrawn(frame, aimedNs());
             if (compositorChange && compositorFrameDrawn)
@@ -1060,7 +1067,7 @@ bool DrmOutput::renderAttempt(uint64_t frame, bool modeset, bool allowPromotion,
                                       {});
         }
         // A buffer kept from an earlier frame holds another tint, or none.
-        if (blended || m_untintedRepaints > 0)
+        if (m_retryFullRepaint || blended || m_untintedRepaints > 0)
             m_renderer->invalidateFrame();
         if (m_renderCallback)
             m_renderCallback(*m_renderer, frame);

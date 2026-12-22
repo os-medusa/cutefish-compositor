@@ -1186,6 +1186,46 @@ TEST_F(DrmOutputTest, ATintFlipsWithNothingNewToDrawAndSurvivesAWake)
     EXPECT_EQ(propertyValue(modeset->request, 7, 24), blob);
 }
 
+TEST_F(DrmOutputTest, RejectedQueuedCommitRetriesWithoutNewDamage)
+{
+    drm->setBeginFrameCallback([&](double) {
+        return scene.hasDamage({output.name, base::Rect(drm->size()), drm->size(), 1, 0, 0});
+    });
+    ASSERT_TRUE(drm->enable());
+    flip(0, 0);
+
+    scene.setBackground({0.25f, 0.25f, 0.25f, 1.0f});
+    drm->scheduleFrame();
+    ASSERT_TRUE(waitEvents(2));
+    flip(1, 0);
+
+    scene.setBackground({0.5f, 0.5f, 0.5f, 1.0f});
+    drm->scheduleFrame();
+    ASSERT_TRUE(waitEvents(3));
+    scene.setBackground({0.75f, 0.75f, 0.75f, 1.0f});
+    drm->scheduleFrame();
+    ASSERT_TRUE(test::runUntil([&] { return acquired == 4; }, std::chrono::milliseconds(250)));
+    ASSERT_EQ(events.size(), 3u);
+    ASSERT_FALSE(scene.hasDamage({output.name, base::Rect(drm->size()), drm->size(), 1, 0, 0}));
+
+    bool rejected = false;
+    accept = [&](const auto &commit) {
+        if (commit.userData && !rejected) {
+            rejected = true;
+            return false;
+        }
+        return true;
+    };
+    flip(2, 0);
+    ASSERT_TRUE(rejected);
+    // No additional changes or requests. Demand for the final update survives
+    // the rejection, and the replacement frame is actually submitted to KMS.
+    ASSERT_TRUE(waitEvents(4));
+    EXPECT_EQ(acquired, 5);
+    EXPECT_EQ(events.back().frame, events[2].frame + 2);
+    flip(3, 0);
+}
+
 TEST_F(DrmOutputTest, DisablingDiscardsTheQueuedFrameAndReleasesItsBuffer)
 {
     update();
