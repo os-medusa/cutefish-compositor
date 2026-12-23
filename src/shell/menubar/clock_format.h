@@ -9,7 +9,7 @@
 
 namespace cutefish::shell::clock_format {
 
-std::string pattern(const std::string &localeName, bool twentyFourHour);
+std::string pattern(const std::string &localeName, bool twentyFourHour, bool showDate = true, bool showSeconds = false);
 
 // Empty when the pattern has a field that format cannot show.
 std::string toLocaleFormat(const std::string &icuPattern);

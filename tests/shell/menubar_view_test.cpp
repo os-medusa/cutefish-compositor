@@ -544,6 +544,8 @@ TEST_F(MenuBarViewTest, ItsBackgroundTakesTheWallpapersMeanColour)
     bar->backdrop().setColor(ui::Color::rgb(0x203040));
     EXPECT_EQ(ui::Color::rgb(0x203040).withAlpha(0.6), bar->fill());
     EXPECT_TRUE(bar->lightContents());
+    bar->menuBar().setBackgroundOpacity(35);
+    EXPECT_EQ(ui::Color::rgb(0x203040).withAlpha(0.35), bar->fill());
 
     render::setOpaqueBackdrop(render::Color {0.9f, 0.9f, 0.9f, 1});
     bar->backdrop().setColor(ui::Color::rgb(0x203041));
@@ -554,6 +556,25 @@ TEST_F(MenuBarViewTest, ItsBackgroundTakesTheWallpapersMeanColour)
     EXPECT_EQ((ui::Color {0, 0, 0, 0}), bar->fill());
     EXPECT_TRUE(surface->backgroundBlurRect().isEmpty());
     bar->backdrop().setUnavailable();
+}
+
+TEST_F(MenuBarViewTest, AForcedBarToneKeepsTheForegroundLegibleAcrossOpacityLevels)
+{
+    bar->backdrop().setColor(ui::Color::rgb(0xffffff));
+    bar->menuBar().setBackgroundShown(true);
+    bar->menuBar().setBackgroundTone("dark");
+    bar->menuBar().setBackgroundOpacity(100);
+    EXPECT_EQ(ui::Color::rgb(0x1e1e1e), bar->fill());
+    EXPECT_TRUE(bar->lightContents());
+
+    bar->menuBar().setBackgroundOpacity(20);
+    EXPECT_EQ(ui::Color::rgb(0x1e1e1e).withAlpha(0.2), bar->fill());
+    EXPECT_FALSE(bar->lightContents());
+    bar->menuBar().setBackgroundTone("wallpaper");
+    EXPECT_EQ(ui::Color::rgb(0xffffff).withAlpha(0.2), bar->fill());
+    bar->menuBar().setBackgroundShown(false);
+    EXPECT_EQ((ui::Color {0, 0, 0, 0}), bar->fill());
+    EXPECT_FALSE(bar->lightContents());
 }
 
 TEST_F(MenuBarViewTest, TrayItemsSitRightToLeftAndTakeClicks)

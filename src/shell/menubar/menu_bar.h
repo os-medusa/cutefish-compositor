@@ -82,6 +82,18 @@ public:
     bool isBackgroundShown() const { return m_backgroundShown; }
     void setBackgroundShown(bool shown);
 
+    static constexpr int kMinBackgroundOpacity = 20;
+    static constexpr int kMaxBackgroundOpacity = 100;
+    static constexpr int kDefaultBackgroundOpacity = 60;
+    const std::string &backgroundTone() const { return m_backgroundTone; }
+    void setBackgroundTone(const std::string &tone);
+    int backgroundOpacity() const { return m_backgroundOpacity; }
+    void setBackgroundOpacity(int percent);
+    bool clockDateShown() const { return m_clockDate; }
+    void setClockDateShown(bool shown);
+    bool clockSecondsShown() const { return m_clockSeconds; }
+    void setClockSecondsShown(bool shown);
+
     base::Signal<> backgroundChanged;
 
 private:
@@ -109,6 +121,15 @@ private:
     std::array<bool, kControlCount> m_controlSet {};
     bool m_backgroundShown = false;
     bool m_backgroundSet = false;
+    std::string m_backgroundTone = "wallpaper";
+    int m_backgroundOpacity = kDefaultBackgroundOpacity;
+    bool m_clockDate = true;
+    bool m_clockSeconds = false;
+    // An explicit choice wins even when the initial asynchronous read is pending.
+    bool m_toneKnown = false;
+    bool m_opacityKnown = false;
+    bool m_clockDateKnown = false;
+    bool m_clockSecondsKnown = false;
     bool m_twentyFourTime = false;
     std::string m_timeLocale;
     std::string m_timeFormat;

@@ -755,6 +755,18 @@ TEST(ClockFormatTest, FollowsTheLocalesOrderWithoutCommas)
     EXPECT_TRUE(shell::clock_format::showsSeconds("'a''b' s"));
 }
 
+TEST(ClockFormatTest, DateAndSecondsRespectTheRegionalClock)
+{
+    const base::DateTime time = base::DateTime::utc({2026, 9, 26}, {13, 40, 7, 0});
+    const auto format = [&](const char *locale, bool twentyFour, bool date, bool seconds) {
+        return base::Locale(locale).toString(time, shell::clock_format::pattern(locale, twentyFour, date, seconds));
+    };
+    EXPECT_EQ(format("en_US", false, false, false), "1:40\u202fPM");
+    EXPECT_EQ(format("en_US", false, false, true), "1:40:07\u202fPM");
+    EXPECT_EQ(format("en_US", true, false, true), "13:40:07");
+    EXPECT_EQ(format("zh_CN", false, true, true), format("zh_CN", false, true, false) + ":07");
+}
+
 TEST(BatteryTest, PicksTheIconForTheLevel)
 {
     EXPECT_EQ(shell::Battery::iconSource(100, true), "battery-level-100-symbolic.svg");
@@ -866,6 +878,75 @@ TEST(MenuBarTest, ReadsTheBackgroundFromItsFile)
     shell::MenuBar menuBar(sessionBus(), dbus::Connection::system(core::mainLoop()), nullptr,
                            directory.filePath("shell.conf"));
     EXPECT_TRUE(test::runUntil([&] { return menuBar.isBackgroundShown(); }));
+}
+
+TEST(MenuBarTest, AppearanceChangesRoundTripThroughTheBusAndSurviveRestart)
+{
+    test::TemporaryDirectory directory;
+    const std::string path = directory.filePath("shell.conf");
+    const base::DateTime time = base::DateTime::utc({2026, 9, 26}, {13, 40, 37, 0});
+    directory.write("services.conf", "[Language]\nlanguage=en_US\n\n[Region]\nregion=US\ntwentyFourHour=true\n");
+    {
+        shell::MenuBar bar(sessionBus(), nullptr, nullptr, path);
+        ASSERT_TRUE(bar.registerServices());
+        ASSERT_TRUE(test::runUntil([&] { return bar.twentyFourTime(); }));
+        EXPECT_EQ(bar.backgroundOpacity(), 60);
+        EXPECT_TRUE(bar.clockDateShown());
+        EXPECT_FALSE(bar.clockSecondsShown());
+        test::DBusTestClient client;
+        client.call("org.cutefish.MenuBar", "/MenuBar", "org.cutefish.MenuBar", "setBackgroundOpacity", int32_t(80));
+        client.call("org.cutefish.MenuBar", "/MenuBar", "org.cutefish.MenuBar", "setBackgroundTone",
+                    std::string("dark"));
+        client.call("org.cutefish.MenuBar", "/MenuBar", "org.cutefish.MenuBar", "setClockDateShown", false);
+        client.call("org.cutefish.MenuBar", "/MenuBar", "org.cutefish.MenuBar", "setClockSecondsShown", true);
+        EXPECT_EQ(base::Locale(bar.timeLocale()).toString(time, bar.timeFormat()), "13:40:37");
+        shell::waitForFileThread();
+        const base::Settings saved(path);
+        EXPECT_EQ(saved.intValue("MenuBar/BackgroundOpacity", -1), 80);
+        EXPECT_EQ(saved.stringValue("MenuBar/BackgroundTone"), "dark");
+        EXPECT_FALSE(saved.boolValue("MenuBar/ShowClockDate", true));
+        EXPECT_TRUE(saved.boolValue("MenuBar/ShowClockSeconds", false));
+    }
+    shell::MenuBar restored(sessionBus(), nullptr, nullptr, path);
+    ASSERT_TRUE(test::runUntil([&] {
+        return restored.backgroundOpacity() == 80 && restored.backgroundTone() == "dark" && !restored.clockDateShown()
+                && restored.clockSecondsShown() && restored.twentyFourTime();
+    }));
+    EXPECT_EQ(base::Locale(restored.timeLocale()).toString(time, restored.timeFormat()), "13:40:37");
+    restored.setClockDateShown(true);
+    EXPECT_EQ(base::Locale(restored.timeLocale()).toString(time, restored.timeFormat()), "Sat Sep 26  13:40:37");
+    shell::waitForFileThread();
+}
+
+TEST(MenuBarTest, OpacityIsBoundedOnLoadAndWhenChanged)
+{
+    test::TemporaryDirectory directory;
+    directory.write("shell.conf", "[MenuBar]\nBackgroundOpacity=500\n");
+    shell::MenuBar bar(sessionBus(), nullptr, nullptr, directory.filePath("shell.conf"));
+    ASSERT_TRUE(test::runUntil([&] { return bar.backgroundOpacity() == 100; }));
+    bar.setBackgroundOpacity(-7);
+    EXPECT_EQ(bar.backgroundOpacity(), 20);
+    shell::waitForFileThread();
+}
+
+TEST(MenuBarTest, EarlyChangesWinAgainstTheAsynchronousInitialRead)
+{
+    test::TemporaryDirectory directory;
+    directory.write("shell.conf", "[MenuBar]\nBackgroundOpacity=92\nShowClockDate=false\nShowClockSeconds=true\n");
+    shell::MenuBar bar(sessionBus(), nullptr, nullptr, directory.filePath("shell.conf"));
+    // Restoring the defaults before the first read has completed must still write them.
+    bar.setBackgroundOpacity(60);
+    bar.setClockDateShown(true);
+    bar.setClockSecondsShown(false);
+    shell::waitForFileThread();
+    test::runFor(std::chrono::milliseconds(20));
+    EXPECT_EQ(bar.backgroundOpacity(), 60);
+    EXPECT_TRUE(bar.clockDateShown());
+    EXPECT_FALSE(bar.clockSecondsShown());
+    const base::Settings saved(directory.filePath("shell.conf"));
+    EXPECT_EQ(saved.intValue("MenuBar/BackgroundOpacity", -1), 60);
+    EXPECT_TRUE(saved.boolValue("MenuBar/ShowClockDate", false));
+    EXPECT_FALSE(saved.boolValue("MenuBar/ShowClockSeconds", true));
 }
 
 TEST(VpnNotifierTest, TellsAFailedVpnAndOpensItsPage)

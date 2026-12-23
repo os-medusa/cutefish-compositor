@@ -4,6 +4,7 @@
 
 #include "shell/menubar/menu_bar.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <iterator>
 
@@ -26,12 +27,21 @@ static const char *const kControlKeys[] = {"MenuBar/ShowWiFi", "MenuBar/ShowBatt
 static constexpr bool kControlDefaults[] = {true, true, true, false};
 static const char *const kBackgroundKey = "MenuBar/ShowBackground";
 
+static constexpr const char *kToneKey = "MenuBar/BackgroundTone";
+static constexpr const char *kOpacityKey = "MenuBar/BackgroundOpacity";
+static constexpr const char *kClockDateKey = "MenuBar/ShowClockDate";
+static constexpr const char *kClockSecondsKey = "MenuBar/ShowClockSeconds";
+
 namespace {
 
 struct LoadedSettings
 {
     std::array<bool, std::size(kControlDefaults)> shown {};
     bool background = false;
+    std::string tone;
+    int opacity = MenuBar::kDefaultBackgroundOpacity;
+    bool clockDate = true;
+    bool clockSeconds = false;
 };
 
 } // namespace
@@ -54,7 +64,7 @@ MenuBar::MenuBar(dbus::Connection *sessionBus, dbus::Connection *systemBus, Task
     m_battery->followService(sessionBus, [sessionBus, systemBus] {
         return std::make_shared<upower::BatteryStatus>(sessionBus, systemBus);
     });
-    m_timeFormat = clock_format::pattern(m_timeLocale, m_twentyFourTime);
+    m_timeFormat = clock_format::pattern(m_timeLocale, m_twentyFourTime, m_clockDate, m_clockSeconds);
 
     if (m_bus) {
         dbus::MatchRule rule;
@@ -73,6 +83,13 @@ MenuBar::MenuBar(dbus::Connection *sessionBus, dbus::Connection *systemBus, Task
                 for (int i = 0; i < kControlCount; ++i)
                     loaded.shown[i] = settings.boolValue(kControlKeys[i], kControlDefaults[i]);
                 loaded.background = settings.boolValue(kBackgroundKey, false);
+                loaded.tone = settings.stringValue(kToneKey, "wallpaper");
+                if (loaded.tone != "light" && loaded.tone != "dark")
+                    loaded.tone = "wallpaper";
+                loaded.opacity = int(std::clamp<int64_t>(settings.intValue(kOpacityKey, kDefaultBackgroundOpacity),
+                                                         kMinBackgroundOpacity, kMaxBackgroundOpacity));
+                loaded.clockDate = settings.boolValue(kClockDateKey, true);
+                loaded.clockSeconds = settings.boolValue(kClockSecondsKey, false);
                 return loaded;
             },
             [this](LoadedSettings loaded) {
@@ -85,8 +102,27 @@ MenuBar::MenuBar(dbus::Connection *sessionBus, dbus::Connection *systemBus, Task
                 }
                 if (changed)
                     controlsChanged();
+                const bool toneChanged = !m_toneKnown && loaded.tone != m_backgroundTone;
+                if (!m_toneKnown)
+                    m_backgroundTone = std::move(loaded.tone);
+                m_toneKnown = true;
+                const int oldOpacity = m_backgroundOpacity;
+                if (!m_opacityKnown)
+                    m_backgroundOpacity = loaded.opacity;
+                m_opacityKnown = true;
+                const bool clockChanged = (!m_clockDateKnown && loaded.clockDate != m_clockDate)
+                        || (!m_clockSecondsKnown && loaded.clockSeconds != m_clockSeconds);
+                if (!m_clockDateKnown)
+                    m_clockDate = loaded.clockDate;
+                if (!m_clockSecondsKnown)
+                    m_clockSeconds = loaded.clockSeconds;
+                m_clockDateKnown = m_clockSecondsKnown = true;
+                if (clockChanged)
+                    updateTimeFormat();
                 if (!m_backgroundSet && loaded.background != m_backgroundShown) {
                     m_backgroundShown = loaded.background;
+                    backgroundChanged();
+                } else if (toneChanged || oldOpacity != m_backgroundOpacity) {
                     backgroundChanged();
                 }
             });
@@ -114,6 +150,14 @@ bool MenuBar::registerServices()
                 },
                 dbus::ArgumentNames{{"control", "shown"}, {}});
         object->addMethod("setBackgroundShown", [this](bool shown) { setBackgroundShown(shown); },
+                          dbus::ArgumentNames{{"shown"}, {}});
+        object->addMethod("setBackgroundTone", [this](const std::string &tone) { setBackgroundTone(tone); },
+                          dbus::ArgumentNames{{"tone"}, {}});
+        object->addMethod("setBackgroundOpacity", [this](int32_t percent) { setBackgroundOpacity(percent); },
+                          dbus::ArgumentNames{{"percent"}, {}});
+        object->addMethod("setClockDateShown", [this](bool shown) { setClockDateShown(shown); },
+                          dbus::ArgumentNames{{"shown"}, {}});
+        object->addMethod("setClockSecondsShown", [this](bool shown) { setClockSecondsShown(shown); },
                           dbus::ArgumentNames{{"shown"}, {}});
         object->addMethod("mediaPlayPause", [this] {
             if (auto *player = m_mpris.current())
@@ -178,6 +222,47 @@ void MenuBar::setBackgroundShown(bool shown)
     backgroundChanged();
 }
 
+void MenuBar::setBackgroundTone(const std::string &tone)
+{
+    if ((tone != "wallpaper" && tone != "light" && tone != "dark") || (m_toneKnown && tone == m_backgroundTone))
+        return;
+    m_toneKnown = true;
+    m_backgroundTone = tone;
+    writeSettings(m_settingsPath, [tone](base::Settings &settings) { settings.setValue(kToneKey, tone); });
+    backgroundChanged();
+}
+
+void MenuBar::setBackgroundOpacity(int percent)
+{
+    percent = std::clamp(percent, kMinBackgroundOpacity, kMaxBackgroundOpacity);
+    if (m_opacityKnown && m_backgroundOpacity == percent)
+        return;
+    m_opacityKnown = true;
+    m_backgroundOpacity = percent;
+    writeSettings(m_settingsPath, [percent](base::Settings &settings) { settings.setValue(kOpacityKey, percent); });
+    backgroundChanged();
+}
+
+void MenuBar::setClockDateShown(bool shown)
+{
+    if (m_clockDateKnown && m_clockDate == shown)
+        return;
+    m_clockDateKnown = true;
+    m_clockDate = shown;
+    writeSettings(m_settingsPath, [shown](base::Settings &settings) { settings.setValue(kClockDateKey, shown); });
+    updateTimeFormat();
+}
+
+void MenuBar::setClockSecondsShown(bool shown)
+{
+    if (m_clockSecondsKnown && m_clockSeconds == shown)
+        return;
+    m_clockSecondsKnown = true;
+    m_clockSeconds = shown;
+    writeSettings(m_settingsPath, [shown](base::Settings &settings) { settings.setValue(kClockSecondsKey, shown); });
+    updateTimeFormat();
+}
+
 std::optional<MenuBar::Control> MenuBar::controlFromName(const std::string &name)
 {
     if (name == "wifi")
@@ -226,7 +311,7 @@ void MenuBar::reloadLanguage()
 
 void MenuBar::updateTimeFormat()
 {
-    m_timeFormat = clock_format::pattern(m_timeLocale, m_twentyFourTime);
+    m_timeFormat = clock_format::pattern(m_timeLocale, m_twentyFourTime, m_clockDate, m_clockSeconds);
     timeFormatChanged();
 }
 

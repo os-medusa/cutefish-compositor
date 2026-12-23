@@ -46,6 +46,8 @@ static std::string localeFormatField(char32_t letter, int count)
         return std::string(size_t(std::min(count, 2)), 'H');
     case 'm':
         return std::string(size_t(std::min(count, 2)), 'm');
+    case 's':
+        return std::string(size_t(std::min(count, 2)), 's');
     case 'a':
     case 'b':
     case 'B':
@@ -121,18 +123,29 @@ bool showsSeconds(const std::string &format)
     return false;
 }
 
-std::string pattern(const std::string &localeName, bool twentyFourHour)
+std::string pattern(const std::string &localeName, bool twentyFourHour, bool showDate, bool showSeconds)
 {
     UErrorCode status = U_ZERO_ERROR;
     std::unique_ptr<icu::DateTimePatternGenerator> generator(
             icu::DateTimePatternGenerator::createInstance(icu::Locale(localeName.c_str()), status));
     if (U_SUCCESS(status)) {
-        const std::string date = toLocaleFormat(bestPattern(generator.get(), "EEEMMMd"));
-        const std::string time = toLocaleFormat(bestPattern(generator.get(), twentyFourHour ? "Hmm" : "hmm"));
-        if (!date.empty() && !time.empty())
-            return date + "  " + time;
+        const char *skeleton = twentyFourHour ? (showSeconds ? "Hmmss" : "Hmm") : (showSeconds ? "hmmss" : "hmm");
+        const std::string time = toLocaleFormat(bestPattern(generator.get(), skeleton));
+        if (!time.empty()) {
+            if (!showDate)
+                return time;
+            const std::string date = toLocaleFormat(bestPattern(generator.get(), "EEEMMMd"));
+            if (!date.empty())
+                return date + "  " + time;
+        }
     }
-    return twentyFourHour ? "ddd MMM d  HH:mm" : "ddd MMM d  h:mm AP";
+    std::string fallback = showDate ? "ddd MMM d  " : "";
+    fallback += twentyFourHour ? "HH:mm" : "h:mm";
+    if (showSeconds)
+        fallback += ":ss";
+    if (!twentyFourHour)
+        fallback += " AP";
+    return fallback;
 }
 
 } // namespace cutefish::shell::clock_format

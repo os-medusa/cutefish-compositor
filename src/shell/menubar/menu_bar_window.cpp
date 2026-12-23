@@ -49,7 +49,6 @@ namespace cutefish::shell {
 using Panel = MenuBarPanels::Panel;
 
 static constexpr double kMenuGap = 6;
-static constexpr double kBackgroundAlpha = 0.6;
 
 static std::string layoutText(std::string layout)
 {
@@ -337,13 +336,19 @@ void MenuBarWindow::updateLook()
         m_fill = dark ? ui::Color::rgb(0x202020) : ui::Color::rgb(0xDADADA);
         light = dark;
     } else if (m_menuBar->isBackgroundShown()) {
-        // The contents are judged against the fill, the wallpaper's mean
-        // color, not against the texture the bare bar would show.
+        // Pick the foreground against the visible blend, not the tint alone:
+        // a faint dark tint over light wallpaper still needs dark icons.
         const ui::Color mean = m_backdrop->isValid() ? m_backdrop->meanColor()
                 : dark                                ? ui::Color::rgb(0x1E1E1E)
                                                       : ui::Color::rgb(0xF6F6F6);
-        m_fill = mean.withAlpha(kBackgroundAlpha);
-        light = BarBackdrop::prefersWhite(BarBackdrop::relativeLuminance(mean.r, mean.g, mean.b));
+        const auto &tone = m_menuBar->backgroundTone();
+        const ui::Color tint = tone == "light" ? ui::Color::rgb(0xF6F6F6)
+                : tone == "dark"              ? ui::Color::rgb(0x1E1E1E)
+                                              : mean;
+        const double alpha = m_menuBar->backgroundOpacity() / 100.0;
+        m_fill = tint.withAlpha(alpha);
+        light = BarBackdrop::prefersWhite(BarBackdrop::relativeLuminance(std::lerp(mean.r, tint.r, alpha),
+                std::lerp(mean.g, tint.g, alpha), std::lerp(mean.b, tint.b, alpha)));
     }
     if (m_wallpaper)
         m_wallpaper->setGradientSuppressed(m_menuBar->isBackgroundShown());
