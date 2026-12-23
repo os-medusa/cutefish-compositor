@@ -708,14 +708,17 @@ bool ImageCaptureManager::needsSurfaceFrames(const scene::Node &node) const
         const auto *root = session->source->node;
         if (!root || !root->isVisible())
             continue;
+        const auto *ancestor = &node;
+        while (ancestor && ancestor != root)
+            ancestor = ancestor->parent();
+        if (!ancestor)
+            continue;
+        // Some authorization mechanisms consult /proc. Don't do that for
+        // surfaces that no window capture samples.
         auto *resource = session->resource ? session->resource
                 : (session->frame && !session->frame->finished ? session->frame->resource : nullptr);
-        if (!resource || !m_state->authorize(wl_resource_get_client(resource)))
-            continue;
-        for (auto *ancestor = &node; ancestor; ancestor = ancestor->parent()) {
-            if (ancestor == root)
-                return true;
-        }
+        if (resource && m_state->authorize(wl_resource_get_client(resource)))
+            return true;
     }
     return false;
 }
