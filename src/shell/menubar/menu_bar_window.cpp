@@ -416,7 +416,7 @@ void MenuBarWindow::updateLook()
     m_fill = {0, 0, 0, 0};
     std::optional<ui::Color> gradient;
     if (m_maximizedBackdrop) {
-        m_fill = ui::Color::rgb(0x1E1E1E);
+        m_fill = ui::Color::rgb(0x000000);
         light = true;
     } else if (opaque) {
         m_fill = dark ? ui::Color::rgb(0x202020) : ui::Color::rgb(0xDADADA);

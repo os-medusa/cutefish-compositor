@@ -637,7 +637,7 @@ TEST_F(MenuBarViewTest, ManualTintsIgnoreThemeChangesButTextFollowsTheVisibleBle
     EXPECT_FALSE(bar->lightContents());
 }
 
-TEST_F(MenuBarViewTest, MaximizationTemporarilyReplacesTheEntireMaterialNotJustItsOpacity)
+TEST_F(MenuBarViewTest, MaximizationRendersOpaqueBlackAndRestoresTheConfiguredMaterial)
 {
     auto &model = bar->menuBar();
     model.setBackgroundShown(true);
@@ -646,12 +646,12 @@ TEST_F(MenuBarViewTest, MaximizationTemporarilyReplacesTheEntireMaterialNotJustI
     compositor::Surface *panel = bar->window()->surface();
     const auto wholeBar = base::Rect(0, 0, bar->window()->geometry().width(), shell::MenuBarWindow::kHeight);
     const auto chosen = ui::Color::rgb(0xF6F6F6).withAlpha(0.35);
-    const auto dark = ui::Color::rgb(0x1E1E1E);
+    const auto black = ui::Color::rgb(0x000000);
     auto appSurface = compositor.createSurface();
     auto *app = mapApp(appSurface.get());
     auto checkOverride = [&] {
         frame();
-        EXPECT_EQ(dark, bar->fill());
+        EXPECT_EQ(black, bar->fill());
         EXPECT_TRUE(bar->lightContents());
         EXPECT_TRUE(panel->backgroundBlurRect().isEmpty());
         EXPECT_TRUE(panel->backgroundBlurShape().isEmpty());
@@ -661,7 +661,7 @@ TEST_F(MenuBarViewTest, MaximizationTemporarilyReplacesTheEntireMaterialNotJustI
         ASSERT_GT(image.height(), 2);
         const int x = image.width() / 4;
         for (int y = 0; y < image.height(); ++y)
-            ASSERT_EQ(dark, image.pixel(x, y)) << y;
+            ASSERT_EQ(black, image.pixel(x, y)) << y;
     };
     for (bool gradient : {false, true}) {
         SCOPED_TRACE(gradient);
@@ -751,7 +751,7 @@ TEST_F(MenuBarViewTest, MaximizationStaysOnThePanelsOutputAndActiveDesk)
     model.setBackgroundTone("light");
     model.setBackgroundOpacity(60);
     const auto normal = ui::Color::rgb(0xf6f6f6).withAlpha(0.6);
-    const auto solid = ui::Color::rgb(0x1e1e1e);
+    const auto solid = ui::Color::rgb(0x000000);
     auto appSurface = compositor.createSurface();
     auto *app = mapApp(appSurface.get());
     app->setBounds({secondary.x() + 50, 50, 200, 100});
@@ -795,7 +795,7 @@ TEST_F(MenuBarViewTest, FullscreenStillHidesTheBarRatherThanForcingTheMaximizedT
     app->maximize();
     frame();
     ASSERT_EQ(wm::DockAutoHideState::Shown, edges.autoHideState(panel));
-    EXPECT_EQ(ui::Color::rgb(0x1e1e1e), bar->fill());
+    EXPECT_EQ(ui::Color::rgb(0x000000), bar->fill());
     app->setFullscreen(true);
     frame();
     EXPECT_EQ(wm::DockAutoHideState::Hidden, edges.autoHideState(panel));
@@ -803,7 +803,7 @@ TEST_F(MenuBarViewTest, FullscreenStillHidesTheBarRatherThanForcingTheMaximizedT
     app->setFullscreen(false);
     frame();
     EXPECT_EQ(wm::DockAutoHideState::Shown, edges.autoHideState(panel));
-    EXPECT_EQ(ui::Color::rgb(0x1e1e1e), bar->fill());
+    EXPECT_EQ(ui::Color::rgb(0x000000), bar->fill());
     app->restore();
     frame();
     EXPECT_EQ(ui::Color::rgb(0xf6f6f6), bar->fill());
