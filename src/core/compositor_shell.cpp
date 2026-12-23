@@ -982,6 +982,9 @@ bool CompositorShell::initWayland()
         return m_sessionController.allowsCapture();
     });
     m_seat.addObserver(this);
+    // A wl_surface cursor can change pixels without moving or changing shape.
+    m_clientCursorContainer->setChangeCallback([this] { onCursorChanged(); });
+    m_cursor.captureFrameChanged = [this] { onCursorChanged(); };
     m_sessionTeardown.setCaptureAbort([imageCapture] {
         imageCapture->failPending();
     });
@@ -1017,7 +1020,7 @@ bool CompositorShell::initWayland()
                                  painters.cursors();
                          };
                          painters.cursorBounds = [this] {
-                             return m_cursor.captureBounds().toEnclosingRect();
+                             return captureCursorBounds();
                          };
                          painters.composited = [this] {
                              using Composited = wayland::ImageCaptureManager::Composited;
@@ -1399,7 +1402,7 @@ bool CompositorShell::initDisplay()
         m_secureScene.finishTransition();
     };
     m_displayRuntime->capturePending = [this](const std::string &output) {
-        return m_globals->imageCapture()->hasPending(output);
+        return m_globals->imageCapture()->needsComposition(output);
     };
     m_displayRuntime->securelyPresented = [this](const std::string &name) {
         m_sessionController.notifyOutputPresented(name);
@@ -1531,6 +1534,8 @@ CompositorShell::~CompositorShell()
     m_inputManager.setGestureFilter(nullptr);
     m_gestureHandler.reset();
     m_deskPreferences.reset();
+    m_cursor.captureFrameChanged = {};
+    m_clientCursorContainer->setChangeCallback({});
     m_seat.shutdown();
 
     // Clients go first: their surfaces own GL textures that need the context.
@@ -1575,10 +1580,24 @@ CompositorShell::~CompositorShell()
     m_session.reset();
 }
 
+base::Rect CompositorShell::captureCursorBounds() const
+{
+    auto bounds = m_cursor.captureBounds().toEnclosingRect();
+    const auto include = [&](const auto &self, const scene::Node &node) -> void {
+        if (!node.isVisible())
+            return;
+        bounds = bounds.united(node.absolutePaintBounds());
+        for (const auto *child : node.children())
+            self(self, *child);
+    };
+    include(include, *m_clientCursorContainer);
+    return bounds;
+}
+
 void CompositorShell::onCursorChanged()
 {
     if (m_globals && m_globals->imageCapture())
-        m_globals->imageCapture()->cursorChanged();
+        m_globals->imageCapture()->cursorChanged(captureCursorBounds());
 }
 
 void CompositorShell::onCursorPositionChanged()

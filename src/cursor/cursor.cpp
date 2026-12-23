@@ -169,6 +169,8 @@ Cursor::Cursor(input::Seat &seat, scene::Node &container, int size)
             m_node->setPointerPosition(m_seat.cursorPosition());
             m_node->notifyChanged();
         }
+        if (captureFrameChanged)
+            captureFrameChanged();
     };
     onCursorChanged();
 }

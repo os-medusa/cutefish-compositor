@@ -39,6 +39,8 @@ struct ImageCaptureManager::State {
     Authorize bindable;
     std::function<bool()> captureAllowed;
     std::function<void()> repaint;
+    std::optional<base::Rect> cursorBounds;
+    uint64_t cursorRevision = 0;
     ToplevelSourceResolver toplevelSource;
     const render::Renderer *renderer = nullptr;
     bool active = true;
@@ -72,12 +74,40 @@ struct Session {
     Frame *frame = nullptr;
     bool cursors = false;
     bool stopped = false;
-    // A session's first frame is composed on demand; after that a capture
-    // waits for the next composition, so a static screen costs nothing.
+    // A session's first frame is composed on demand. Later window frames can
+    // wait for changes to their source independently of the display.
     bool delivered = false;
     // Its history starts empty, so the first frame reports everything.
     scene::DamageTracker tracker;
     base::Rect lastCursor;
+    uint64_t lastCursorRevision = 0;
+    struct WindowMapping {
+        base::Rect bounds;
+        double scale;
+        std::string output;
+        bool operator==(const WindowMapping &) const = default;
+    };
+    std::optional<WindowMapping> lastWindow;
+
+    WindowMapping windowMapping() const
+    {
+        return {source->bounds, source->scale, source->outputName};
+    }
+
+    bool paintsCursorChange(const std::optional<base::Rect> &bounds, uint64_t revision) const
+    {
+        if (!cursors || (revision == lastCursorRevision && (!bounds || *bounds == lastCursor)))
+            return false;
+        if (source->kind != compositor::CaptureSource::Kind::Window || !bounds)
+            return true;
+        return source->bounds.intersects(*bounds) || source->bounds.intersects(lastCursor);
+    }
+
+    bool windowChanged(const std::optional<base::Rect> &cursor, uint64_t revision) const
+    {
+        return lastWindow != windowMapping() || paintsCursorChange(cursor, revision)
+                || tracker.hasDamage(*source->node, source->bounds, source->scale);
+    }
 
     void constraints()
     {
@@ -129,6 +159,12 @@ struct Frame {
     bool captured = false;
     bool finished = false;
     uint64_t generation = 0;
+    // Damage history advances on drawing. If a copy fails, reset it so a
+    // retry cannot miss damage that the client has not received.
+    bool tracked = false;
+    std::optional<Session::WindowMapping> windowMapping;
+    base::Rect cursorBounds;
+    uint64_t cursorRevision = 0;
     uint32_t transform = 0;
     base::Size size;
     // Buffer-coordinate rectangles, sent before ready.
@@ -162,11 +198,30 @@ struct Frame {
         return false;
     }
 
+    bool canPaint() const
+    {
+        if (finished || generation || (internal && handle.expired()))
+            return false;
+        const auto &source = session->source;
+        return source && source->active
+                && (source->kind != compositor::CaptureSource::Kind::Window
+                    || !source->node || source->node->isVisible());
+    }
+
+    void forgetUndeliveredDamage()
+    {
+        if (!tracked)
+            return;
+        session->tracker = scene::DamageTracker();
+        session->lastWindow.reset();
+    }
+
     void fail(uint32_t reason)
     {
         if (finished)
             return;
         finished = true;
+        forgetUndeliveredDamage();
         pixels.reset();
         std::erase_if(session->state->pending, [this](const auto &frame) {
             return frame.get() == this;
@@ -233,7 +288,10 @@ void capture(wl_client *client, wl_resource *resource)
     }
     session->state->pending.push_back(
             *static_cast<std::shared_ptr<Frame> *>(wl_resource_get_user_data(resource)));
-    if (!session->delivered)
+    if ((!session->delivered
+         || (session->source->kind == compositor::CaptureSource::Kind::Window && !session->lastWindow))
+        && frame->canPaint()
+        && (!session->state->captureAllowed || session->state->captureAllowed()))
         session->state->repaint();
 }
 
@@ -265,6 +323,8 @@ void createFrame(wl_client *client, wl_resource *resource, uint32_t id)
                                        // Only a frame still pending changes what
                                        // the next composition has to do.
                                        const bool pending = frame->captured && !frame->finished;
+                                       if (pending)
+                                           frame->forgetUndeliveredDamage();
                                        frame->finished = true;
                                        frame->resource = nullptr;
                                        frame->session->frame = nullptr;
@@ -473,6 +533,9 @@ void deliver(State &state, const std::shared_ptr<Frame> &frame, uint64_t monoton
             frame->resource, seconds >> 32, uint32_t(seconds), monotonicNs % 1000000000);
     frame->finished = true;
     frame->session->delivered = true;
+    frame->session->lastWindow = std::move(frame->windowMapping);
+    frame->session->lastCursor = frame->cursorBounds;
+    frame->session->lastCursorRevision = frame->cursorRevision;
     std::erase(state.pending, frame);
     ext_image_copy_capture_frame_v1_send_ready(frame->resource);
     // A static fullscreen client needs another frame to resume scanout.
@@ -521,7 +584,8 @@ std::shared_ptr<void> ImageCaptureManager::capture(std::shared_ptr<compositor::C
         return handle;
     }
     m_state->pending.push_back(frame);
-    if (m_state->repaint)
+    if (m_state->repaint && frame->canPaint()
+        && (!m_state->captureAllowed || m_state->captureAllowed()))
         m_state->repaint();
     return handle;
 }
@@ -618,6 +682,44 @@ bool ImageCaptureManager::hasPending(const std::string &output) const
     });
 }
 
+bool ImageCaptureManager::needsComposition(const std::string &output) const
+{
+    if (m_state->captureAllowed && !m_state->captureAllowed())
+        return false;
+    return std::any_of(m_state->pending.begin(), m_state->pending.end(), [&](const auto &frame) {
+        if (!frame->canPaint() || frame->session->source->renderedOn() != output)
+            return false;
+        const Session &session = *frame->session;
+        return session.source->kind != compositor::CaptureSource::Kind::Window
+                || !session.source->node || frame->internal || frame->buffer.expired()
+                || session.windowChanged(m_state->cursorBounds, m_state->cursorRevision);
+    });
+}
+
+bool ImageCaptureManager::needsSurfaceFrames(const scene::Node &node) const
+{
+    if (m_state->captureAllowed && !m_state->captureAllowed())
+        return false;
+    for (const auto &weak : m_state->sessions) {
+        const auto session = weak.lock();
+        if (!session || session->stopped || !session->source || !session->source->active
+            || session->source->kind != compositor::CaptureSource::Kind::Window)
+            continue;
+        const auto *root = session->source->node;
+        if (!root || !root->isVisible())
+            continue;
+        auto *resource = session->resource ? session->resource
+                : (session->frame && !session->frame->finished ? session->frame->resource : nullptr);
+        if (!resource || !m_state->authorize(wl_resource_get_client(resource)))
+            continue;
+        for (auto *ancestor = &node; ancestor; ancestor = ancestor->parent()) {
+            if (ancestor == root)
+                return true;
+        }
+    }
+    return false;
+}
+
 void ImageCaptureManager::renderPending(render::Renderer &renderer,
                                         const std::function<void(bool)> &paint)
 {
@@ -637,7 +739,9 @@ void ImageCaptureManager::renderPending(render::Renderer &renderer, const Painte
     };
     Capture captures[2];
     const bool allowed = !state->captureAllowed || state->captureAllowed();
-    const base::Rect cursorBounds = painters.cursorBounds ? painters.cursorBounds() : base::Rect();
+    const auto cursorBounds = painters.cursorBounds ? std::optional(painters.cursorBounds())
+                                                     : state->cursorBounds;
+    const auto cursorRevision = state->cursorRevision;
     for (const auto &frame : pending) {
         if (frame->finished || frame->generation)
             continue;
@@ -704,20 +808,31 @@ void ImageCaptureManager::renderPending(render::Renderer &renderer, const Painte
             content = base::Rect(base::Point(), size);
         }
 
-        // Damage since this session's previous frame, tracked before the paint
-        // so the tracker's history is this composition's.
+        // Validating the supplied buffer above also handles destroyed buffers
+        // and changed constraints while a static window is waiting.
+        if (window && !frame->internal && !session->windowChanged(cursorBounds, cursorRevision))
+            continue;
+
+        // Damage since the last delivered frame. A failed or cancelled copy
+        // resets the tracking history so its successor will get full damage.
         base::Region logical;
         const scene::Node *root = window ? source->node : painters.root;
+        const bool mappingChanged = window && session->lastWindow != session->windowMapping();
         if (root)
             logical = session->tracker.update(*root, viewport, context.scale, context.transform);
         else
             logical = viewport;
-        if (session->cursors && cursorBounds != session->lastCursor) {
-            logical += cursorBounds;
+        frame->tracked = true;
+        if (window)
+            frame->windowMapping = session->windowMapping();
+        if (mappingChanged)
+            logical = viewport;
+        if (session->paintsCursorChange(cursorBounds, cursorRevision)) {
+            logical += cursorBounds.value_or(viewport);
             logical += session->lastCursor;
         }
-        if (session->cursors)
-            session->lastCursor = cursorBounds;
+        frame->cursorBounds = cursorBounds.value_or(base::Rect());
+        frame->cursorRevision = cursorRevision;
 
         const auto paint = [&] {
             if (window) {
@@ -831,12 +946,14 @@ void ImageCaptureManager::presented(uint64_t generation, uint64_t monotonicNs)
     }
 }
 
-void ImageCaptureManager::cursorChanged()
+void ImageCaptureManager::cursorChanged(std::optional<base::Rect> bounds)
 {
-    if (!m_state->repaint)
+    m_state->cursorBounds = bounds;
+    ++m_state->cursorRevision;
+    if (!m_state->repaint || (m_state->captureAllowed && !m_state->captureAllowed()))
         return;
     for (const auto &frame : m_state->pending) {
-        if (!frame->finished && !frame->generation && frame->session->cursors) {
+        if (frame->canPaint() && frame->session->paintsCursorChange(bounds, m_state->cursorRevision)) {
             m_state->repaint();
             return;
         }

@@ -73,6 +73,7 @@ protected:
     std::vector<std::unique_ptr<Handle>> handles;
     bool finished = false;
     bool allowed = true;
+    int repaints = 0;
 
     void SetUp() override
     {
@@ -92,7 +93,7 @@ protected:
                 [&](const wl_client *) {
                     return allowed;
                 },
-                [] { });
+                [this] { ++repaints; });
         toplevels = std::make_unique<wayland::ForeignToplevelList>(
                 server, &manager, &compositor, [&](const wl_client *) {
                     return allowed;
@@ -390,14 +391,16 @@ TEST_F(ForeignToplevelListTest, AnUnlistedWindowStillHasAShadowedSource)
     EXPECT_EQ(toplevels->shadowedSourceFor(app), nullptr);
 }
 
-TEST_F(ForeignToplevelListTest, AWindowSourceIsPaintedOnItsOwnAtItsScale)
+TEST_F(ForeignToplevelListTest, WindowCaptureWaitsForVisibleAndChangedSourceContent)
 {
     struct WindowRenderer : testsupport::FakeRenderer {
         render::OutputRenderContext seen;
+        int copies = 0;
         base::Size viewportSize() const override { return {1000, 800}; }
         ui::Bitmap captureImage(const render::OutputRenderContext &context, const base::Size &size,
                                 const std::function<void()> &paint) override
         {
+            ++copies;
             seen = context;
             paint();
             ui::Bitmap image(size, ui::Bitmap::Format::Argb32Premultiplied);
@@ -408,7 +411,7 @@ TEST_F(ForeignToplevelListTest, AWindowSourceIsPaintedOnItsOwnAtItsScale)
     windowRenderer.setOutputContext(
             {"eDP-1", kOutput, {2000, 1600}, 2, 0, 17, base::Rect(0, 0, 2000, 1600)});
 
-    makeWindow(base::Rect(100, 50, 300, 200));
+    auto *window = makeWindow(base::Rect(100, 50, 300, 200));
     ASSERT_TRUE(roundtrip());
     ASSERT_EQ(handles.size(), 1u);
     ASSERT_NE(toplevelSources, nullptr);
@@ -416,7 +419,8 @@ TEST_F(ForeignToplevelListTest, AWindowSourceIsPaintedOnItsOwnAtItsScale)
 
     auto *source = ext_foreign_toplevel_image_capture_source_manager_v1_create_source(
             toplevelSources, handles.front()->proxy);
-    auto *session = ext_image_copy_capture_manager_v1_create_session(copies, source, 0);
+    auto *session = ext_image_copy_capture_manager_v1_create_session(
+            copies, source, EXT_IMAGE_COPY_CAPTURE_MANAGER_V1_OPTIONS_PAINT_CURSORS);
     base::Size constraint;
     static const ext_image_copy_capture_session_v1_listener sessionListener = {
             [](void *data, ext_image_copy_capture_session_v1 *, uint32_t w, uint32_t h) {
@@ -439,7 +443,6 @@ TEST_F(ForeignToplevelListTest, AWindowSourceIsPaintedOnItsOwnAtItsScale)
     auto *pool = wl_shm_create_pool(shm, fd, size);
     auto *buffer = wl_shm_pool_create_buffer(pool, 0, 600, 400, 2400, WL_SHM_FORMAT_ARGB8888);
     wl_shm_pool_destroy(pool);
-    auto *frame = ext_image_copy_capture_session_v1_create_frame(session);
     struct Result {
         uint32_t transform = 99;
         int ready = 0;
@@ -457,15 +460,41 @@ TEST_F(ForeignToplevelListTest, AWindowSourceIsPaintedOnItsOwnAtItsScale)
             [](void *data, ext_image_copy_capture_frame_v1 *, uint32_t reason) {
                 static_cast<Result *>(data)->failed = int(reason);
             }};
-    ext_image_copy_capture_frame_v1_add_listener(frame, &frameListener, &result);
-    ext_image_copy_capture_frame_v1_attach_buffer(frame, buffer);
-    ext_image_copy_capture_frame_v1_capture(frame);
+    const auto nextFrame = [&] {
+        auto *frame = ext_image_copy_capture_session_v1_create_frame(session);
+        ext_image_copy_capture_frame_v1_add_listener(frame, &frameListener, &result);
+        ext_image_copy_capture_frame_v1_attach_buffer(frame, buffer);
+        ext_image_copy_capture_frame_v1_capture(frame);
+        return frame;
+    };
+    auto *frame = nextFrame();
     ASSERT_TRUE(roundtrip());
+    EXPECT_TRUE(capture->needsSurfaceFrames(*window->node()));
+    EXPECT_FALSE(capture->needsSurfaceFrames(*surfaceContainer));
+
     wayland::ImageCaptureManager::Painters painters;
     painters.scene = [](bool) {
         FAIL() << "a window source must not paint the whole scene";
     };
+    // Minimization preserves the pending request, but does not generate
+    // useless output composition or hold off direct scanout.
+    window->node()->setVisible(false);
+    EXPECT_TRUE(capture->hasPending("eDP-1"));
+    EXPECT_FALSE(capture->needsComposition("eDP-1"));
+    EXPECT_FALSE(capture->needsSurfaceFrames(*window->node()));
+    const auto baselineRepaints = repaints;
+    capture->cursorChanged(base::Rect(105, 55, 8, 8));
+    EXPECT_EQ(repaints, baselineRepaints);
     capture->renderPending(windowRenderer, painters);
+    capture->presented(17, 41);
+    ASSERT_TRUE(roundtrip());
+    EXPECT_EQ(result.ready, 0);
+    EXPECT_EQ(windowRenderer.copies, 0);
+
+    window->node()->setVisible(true);
+    EXPECT_TRUE(capture->needsComposition("eDP-1"));
+    capture->renderPending(windowRenderer, painters);
+    EXPECT_FALSE(capture->needsComposition("eDP-1")); // Already waiting for presentation.
     capture->presented(17, 1000000123);
     ASSERT_TRUE(roundtrip());
     EXPECT_EQ(result.failed, -1);
@@ -479,6 +508,65 @@ TEST_F(ForeignToplevelListTest, AWindowSourceIsPaintedOnItsOwnAtItsScale)
     EXPECT_EQ(bytes[0], 3);
     EXPECT_EQ(bytes[1], 2);
     EXPECT_EQ(bytes[2], 1);
+
+    ext_image_copy_capture_frame_v1_destroy(frame);
+    frame = nextFrame();
+    ASSERT_TRUE(roundtrip());
+    EXPECT_TRUE(capture->hasPending("eDP-1"));
+    EXPECT_TRUE(capture->needsSurfaceFrames(*window->node()));
+    EXPECT_FALSE(capture->needsComposition("eDP-1"));
+    // Output activity is independent of capture source damage.
+    surfaceContainer->notifyDamage(base::Rect(500, 500, 20, 20));
+    capture->renderPending(windowRenderer, painters);
+    capture->presented(17, 1000000456);
+    ASSERT_TRUE(roundtrip());
+    EXPECT_EQ(result.ready, 1);
+    EXPECT_EQ(windowRenderer.copies, 1);
+
+    // A changed cursor image counts even though the logical bounding box
+    // is identical. This also proves cursor changes work without scene damage.
+    capture->cursorChanged(base::Rect(105, 55, 8, 8));
+    EXPECT_TRUE(capture->needsComposition("eDP-1"));
+    capture->renderPending(windowRenderer, painters);
+    capture->presented(17, 1000000789);
+    ASSERT_TRUE(roundtrip());
+    EXPECT_EQ(result.ready, 2);
+    EXPECT_EQ(windowRenderer.copies, 2);
+
+    ext_image_copy_capture_frame_v1_destroy(frame);
+    frame = nextFrame();
+    ASSERT_TRUE(roundtrip());
+    // Leaving the capture area clears the old cursor. Moving outside it
+    // afterwards must not trigger another window copy.
+    capture->cursorChanged(base::Rect(600, 600, 8, 8));
+    EXPECT_TRUE(capture->needsComposition("eDP-1"));
+    capture->renderPending(windowRenderer, painters);
+    capture->presented(17, 1000000999);
+    ASSERT_TRUE(roundtrip());
+    ASSERT_EQ(result.ready, 3);
+    ext_image_copy_capture_frame_v1_destroy(frame);
+    frame = nextFrame();
+    ASSERT_TRUE(roundtrip());
+    capture->cursorChanged(base::Rect(610, 610, 8, 8));
+    EXPECT_FALSE(capture->needsComposition("eDP-1"));
+
+    window->node()->notifyDamage(base::Rect(1, 2, 3, 4));
+    EXPECT_TRUE(capture->needsComposition("eDP-1"));
+    capture->renderPending(windowRenderer, painters);
+    capture->discarded(17);
+    ASSERT_TRUE(roundtrip());
+    EXPECT_EQ(result.ready, 3);
+    EXPECT_EQ(result.failed, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_UNKNOWN);
+
+    // A failed copy must not consume the only change that enables a retry.
+    ext_image_copy_capture_frame_v1_destroy(frame);
+    frame = nextFrame();
+    ASSERT_TRUE(roundtrip());
+    EXPECT_TRUE(capture->needsComposition("eDP-1"));
+    capture->renderPending(windowRenderer, painters);
+    capture->presented(17, 1000001111);
+    ASSERT_TRUE(roundtrip());
+    EXPECT_EQ(result.ready, 4);
 
     ext_image_copy_capture_frame_v1_destroy(frame);
     wl_buffer_destroy(buffer);

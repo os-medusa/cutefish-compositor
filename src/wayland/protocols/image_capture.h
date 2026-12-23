@@ -7,6 +7,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 
 #include "base/geometry.h"
@@ -90,6 +91,10 @@ public:
     wl_global *toplevelSourceGlobal() const;
     wl_global *copyGlobal() const;
     bool hasPending(const std::string &output) const;
+    // Only work that can use a new composition blocks direct scanout.
+    bool needsComposition(const std::string &output) const;
+    // A window capture can sample a surface hidden behind another window.
+    bool needsSurfaceFrames(const scene::Node &node) const;
     void renderPending(render::Renderer &renderer, const Painters &painters);
     void renderPending(render::Renderer &renderer, const std::function<void(bool)> &paint);
 
@@ -99,7 +104,7 @@ public:
     void discarded(uint64_t generation);
 
     // A hardware cursor leaves the scene untouched, so a session that paints cursors needs a composition.
-    void cursorChanged();
+    void cursorChanged(std::optional<base::Rect> bounds = std::nullopt);
 
     struct State;
 

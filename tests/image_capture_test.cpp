@@ -709,6 +709,7 @@ TEST_F(ImageCaptureTest, ALockedSessionHoldsCaptureUntilUnlocked)
     EXPECT_EQ(failed, -1);
     EXPECT_EQ(ready, 0);
     EXPECT_TRUE(manager->hasPending(model.name));
+    EXPECT_FALSE(manager->needsComposition(model.name));
     manager->presented(17, 42);
     ASSERT_TRUE(roundtrip());
     EXPECT_EQ(ready, 0);
@@ -717,6 +718,7 @@ TEST_F(ImageCaptureTest, ALockedSessionHoldsCaptureUntilUnlocked)
     ASSERT_TRUE(sessionController.requestUnlock());
     sessionController.notifyFramePresented();
     ASSERT_TRUE(sessionController.allowsCapture());
+    EXPECT_TRUE(manager->needsComposition(model.name));
     manager->renderPending(renderer, [](bool) { });
     manager->presented(17, 42);
     ASSERT_TRUE(roundtrip());

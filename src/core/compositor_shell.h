@@ -335,6 +335,7 @@ private:
     std::unique_ptr<wayland::ExecutableSecurityDelegate> m_security;
 
     void onSurfaceFocused(compositor::Surface *, compositor::Surface *) override { }
+    base::Rect captureCursorBounds() const;
     void onCursorChanged() override;
     void onCursorPositionChanged() override;
     void onKeyboardModifierUpdated() override;

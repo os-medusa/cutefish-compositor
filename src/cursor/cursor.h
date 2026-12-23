@@ -37,6 +37,7 @@ public:
     const std::string &theme() const { return m_theme; }
     int size() const { return m_size; }
     std::function<void()> themeChanged;
+    std::function<void()> captureFrameChanged;
     void paintForCapture(render::Renderer &renderer) const;
 
     // In global logical coordinates; empty while the cursor is hidden.
