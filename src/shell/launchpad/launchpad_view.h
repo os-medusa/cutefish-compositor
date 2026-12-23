@@ -23,7 +23,6 @@ namespace cutefish::ui {
 class Label;
 class Menu;
 class ListView;
-class ComboBox;
 } // namespace cutefish::ui
 
 namespace cutefish::shell {
@@ -31,6 +30,9 @@ namespace cutefish::shell {
 class ApplicationBadges;
 class Launchpad;
 class LaunchpadCell;
+class CategoryRow;
+class EmptyFavorites;
+class LaunchpadCategoryPicker;
 struct LaunchpadCategory;
 class LaunchpadFolderView;
 class LaunchpadPageIndicator;
@@ -145,6 +147,7 @@ private:
     void updateBackdrop();
     void syncCategories();
     void updateCategorySelection();
+    void updateEmptyState();
     void selectCategory(const std::string &id);
     void retranslate();
     void retire(std::unique_ptr<ui::View> view);
@@ -158,7 +161,9 @@ private:
     LaunchpadMetrics m_metrics;
     bool m_shown = false;
 
-    ui::ComboBox *m_categoryPicker = nullptr;
+    CategoryRow *m_favoritesTab = nullptr;
+    EmptyFavorites *m_emptyFavorites = nullptr;
+    LaunchpadCategoryPicker *m_categoryPicker = nullptr;
     ui::ListView *m_categoriesList = nullptr;
     ui::Label *m_categoriesTitle = nullptr;
     ui::Label *m_gridTitle = nullptr;

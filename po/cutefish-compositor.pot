@@ -882,3 +882,23 @@ msgstr ""
 #: src/shell/launchpad/launchpad_search_field.cpp
 msgid "Search all applications"
 msgstr ""
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Favorites"
+msgstr ""
+
+#: src/shell/launchpad/launchpad_view.cpp
+msgid "No favorites yet"
+msgstr ""
+
+#: src/shell/launchpad/launchpad_view.cpp
+msgid "Right-click an app and choose “Add to Favorites”."
+msgstr ""
+
+#: src/shell/launchpad/launchpad_view.cpp
+msgid "Add to Favorites"
+msgstr ""
+
+#: src/shell/launchpad/launchpad_view.cpp
+msgid "Remove from Favorites"
+msgstr ""

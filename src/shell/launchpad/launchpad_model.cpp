@@ -67,6 +67,7 @@ LaunchpadModel::LaunchpadModel(Applications &applications, ApplicationLauncher &
     m_load = runOnFileThread([path = m_path] { return load(path); },
                              [this](Stored stored) {
                                  m_firstLoad = !stored.valid;
+                                 m_favoriteIds = std::move(stored.favoriteIds);
                                  if (stored.valid) {
                                      m_items = std::move(stored.items);
                                      const auto isNew = [&stored](const LaunchpadItem &item) {
@@ -95,6 +96,11 @@ LaunchpadModel::Stored LaunchpadModel::load(const std::string &path)
 {
     const base::Settings settings(path);
     Stored stored;
+    std::set<std::string> seenFavorites;
+    for (const auto &id : settings.stringListValue("Launchpad/favoriteIds")) {
+        if (!id.empty() && !LaunchpadItem::isFolderId(id) && seenFavorites.insert(id).second)
+            stored.favoriteIds.push_back(id);
+    }
     if (!settings.contains("Launchpad/order"))
         return stored;
 
@@ -143,11 +149,12 @@ void LaunchpadModel::save()
         folders.emplace_back(folderNumber(item.id), item.name, std::move(apps));
     }
 
-    fileThread().post([path = m_path, order, newAppIds, folders] {
+    fileThread().post([path = m_path, order, newAppIds, favoriteIds = m_favoriteIds, folders] {
         base::Settings settings(path);
         settings.remove("Launchpad");
         settings.setValue("Launchpad/order", order);
         settings.setValue("Launchpad/newAppIds", newAppIds);
+        settings.setValue("Launchpad/favoriteIds", favoriteIds);
         for (const auto &[number, name, apps] : folders) {
             settings.setValue("Launchpad/Folder" + number + "/name", name);
             settings.setValue("Launchpad/Folder" + number + "/apps", apps);
@@ -216,11 +223,32 @@ void LaunchpadModel::endReorder(bool keep)
 
 void LaunchpadModel::setCategory(const std::string &id)
 {
-    const std::string next = m_availableCategories.count(id) ? id : "All";
+    const std::string next = id == "Favorites" || m_availableCategories.count(id) ? id : "All";
     if (next == m_category)
         return;
     m_category = next;
     updateRows();
+}
+
+bool LaunchpadModel::isFavorite(const std::string &id) const
+{
+    return std::find(m_favoriteIds.begin(), m_favoriteIds.end(), id) != m_favoriteIds.end();
+}
+
+void LaunchpadModel::setFavorite(const std::string &id, bool favorite)
+{
+    if (!m_loaded || id.empty() || LaunchpadItem::isFolderId(id) || isFavorite(id) == favorite)
+        return;
+    if (favorite) {
+        if (!item(id))
+            return;
+        m_favoriteIds.push_back(id);
+    } else {
+        std::erase(m_favoriteIds, id);
+    }
+    if (m_category == "Favorites" && m_searchKey.empty())
+        updateRows();
+    delaySave();
 }
 
 void LaunchpadModel::search(const std::string &key)
@@ -239,6 +267,16 @@ void LaunchpadModel::updateRows()
         return;
     }
     std::vector<LaunchpadItem> results;
+    if (m_searchKey.empty() && m_category == "Favorites") {
+        for (const auto &id : m_favoriteIds) {
+            // Only the current, visible catalogue may supply a result. Keep
+            // the id in storage if an app is hidden or temporarily absent.
+            if (const auto *app = item(id))
+                results.push_back(*app);
+        }
+        m_rows.sync(results);
+        return;
+    }
     const auto match = [this, &results](const LaunchpadItem &item) {
         const bool include = m_searchKey.empty()
                 ? std::find(item.categories.begin(), item.categories.end(), m_category) != item.categories.end()
@@ -733,7 +771,7 @@ bool LaunchpadModel::reconcile()
             collect(item);
         }
     }
-    if (!m_availableCategories.count(m_category))
+    if (m_category != "Favorites" && !m_availableCategories.count(m_category))
         m_category = "All";
     catalogChanged();
     return true;

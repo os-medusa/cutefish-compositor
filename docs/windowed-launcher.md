@@ -6,6 +6,12 @@ the primary monitor’s work area, above a bottom dock or beside a side dock.
 Its maximum size is 800 × 500 logical pixels. It follows changes to the dock,
 output scale, resolution, and reserved desktop edges.
 
+- **Favorites** sits above the categories and starts empty. Right-click an
+  application in the grid, a folder, or search results and choose **Add to
+  Favorites**; **Remove from Favorites** undoes it. Apps are stored by desktop
+  ID in the order you add them, independently of pins in the dock. Unavailable
+  or hidden apps are not shown; reinstalling the same desktop ID restores its
+  place. The compact dropdown gives access to the same tab.
 - **All applications** is selected when the menu opens. Its grid keeps
   your saved order, folders, badges, and drag-and-drop.
 - The sidebar lists the nonempty [XDG application categories](https://specifications.freedesktop.org/menu/latest/category-registry.html)
@@ -15,9 +21,10 @@ output scale, resolution, and reserved desktop edges.
   Video share **Multimedia**; unrecognised or missing tags go to **Other**.
   There is no separate editable ordering in a filtered category.
 - On narrow screens a dropdown above the grid replaces the sidebar. The
-  category filters are the same in both layouts.
+  category filters are the same in both layouts. Navigation symbols use bundled
+  monochrome glyphs tinted by the current theme; app tiles keep their own icons.
 - Type to search across **all** apps, including in non-Latin layouts.
-  Clear the query to return to the previous category or choose a category to
+  Clear the query to return to the previous category or Favorites or choose a category to
   end the search. Arrow keys select a result and Enter launches it. Escape
   backs out of a folder or dismisses the launcher. Clicking or tapping
   outside dismisses it without activating the object underneath. Right-click

@@ -63,6 +63,8 @@ public:
     const std::string &category() const { return m_category; }
     const std::set<std::string> &availableCategories() const { return m_availableCategories; }
     void setCategory(const std::string &id);
+    bool isFavorite(const std::string &id) const;
+    void setFavorite(const std::string &id, bool favorite);
     bool isFiltered() const { return !m_searchKey.empty() || m_category != "All"; }
     void search(const std::string &key);
     // -1 for none, also for an application in a folder.
@@ -103,6 +105,7 @@ private:
         bool valid = false;
         std::vector<LaunchpadItem> items;
         std::vector<std::string> newAppIds;
+        std::vector<std::string> favoriteIds;
     };
     struct Absent {
         LaunchpadItem item;
@@ -133,6 +136,8 @@ private:
     std::vector<LaunchpadItem> m_items;
     std::vector<Absent> m_absent;
     SyncedList<LaunchpadItem> m_rows;
+    // In order of being added; unavailable apps are not displayed.
+    std::vector<std::string> m_favoriteIds;
     std::string m_searchKey;
     std::string m_category = "All";
     std::set<std::string> m_availableCategories {"All"};

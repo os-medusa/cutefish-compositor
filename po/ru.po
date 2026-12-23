@@ -885,3 +885,23 @@ msgstr "Прочее"
 #: src/shell/launchpad/launchpad_search_field.cpp
 msgid "Search all applications"
 msgstr "Поиск по всем приложениям"
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Favorites"
+msgstr "Избранное"
+
+#: src/shell/launchpad/launchpad_view.cpp
+msgid "No favorites yet"
+msgstr "В избранном пока ничего нет"
+
+#: src/shell/launchpad/launchpad_view.cpp
+msgid "Right-click an app and choose “Add to Favorites”."
+msgstr "Нажмите на приложение правой кнопкой и выберите «Добавить в избранное»."
+
+#: src/shell/launchpad/launchpad_view.cpp
+msgid "Add to Favorites"
+msgstr "Добавить в избранное"
+
+#: src/shell/launchpad/launchpad_view.cpp
+msgid "Remove from Favorites"
+msgstr "Убрать из избранного"

@@ -123,6 +123,8 @@ add_library(cutefish-shell-launchpad-view STATIC
     src/shell/launchpad/launchpad_search_field.cpp
     src/shell/launchpad/launchpad_search_field.h
     src/shell/launchpad/launchpad_tween.h
+    src/shell/launchpad/launchpad_navigation.cpp
+    src/shell/launchpad/launchpad_navigation.h
     src/shell/launchpad/launchpad_view.cpp
     src/shell/launchpad/launchpad_view.h
     src/shell/launchpad/launchpad_wallpaper.cpp

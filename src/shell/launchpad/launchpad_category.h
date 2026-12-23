@@ -15,26 +15,29 @@ namespace cutefish::shell {
 struct LaunchpadCategory {
     const char *id;
     const char *label;
-    const char *icon;
+    const char *glyph;
 };
+
+// A fixed tab, not a desktop-entry category.
+inline constexpr LaunchpadCategory kLaunchpadFavorites {"Favorites", i18n::trNoop("Favorites"), "launchpad-nav-Favorites"};
 
 // XDG menu-spec main categories. Audio and Video are presented together
 // with AudioVideo. Additional/vendor categories do not create new groups.
 inline constexpr LaunchpadCategory kLaunchpadCategories[] = {
-    {"All", i18n::trNoop("All applications"), "applications-all"},
-    {"AudioVideo", i18n::trNoop("Multimedia"), "applications-multimedia"},
-    {"Development", i18n::trNoop("Development"), "applications-development"},
-    {"Education", i18n::trNoop("Education"), "applications-education"},
-    {"Game", i18n::trNoop("Games"), "applications-games"},
-    {"Graphics", i18n::trNoop("Graphics"), "applications-graphics"},
-    {"Network", i18n::trNoop("Internet"), "internet-web-browser"},
-    {"Office", i18n::trNoop("Office"), "applications-office"},
-    {"Science", i18n::trNoop("Science"), "applications-science"},
-    {"HealthFitness", i18n::trNoop("Health and fitness"), "preferences-desktop-accessibility"},
-    {"Settings", i18n::trNoop("Settings"), "preferences-system"},
-    {"System", i18n::trNoop("System"), "utilities-system-monitor"},
-    {"Utility", i18n::trNoop("Utilities"), "applications-utilities"},
-    {"Other", i18n::trNoop("Other"), "applications-other"},
+    {"All", i18n::trNoop("All applications"), "launchpad-nav-All"},
+    {"AudioVideo", i18n::trNoop("Multimedia"), "launchpad-nav-AudioVideo"},
+    {"Development", i18n::trNoop("Development"), "launchpad-nav-Development"},
+    {"Education", i18n::trNoop("Education"), "launchpad-nav-Education"},
+    {"Game", i18n::trNoop("Games"), "launchpad-nav-Game"},
+    {"Graphics", i18n::trNoop("Graphics"), "launchpad-nav-Graphics"},
+    {"Network", i18n::trNoop("Internet"), "launchpad-nav-Network"},
+    {"Office", i18n::trNoop("Office"), "launchpad-nav-Office"},
+    {"Science", i18n::trNoop("Science"), "launchpad-nav-Science"},
+    {"HealthFitness", i18n::trNoop("Health and fitness"), "launchpad-nav-HealthFitness"},
+    {"Settings", i18n::trNoop("Settings"), "launchpad-nav-Settings"},
+    {"System", i18n::trNoop("System"), "launchpad-nav-System"},
+    {"Utility", i18n::trNoop("Utilities"), "launchpad-nav-Utility"},
+    {"Other", i18n::trNoop("Other"), "launchpad-nav-Other"},
 };
 
 inline std::vector<std::string> launchpadCategories(const std::vector<std::string> &tags)

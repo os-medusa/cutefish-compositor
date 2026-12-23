@@ -24,7 +24,7 @@
 #include "shell/launchpad/launchpad_wallpaper.h"
 #include "ui/application.h"
 #include "ui/button.h"
-#include "ui/combo_box.h"
+#include "shell/launchpad/launchpad_navigation.h"
 #include "ui/list_view.h"
 #include "ui/drag.h"
 #include "ui/icon.h"
@@ -53,7 +53,7 @@ public:
     CategoryRow()
     {
         setTracksHover(true);
-        m_icon = addChild<FileThemeIcon>(std::string(), 20);
+        m_icon = addChild<ui::Icon>(std::string(), 20);
         m_label = addChild<ui::Label>();
         m_label->setFontSize(13);
         m_label->setElide(ui::Label::Elide::Right);
@@ -61,7 +61,17 @@ public:
     void bind(const LaunchpadCategory &category, bool selected)
     {
         setName(std::string("launchpad-category:") + category.id);
-        m_icon->setIconName(category.icon);
+        m_icon->setIconName(category.glyph);
+        const auto &theme = ui::Theme::current();
+        if (selected) {
+            // Keep the selected ink distinct without relying on a saturated
+            // accent alone for contrast against the highlighted row.
+            auto mix = [](int a, int b) { return uint8_t((3*a + 2*b) / 5); };
+            m_icon->setColor(ui::Color {mix(theme.text.r, theme.highlight.r), mix(theme.text.g, theme.highlight.g),
+                                        mix(theme.text.b, theme.highlight.b), 255});
+        } else {
+            m_icon->setColor(std::nullopt);
+        }
         m_label->setText(tr(category.label));
         m_label->setWeight(selected ? 600 : 400);
         m_selected = selected;
@@ -96,9 +106,60 @@ protected:
     }
 private:
     bool m_selected = false;
-    FileThemeIcon *m_icon;
+    ui::Icon *m_icon;
     ui::Label *m_label;
 };
+
+class EmptyFavorites final : public ui::View
+{
+public:
+    EmptyFavorites()
+    {
+        setName("launchpad-favorites-empty");
+        m_star = addChild<ui::Icon>(kLaunchpadFavorites.glyph, 28);
+        m_star->setOpacity(0.6);
+        m_title = addChild<ui::Label>();
+        m_title->setWeight(600);
+        m_title->setFontSize(16);
+        m_hint = addChild<ui::Label>();
+        m_hint->setFontSize(13);
+        m_hint->setOpacity(0.78);
+        m_title->setWrap(true);
+        m_hint->setWrap(true);
+        m_title->setTextAlignment(ui::Label::TextAlignment::Center);
+        m_hint->setTextAlignment(ui::Label::TextAlignment::Center);
+        retranslate();
+    }
+
+    void retranslate()
+    {
+        m_title->setText(tr("No favorites yet"));
+        m_hint->setText(tr("Right-click an app and choose “Add to Favorites”."));
+        requestLayout();
+    }
+protected:
+    void layout() override
+    {
+        const auto r = localRect();
+        const double w = std::min(340.0, std::max(1.0, r.width - 16));
+        const double title = std::ceil(m_title->heightForWidth(w));
+        const double hint = std::ceil(m_hint->heightForWidth(w));
+        const bool star = r.height >= title + hint + 60;
+        const double h = (star ? 39 : 0) + title + 5 + hint;
+        const double x = std::round((r.width - w) / 2);
+        double y = std::max(0., std::round((r.height - h) / 2));
+        m_star->setVisible(star);
+        m_star->setGeometry({std::round((r.width - 28) / 2), y, 28, 28});
+        if (star)
+            y += 39;
+        m_title->setGeometry({x, y, w, title});
+        m_hint->setGeometry({x, y + title + 5, w, hint});
+    }
+private:
+    ui::Icon *m_star;
+    ui::Label *m_title, *m_hint;
+};
+
 static constexpr std::chrono::milliseconds kSlideDuration {300};
 static constexpr std::chrono::milliseconds kSettleDuration {270};
 static constexpr double kFlickThreshold = 10;
@@ -189,10 +250,29 @@ LaunchpadView::LaunchpadView(Launchpad &launchpad, LaunchpadWallpaper &wallpaper
     , m_preloadTimer(core::mainLoop())
 {
     setName("launchpad");
+    registerLaunchpadGlyphs();
     m_pagesView = addChild<Pages>(this);
     setClipsChildren(true);
     setChildClipRadius(LaunchpadMetrics::kPanelRadius);
     m_pagesView->setClipsChildren(true);
+    m_favoritesTab = addChild<CategoryRow>();
+    m_favoritesTab->onClicked = [this] { selectCategory("Favorites"); };
+    m_favoritesTab->onNavigate = [this](uint32_t key) {
+        if (key == ui::key::Down && !m_categories.empty()) {
+            selectCategory(m_categories.front()->id);
+            m_categoriesList->scrollToRow(0);
+            if (auto *row = m_categoriesList->itemForRow(0))
+                row->setFocus();
+            return true;
+        }
+        if (key == ui::key::Right) {
+            selectCategory("Favorites");
+            if (m_launchpad.applications().count())
+                setSelectedIndex(0);
+            return true;
+        }
+        return false;
+    };
     m_categoriesList = addChild<ui::ListView>();
     m_categoriesList->setName("launchpad-categories");
     m_categoriesList->setRowHeight(34);
@@ -207,7 +287,14 @@ LaunchpadView::LaunchpadView(Launchpad &launchpad, LaunchpadWallpaper &wallpaper
             const size_t last = m_categories.size() - 1;
             size_t next = row;
             switch (key) {
-            case ui::key::Up: next = row == 0 ? 0 : row - 1; break;
+            case ui::key::Up:
+                if (row == 0) {
+                    selectCategory("Favorites");
+                    m_favoritesTab->setFocus();
+                    return true;
+                }
+                next = row - 1;
+                break;
             case ui::key::Down: next = std::min(last, row + 1); break;
             case ui::key::Home: next = 0; break;
             case ui::key::End: next = last; break;
@@ -225,11 +312,13 @@ LaunchpadView::LaunchpadView(Launchpad &launchpad, LaunchpadWallpaper &wallpaper
             return true;
         };
     };
-    m_categoryPicker = addChild<ui::ComboBox>();
+    m_categoryPicker = addChild<LaunchpadCategoryPicker>();
     m_categoryPicker->setName("launchpad-category-picker");
     m_categoryPicker->onActivated = [this](int i) {
-        if (i >= 0 && size_t(i) < m_categories.size())
-            selectCategory(m_categories[size_t(i)]->id);
+        if (i == 0)
+            selectCategory("Favorites");
+        else if (i > 0 && size_t(i - 1) < m_categories.size())
+            selectCategory(m_categories[size_t(i - 1)]->id);
     };
     auto title = [this](const char *name, const std::string &text) {
         auto *label = addChild<ui::Label>(text);
@@ -242,6 +331,8 @@ LaunchpadView::LaunchpadView(Launchpad &launchpad, LaunchpadWallpaper &wallpaper
     m_categoriesTitle = title("launchpad-categories-title", tr("Categories"));
     m_gridTitle = title("launchpad-grid-title", tr("My apps"));
     m_search = addChild<LaunchpadSearchField>();
+    m_emptyFavorites = addChild<EmptyFavorites>();
+    m_emptyFavorites->setVisible(false);
     m_notFound = addChild<ui::Label>(tr("Not found"));
     m_notFound->setVisible(false);
     m_indicator = addChild<LaunchpadPageIndicator>();
@@ -305,6 +396,7 @@ LaunchpadView::LaunchpadView(Launchpad &launchpad, LaunchpadWallpaper &wallpaper
     m_subscriptions.push_back(model.modelReset.connect(changed));
     m_subscriptions.push_back(ui::Theme::changed().connect([this] {
         updateBackdrop();
+        updateCategorySelection();
         requestPaint();
     }));
     m_subscriptions.push_back(m_badges.changed.connect([this] {
@@ -343,6 +435,7 @@ void LaunchpadView::setShown(bool shown)
     // so anything deferred would play on the next show.
     if (m_menu)
         m_menu->close();
+    m_categoryPicker->closeMenu();
     stopSwipe();
     m_slide.finish();
     m_searchTimer.stop();
@@ -440,11 +533,17 @@ void LaunchpadView::layout()
     m_categoryPicker->setGeometry({header.x, header.y, pickerWidth, header.height});
     m_gridTitle->setVisible(!compact || isSearching());
     m_gridTitle->setGeometry(compact ? header.adjusted(pickerWidth + 8, 0, 0, 0) : header);
-    m_categoriesTitle->setVisible(side.width() > 0);
-    m_categoriesList->setVisible(side.width() > 0);
-    m_categoriesTitle->setGeometry({double(side.x() + 4), double(side.y()), double(std::max(0, side.width() - 4)),
-                              double(metrics.gridHeader.height())});
-    m_categoriesList->setGeometry(asViewRect(side.adjusted(0, metrics.gridHeader.height(), 0, 0)));
+    m_favoritesTab->setVisible(!compact);
+    m_categoriesTitle->setVisible(!compact);
+    m_categoriesList->setVisible(!compact);
+    constexpr int tabHeight = 35, separatorSpace = 13;
+    const int titleY = side.y() + tabHeight + separatorSpace;
+    const int listY = titleY + metrics.gridHeader.height();
+    m_favoritesTab->setGeometry({double(side.x()), double(side.y()), double(side.width()), tabHeight});
+    m_categoriesTitle->setGeometry({double(side.x() + 4), double(titleY), double(std::max(0, side.width() - 4)),
+                                    double(metrics.gridHeader.height())});
+    m_categoriesList->setGeometry(asViewRect(side.adjusted(0, listY - side.y(), 0, 0)));
+    m_emptyFavorites->setGeometry(asViewRect(metrics.gridArea));
 
     const base::Rect row = m_metrics.searchRow;
     m_search->setMetrics(m_metrics);
@@ -484,6 +583,9 @@ void LaunchpadView::paint(ui::Painter &painter)
     painter.strokeRoundedRect(r.adjusted(0.5, 0.5, -0.5, -0.5), radius, theme.text.withAlpha(0.14));
     if (m_metrics.sidebar.width() > 0) {
         const auto &side = m_metrics.sidebar;
+        const double separatorY = m_favoritesTab->geometry().bottom() + 6;
+        painter.fillRect({double(side.x() + 5), separatorY, double(std::max(0, side.width() - 10)), 1.},
+                         theme.text.withAlpha(0.13));
         painter.fillRect({double(side.right() + 7), double(side.y() + 6), 1., double(std::max(0, side.height() - 6))},
                          theme.text.withAlpha(0.13));
     }
@@ -501,6 +603,7 @@ void LaunchpadView::retranslate()
     if (m_menu)
         m_menu->close();
     m_categoriesTitle->setText(tr("Categories"));
+    m_emptyFavorites->retranslate();
     syncCategories();
     m_search->retranslate();
     m_notFound->setText(tr("Not found"));
@@ -510,17 +613,17 @@ void LaunchpadView::retranslate()
 void LaunchpadView::syncCategories()
 {
     const auto &available = m_launchpad.applications().availableCategories();
-    std::vector<std::string> names, icons;
+    std::vector<std::string> names {tr(kLaunchpadFavorites.label)};
+    std::vector<std::string> glyphs {kLaunchpadFavorites.glyph};
     m_categories.clear();
     for (const auto &group : kLaunchpadCategories) {
         if (!available.count(group.id))
             continue;
         m_categories.push_back(&group);
         names.push_back(tr(group.label));
-        icons.emplace_back(group.icon);
+        glyphs.emplace_back(group.glyph);
     }
-    m_categoryPicker->setItems(std::move(names));
-    m_categoryPicker->setItemIcons(std::move(icons));
+    m_categoryPicker->setItems(std::move(names), std::move(glyphs));
     m_categoriesList->setRowCount(m_categories.size());
     updateCategorySelection();
 }
@@ -529,16 +632,30 @@ void LaunchpadView::updateCategorySelection()
 {
     const auto &selected = m_launchpad.applications().category();
     const std::string displayId = isSearching() ? "All" : selected;
+    m_favoritesTab->bind(kLaunchpadFavorites, displayId == "Favorites");
+    if (displayId == "Favorites") {
+        m_categoryPicker->setCurrentIndex(0);
+        m_gridTitle->setText(tr(kLaunchpadFavorites.label));
+    }
     for (size_t i = 0; i < m_categories.size(); ++i) {
         const auto &group = *m_categories[i];
         if (displayId != group.id)
             continue;
-        m_categoryPicker->setCurrentIndex(int(i));
+        m_categoryPicker->setCurrentIndex(int(i) + 1);
         m_gridTitle->setText(isSearching() ? tr("Search results")
                                           : selected == "All" ? tr("My apps") : tr(group.label));
         break;
     }
     m_categoriesList->reload();
+    updateEmptyState();
+}
+
+void LaunchpadView::updateEmptyState()
+{
+    const auto &model = m_launchpad.applications();
+    const bool none = model.count() == 0;
+    m_emptyFavorites->setVisible(none && !isSearching() && model.category() == "Favorites");
+    m_notFound->setVisible(none && isSearching());
 }
 
 void LaunchpadView::selectCategory(const std::string &id)
@@ -652,7 +769,7 @@ void LaunchpadView::syncCells()
         setSelectedIndex(int(rows.size()) - 1);
     else
         updateSelection();
-    m_notFound->setVisible(isSearching() && rows.empty());
+    updateEmptyState();
     m_folder->sync();
     requestPaint();
 }
@@ -915,7 +1032,7 @@ void LaunchpadView::applySearch(const std::string &input)
         m_pageBeforeSearch = -1;
     }
     setSelectedIndex(!text.empty() && m_launchpad.applications().count() > 0 ? 0 : -1);
-    m_notFound->setVisible(!text.empty() && m_launchpad.applications().count() == 0);
+    updateEmptyState();
 }
 
 void LaunchpadView::flushSearch()
@@ -930,7 +1047,7 @@ void LaunchpadView::searchTextChanged()
 {
     updateCategorySelection();
     requestLayout();
-    m_notFound->setVisible(isSearching() && m_launchpad.applications().count() == 0);
+    updateEmptyState();
     if (!isSearching()) {
         m_searchTimer.stop();
         applySearch({});
@@ -1171,6 +1288,11 @@ void LaunchpadView::openMenu(std::string id, ui::PointF windowPosition, Launchpa
         const bool pinned = m_launchpad.isPinnedInDock(id);
         menu->setItemVisible(sendToDock, !pinned);
         menu->setItemVisible(removeFromDock, pinned);
+        menu->addSeparator();
+        const bool favorite = model.isFavorite(id);
+        const auto toggle = menu->addItem(favorite ? tr("Remove from Favorites") : tr("Add to Favorites"),
+                                          [&model, id, favorite] { model.setFavorite(id, !favorite); });
+        menu->setItemGlyph(toggle, kLaunchpadFavorites.glyph);
     }
     std::weak_ptr<bool> alive = m_alive;
     menu->onClosed = [this, alive, id] {

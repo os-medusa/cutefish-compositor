@@ -104,6 +104,54 @@ TEST_F(LaunchpadTest, SortsTheFirstListAndKeepsTheUsersOrderAfter)
     EXPECT_FALSE(model().rows()[3].newInstalled);
 }
 
+TEST_F(LaunchpadTest, FavoritesSurviveRestartAndKeepInsertionOrderWithoutDuplicates)
+{
+    start("[Launchpad]\norder=folder:1, mid\nFolder1/name=Collection\nFolder1/apps=alpha, zeta\n");
+    applications.scan();
+    ASSERT_TRUE(test::runUntil([&] { return model().count() == 2; }));
+    model().setFavorite("mid", true);
+    model().setFavorite("zeta", true); // It stays inside its ordinary folder.
+    model().setFavorite("alpha", true);
+    model().setFavorite("zeta", true);
+    model().setFavorite("folder:1", true);
+    EXPECT_FALSE(model().isFavorite("folder:1"));
+    EXPECT_EQ("folder:1", model().folderOf("zeta"));
+    model().setCategory("Favorites");
+    EXPECT_EQ(ids(), (std::vector<std::string>{"mid", "zeta", "alpha"}));
+    model().setFavorite("zeta", false);
+    model().setFavorite("zeta", true);
+    EXPECT_EQ(ids(), (std::vector<std::string>{"mid", "alpha", "zeta"}));
+    launchpad.reset(); // Normal shutdown must flush even before the deferred save timer.
+    start();
+    ASSERT_TRUE(test::runUntil([&] { return model().count() == 2; }));
+    EXPECT_EQ((std::vector<std::string>{"mid", "alpha", "zeta"}),
+              base::Settings(directory.filePath("shell.conf")).stringListValue("Launchpad/favoriteIds"));
+    EXPECT_EQ("All", model().category());
+    EXPECT_EQ("folder:1", model().folderOf("zeta"));
+    model().setCategory("Favorites");
+    EXPECT_EQ(ids(), (std::vector<std::string>{"mid", "alpha", "zeta"}));
+}
+
+TEST_F(LaunchpadTest, HiddenOrUninstalledFavoritesNeverTurnIntoGhostTiles)
+{
+    start("[Launchpad]\norder=zeta, alpha, mid\nfavoriteIds=zeta, alpha, zeta, mid, already-gone\n");
+    applications.addSimple("zeta", "Private Helper", "", "NoDisplay=true\n");
+    applications.scan();
+    ASSERT_TRUE(test::runUntil([&] { return model().count() == 2; }));
+    model().setCategory("Favorites");
+    EXPECT_EQ(ids(), (std::vector<std::string>{"alpha", "mid"}));
+    model().search("Private Helper");
+    EXPECT_TRUE(ids().empty());
+    model().search({});
+    applications.remove("alpha");
+    applications.scan();
+    EXPECT_EQ(ids(), (std::vector<std::string>{"mid"}));
+    applications.addSimple("zeta", "Zeta Restored");
+    applications.addSimple("alpha", "Alpha Restored");
+    applications.scan();
+    EXPECT_EQ(ids(), (std::vector<std::string>{"zeta", "alpha", "mid"}));
+}
+
 TEST_F(LaunchpadTest, ReadsTheStoredOrder)
 {
     start("[Launchpad]\norder=zeta, gone, mid\nnewAppIds=mid\n");

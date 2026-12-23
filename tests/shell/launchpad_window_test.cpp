@@ -34,6 +34,7 @@
 #include "shell/launchpad/launchpad_folder_view.h"
 #include "shell/launchpad/launchpad_metrics.h"
 #include "shell/launchpad/launchpad_model.h"
+#include "shell/launchpad/launchpad_navigation.h"
 #include "shell/launchpad/launchpad_search_field.h"
 #include "shell/launchpad/launchpad_view.h"
 #include "shell/launchpad/launchpad_wallpaper.h"
@@ -43,10 +44,11 @@
 #include "shell/shell_window.h"
 #include "shell_test_util.h"
 #include "temporary_directory.h"
+#include "ui/application.h"
 #include "ui/bitmap.h"
+#include "ui/icon.h"
 #include "ui/image.h"
 #include "ui/embedded_window.h"
-#include "ui/combo_box.h"
 #include "ui/menu.h"
 #include "ui/list_view.h"
 #include "ui/test_driver.h"
@@ -126,7 +128,7 @@ protected:
     // `count` is how many icons the grid shows once it has loaded.
     void open(int count = 31, shell::Dock *dock = nullptr)
     {
-        auto launchpad = std::make_unique<shell::Launchpad>(nullptr, shell->tasks(), shell->launcher(), nullptr,
+        auto launchpad = std::make_unique<shell::Launchpad>(nullptr, shell->tasks(), shell->launcher(), dock,
                                                             directory.filePath("shell.conf"));
         wallpaper = shell->addComponent(std::make_unique<shell::Wallpaper>(shell.get(), directory.filePath("cache")));
         shell::Wallpaper::Background background;
@@ -367,14 +369,45 @@ TEST_F(LaunchpadWindowTest, ResizingToANarrowOutputKeepsTheMenuAndSearchOnscreen
     EXPECT_TRUE(base::Rect(launchpadWindow->window()->geometry().size()).contains(m.searchRow));
     ui::TestDriver driver(*launchpadWindow->window()->window(), [](const std::string &error) { ADD_FAILURE() << error; });
     EXPECT_FALSE(driver.shows("launchpad-categories"));
-    auto *picker = driver.find<ui::ComboBox>("launchpad-category-picker");
+    auto *picker = driver.find<shell::LaunchpadCategoryPicker>("launchpad-category-picker");
     ASSERT_NE(picker, nullptr);
     ASSERT_TRUE(picker->isVisible());
-    ASSERT_EQ(2u, picker->items().size()); // All and Other for this unclassified catalog.
+    ASSERT_EQ(3u, picker->items().size()); // Favorites, All, Other, even with an empty Favorites list.
+    EXPECT_EQ(1, picker->currentIndex());
     EXPECT_EQ("All", model().category());
     ASSERT_TRUE(driver.click("launchpad-category-picker"));
     ASSERT_TRUE(picker->isMenuOpen());
-    ASSERT_TRUE(driver.choosePopupItem(picker->items()[1]));
+    // The closed picker and its native popup use the same registered symbols
+    // rather than depending on whichever application icon pack is installed.
+    auto glyphs = [](ui::View *root) {
+        std::vector<std::string> names;
+        auto visit = [&](auto &&self, ui::View *v) -> void {
+            if (auto *icon = dynamic_cast<ui::Icon *>(v); icon && icon->iconName().starts_with("launchpad-nav-"))
+                names.push_back(icon->iconName());
+            for (const auto &child : v->children()) self(self, child.get());
+        };
+        visit(visit, root);
+        return names;
+    };
+    EXPECT_EQ(glyphs(picker), (std::vector<std::string>{"launchpad-nav-All"}));
+    ui::Window *popup = nullptr;
+    for (auto *w : ui::Application::instance()->windows())
+        if (w->parentWindow() == &driver.window() && !w->isHidden()) popup = w;
+    ASSERT_NE(popup, nullptr);
+    EXPECT_EQ(glyphs(popup->contentView()), (std::vector<std::string>{
+        "launchpad-nav-Favorites", "launchpad-nav-All", "launchpad-nav-Other"}));
+    ASSERT_TRUE(driver.choosePopupItem(picker->items().front()));
+    EXPECT_EQ("Favorites", model().category());
+    EXPECT_EQ(0, model().count());
+    EXPECT_TRUE(driver.shows("launchpad-favorites-empty"));
+    key(KEY_T);
+    ASSERT_TRUE(test::runUntil([&] { return model().count() == 1 && model().rows().front().id == "terminal"; }));
+    EXPECT_FALSE(driver.shows("launchpad-favorites-empty"));
+    view()->searchField()->setText({});
+    EXPECT_EQ(0, model().count());
+    EXPECT_TRUE(driver.shows("launchpad-favorites-empty"));
+    ASSERT_TRUE(driver.click("launchpad-category-picker"));
+    ASSERT_TRUE(driver.choosePopupItem(picker->items().back()));
     EXPECT_EQ("Other", model().category());
     key(KEY_T);
     ASSERT_TRUE(test::runUntil([this] { return model().count() == 1; }));
@@ -508,6 +541,144 @@ TEST_F(LaunchpadWindowTest, RemovingTheFinalAppFromACategoryRestoresAllAndRefres
     EXPECT_EQ("app00", model().rows().front().id);
 }
 
+TEST_F(LaunchpadWindowTest, FavoritesAreASeparateTabAndTheContextMenuDoesNotChangeDockPins)
+{
+    struct DockHost : shell::Component { std::unique_ptr<shell::Dock> dock; };
+    auto *host = shell->addComponent(std::make_unique<DockHost>());
+    host->dock = std::make_unique<shell::Dock>(nullptr, shell->tasks(), shell->launcher(), directory.filePath("shell.conf"));
+    auto *dock = host->dock.get();
+    ASSERT_TRUE(test::runUntil([&] { return dock->applications().isLoaded(); }));
+    open(31, dock);
+    launchpad().show();
+    frame();
+    ui::TestDriver driver(*launchpadWindow->window()->window(), [](const std::string &error) { ADD_FAILURE() << error; });
+    auto clickNamed = [&](const char *name) {
+        const auto r = driver.frame(name);
+        click(r.x + r.width / 2, r.y + r.height / 2);
+        frame();
+    };
+    constexpr auto tab = "launchpad-category:Favorites";
+    ASSERT_TRUE(driver.shows(tab));
+    EXPECT_LE(driver.frame(tab).bottom(), driver.frame("launchpad-categories-title").y);
+    EXPECT_LE(driver.frame("launchpad-categories-title").bottom(), driver.frame("launchpad-category:All").y);
+    clickNamed(tab);
+    EXPECT_TRUE(driver.shows("launchpad-favorites-empty"));
+    EXPECT_TRUE(model().rows().empty());
+    clickNamed("launchpad-category:All");
+    auto choose = [&](int index, const char *action) {
+        frame();
+        driver.layout(); // Filtering may just have created an as-yet unlaid-out cell.
+        const auto icon = iconCentre(index);
+        click(icon.x, icon.y, BTN_RIGHT);
+        frame();
+        if (!view()->isMenuOpen()) {
+            ADD_FAILURE() << "No context menu for " << action;
+            return false;
+        }
+        return driver.choosePopupItem(gettext(action));
+    };
+    EXPECT_FALSE(launchpad().isPinnedInDock("app00"));
+    ASSERT_TRUE(choose(0, "Add to Favorites"));
+    EXPECT_TRUE(model().isFavorite("app00"));
+    EXPECT_FALSE(launchpad().isPinnedInDock("app00"));
+    ASSERT_TRUE(choose(0, "Send to Dock"));
+    ASSERT_TRUE(launchpad().isPinnedInDock("app00"));
+
+    clickNamed(tab);
+    ASSERT_EQ(1, model().count());
+    EXPECT_EQ("app00", model().rows()[0].id);
+    EXPECT_FALSE(driver.shows("launchpad-favorites-empty"));
+    view()->searchField()->setText("Terminal");
+    ASSERT_TRUE(test::runUntil([&] { return model().count() == 1 && model().rows()[0].id == "terminal"; }));
+    view()->searchField()->setText({});
+    ASSERT_EQ(1, model().count());
+    EXPECT_EQ("app00", model().rows()[0].id);
+    ASSERT_TRUE(choose(0, "Remove from Favorites"));
+    EXPECT_FALSE(model().isFavorite("app00"));
+    EXPECT_TRUE(launchpad().isPinnedInDock("app00"));
+    EXPECT_EQ("Favorites", model().category());
+    EXPECT_TRUE(model().rows().empty());
+    EXPECT_TRUE(driver.shows("launchpad-favorites-empty"));
+    // No stale selection can launch an invisible tile.
+    key(KEY_RIGHT);
+    key(KEY_ENTER);
+    EXPECT_TRUE(launchpad().isShown());
+    for (int i = 0; i < 10 && !driver.hasFocus(tab); ++i) key(KEY_TAB);
+    ASSERT_TRUE(driver.hasFocus(tab));
+    key(KEY_ENTER);
+    EXPECT_EQ("Favorites", model().category());
+}
+
+TEST_F(LaunchpadWindowTest, SidebarUsesContrastingSymbolicIconsWithNoIconTheme)
+{
+    directory.write("test-icon.svg",
+        "<svg xmlns='http://www.w3.org/2000/svg' width='48' height='48'>"
+        "<rect width='24' height='48' fill='#e63039'/><rect x='24' width='24' height='48' fill='#2675ee'/></svg>");
+    applications->addSimple("app00", "App app00", directory.filePath("test-icon.svg"), "Categories=Graphics;Network;");
+    applications->scan();
+    open();
+    launchpad().show();
+    frames(std::chrono::milliseconds(160));
+    ui::TestDriver driver(*launchpadWindow->window()->window(), [](const std::string &error) { ADD_FAILURE() << error; });
+    const auto original = ui::Theme::current();
+    struct Restore { ui::Theme theme; ~Restore() { ui::Theme::setCurrent(theme); } } restore{original};
+    for (const bool dark : {false, true}) {
+        SCOPED_TRACE(dark);
+        auto theme = dark ? ui::Theme::dark() : ui::Theme::light();
+        theme.iconTheme = "nonexistent-cutefish-test-theme";
+        ui::Theme::setCurrent(theme);
+        frames(std::chrono::milliseconds(160));
+        const auto image = launchpadWindow->window()->window()->grab();
+        for (const auto *id : {"Favorites", "All", "Graphics", "Network"}) {
+            SCOPED_TRACE(id);
+            const auto row = driver.frame(std::string("launchpad-category:") + id);
+            ASSERT_GT(row.height, 20);
+            const int mid = int(row.y + row.height / 2);
+            const auto bg = image.pixel(int(row.x + 33), mid);
+            int noticeable = 0;
+            // Symbols have a single ink (possibly accented for the selected
+            // row). Blended edges can have any opacity, not different hues.
+            int peakDistance = 0;
+            ui::Color ink = bg;
+            for (int y = mid - 10; y <= mid + 10; ++y)
+                for (int x = int(row.x) + 8; x <= int(row.x) + 30; ++x) {
+                    const auto p = image.pixel(x, y);
+                    const int distance = std::abs(int(p.r) - bg.r) + std::abs(int(p.g) - bg.g) + std::abs(int(p.b) - bg.b);
+                    if (distance > 100) ++noticeable;
+                    if (distance > peakDistance) { peakDistance = distance; ink = p; }
+                }
+            EXPECT_GE(noticeable, 10); // Not a missing/empty fallback.
+            const auto luminance = [](ui::Color c) {
+                auto linear = [a = std::max(1, int(c.a))](uint8_t v) {
+                    const double s = std::clamp(double(v) / a, 0.0, 1.0); // Window::grab stores premultiplied pixels.
+                    return s <= 0.04045 ? s / 12.92 : std::pow((s + 0.055) / 1.055, 2.4);
+                };
+                return 0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b);
+            };
+            const double back = luminance(bg), front = luminance(ink);
+            EXPECT_GE((std::max(back, front) + 0.05) / (std::min(back, front) + 0.05), 3.0);
+            const double dr = int(ink.r) - bg.r, dg = int(ink.g) - bg.g, db = int(ink.b) - bg.b;
+            const double norm = dr * dr + dg * dg + db * db;
+            if (!norm) continue;
+            double error = 0;
+            for (int y = mid - 10; y <= mid + 10; ++y)
+                for (int x = int(row.x) + 8; x <= int(row.x) + 30; ++x) {
+                    const auto p = image.pixel(x, y);
+                    const double r = int(p.r) - bg.r, g = int(p.g) - bg.g, b = int(p.b) - bg.b;
+                    const double alpha = (r * dr + g * dg + b * db) / norm;
+                    error = std::max({error, std::abs(r - dr * alpha), std::abs(g - dg * alpha), std::abs(b - db * alpha)});
+                }
+            EXPECT_LT(error, 14.0); // Rounding and color interpolation are allowed.
+        }
+        // An application provides its own icon: the UI must not recolor it.
+        const auto position = iconCentre(0);
+        auto left = image.pixel(int(position.x - 6), int(position.y));
+        auto right = image.pixel(int(position.x + 6), int(position.y));
+        EXPECT_GT(left.r, left.b + 80);
+        EXPECT_GT(right.b, right.r + 80);
+    }
+}
+
 TEST_F(LaunchpadWindowTest, DrawsTheWindowedLauncherWithASampleCatalog)
 {
     // A reproducible preview containing no data from the user's application list.
@@ -572,10 +743,15 @@ TEST_F(LaunchpadWindowTest, DrawsTheWindowedLauncherWithASampleCatalog)
         return launchpadWindow->window()->window()->grab();
     };
     const auto previous = ui::Theme::current();
-    const ui::Image light = grab(ui::Theme::light());
     ui::TestDriver driver(*launchpadWindow->window()->window(), [](const std::string &error) { ADD_FAILURE() << error; });
-    EXPECT_TRUE(driver.click("launchpad-category:System"));
-    EXPECT_EQ(3, model().count()); // The screenshot demonstrates selecting a category, not just its labels.
+    for (auto id : {"browser", "files", "terminal", "music"})
+        model().setFavorite(id, true);
+    ASSERT_TRUE(driver.click("launchpad-category:Favorites"));
+    ASSERT_EQ(4, model().count());
+    const ui::Image light = grab(ui::Theme::light()); // A real, populated Favorites tab.
+    for (auto id : {"browser", "files", "terminal", "music"})
+        model().setFavorite(id, false);
+    EXPECT_TRUE(driver.shows("launchpad-favorites-empty"));
     const ui::Image dark = grab(ui::Theme::dark());
     ui::Theme::setCurrent(previous);
     ASSERT_FALSE(light.isNull());

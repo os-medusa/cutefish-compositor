@@ -37,7 +37,7 @@ LaunchpadMetrics LaunchpadMetrics::compute(const base::Size &surface)
     m.searchFieldWidth = cw;
     m.searchFieldHeight = std::min(38, ch / 5);
     m.searchRow = {left, m.content.bottom() - m.searchFieldHeight, cw, m.searchFieldHeight};
-    const int sidebar = cw >= 624 ? std::clamp(cw / 4, 155, 190) : 0;
+    const int sidebar = cw >= 624 && ch >= 200 ? std::clamp(cw / 4, 155, 190) : 0;
     const int inset = sidebar ? sidebar + 16 : 0;
     m.sidebar = {left, top, sidebar, std::max(0, m.searchRow.y() - top - 12)};
     m.gridHeader = {left + inset, top, cw - inset, header};
