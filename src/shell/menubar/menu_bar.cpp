@@ -35,6 +35,17 @@ static constexpr const char *kClockSecondsKey = "MenuBar/ShowClockSeconds";
 
 namespace {
 
+// Accept old clients during a rolling update. Only the canonical "system"
+// spelling is ever stored by a new compositor.
+std::optional<std::string> canonicalTone(const std::string &value)
+{
+    if (value == "wallpaper" || value == "auto")
+        return "system";
+    if (value == "system" || value == "light" || value == "dark")
+        return value;
+    return std::nullopt;
+}
+
 struct LoadedSettings
 {
     std::array<bool, std::size(kControlDefaults)> shown {};
@@ -80,15 +91,21 @@ MenuBar::MenuBar(dbus::Connection *sessionBus, dbus::Connection *systemBus, Task
 
     m_controlsLoad = runOnFileThread(
             [path = m_settingsPath] {
-                const base::Settings settings(path);
+                base::Settings settings(path);
                 LoadedSettings loaded;
                 for (int i = 0; i < kControlCount; ++i)
                     loaded.shown[i] = settings.boolValue(kControlKeys[i], kControlDefaults[i]);
                 loaded.background = settings.boolValue(kBackgroundKey, false);
                 loaded.gradient = settings.boolValue(kGradientKey, false);
-                loaded.tone = settings.stringValue(kToneKey, "wallpaper");
-                if (loaded.tone != "light" && loaded.tone != "dark")
-                    loaded.tone = "wallpaper";
+                const std::string storedTone = settings.stringValue(kToneKey, "system");
+                const auto tone = canonicalTone(storedTone);
+                loaded.tone = tone.value_or("system");
+                if (tone && *tone != storedTone) {
+                    // Run the one-time migration on the same file thread used
+                    // by setters so a later explicit choice always wins.
+                    settings.setValue(kToneKey, *tone);
+                    settings.sync();
+                }
                 loaded.opacity = int(std::clamp<int64_t>(settings.intValue(kOpacityKey, kDefaultBackgroundOpacity),
                                                          kMinBackgroundOpacity, kMaxBackgroundOpacity));
                 loaded.clockDate = settings.boolValue(kClockDateKey, true);
@@ -243,11 +260,12 @@ void MenuBar::setBackgroundGradient(bool enabled)
 
 void MenuBar::setBackgroundTone(const std::string &tone)
 {
-    if ((tone != "wallpaper" && tone != "light" && tone != "dark") || (m_toneKnown && tone == m_backgroundTone))
+    const auto normalized = canonicalTone(tone);
+    if (!normalized || (m_toneKnown && *normalized == m_backgroundTone))
         return;
     m_toneKnown = true;
-    m_backgroundTone = tone;
-    writeSettings(m_settingsPath, [tone](base::Settings &settings) { settings.setValue(kToneKey, tone); });
+    m_backgroundTone = *normalized;
+    writeSettings(m_settingsPath, [value = *normalized](base::Settings &settings) { settings.setValue(kToneKey, value); });
     backgroundChanged();
 }
 

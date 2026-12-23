@@ -16,6 +16,8 @@
 #include "compositor/menu_model.h"
 #include "compositor/surface.h"
 #include "dbus_test_client.h"
+#include "decoration/decoration_theme.h"
+#include "display/display_manager.h"
 #include "fake_renderer.h"
 #include "input/input_manager.h"
 #include "input/keyboard_settings.h"
@@ -24,9 +26,11 @@
 #include "scene/node.h"
 #include "scene/scene.h"
 #include "render/renderer.h"
+#include "shell/common/file_thread.h"
 #include "shell/shell.h"
 #include "shell/shell_data.h"
 #include "shell/shell_window.h"
+#include "shell/window_renderer.h"
 #include "shell/menubar/bar_item.h"
 #include "shell/menubar/battery.h"
 #include "shell/menubar/menu_popup.h"
@@ -46,6 +50,8 @@
 #include "ui/embedded_window.h"
 #include "ui/menu.h"
 #include "ui/theme.h"
+#include "wm/desks/desks_controller.h"
+#include "wm/dock_layout_manager.h"
 #include "wm/status_items.h"
 #include "ui/image.h"
 #include "wm/window.h"
@@ -118,6 +124,12 @@ private:
     bool m_isOpen = false;
 };
 
+struct RestoreTheme
+{
+    ui::Theme previous = ui::Theme::current();
+    ~RestoreTheme() { ui::Theme::setCurrent(previous); }
+};
+
 class MenuBarViewTest : public testing::Test
 {
 protected:
@@ -130,6 +142,7 @@ protected:
     wm::WindowManager manager {&compositor, &seat};
     test::TemporaryDirectory directory;
     input::KeyboardSettings keyboard {directory.filePath("compositor.conf")};
+    decoration::Theme desktopTheme;
     std::unique_ptr<shell::Shell> shell;
     shell::MenuBarWindow *bar = nullptr;
     int time = 1000;
@@ -143,6 +156,7 @@ protected:
         input.setEventSink(&manager);
         shell::ShellEnvironment environment {&compositor, &manager, &seat};
         environment.servicesSettings = directory.filePath("services.conf");
+        environment.theme = &desktopTheme;
         shell = std::make_unique<shell::Shell>(environment);
         auto apps = std::make_unique<test::FakeApplications>();
         apps->scan();
@@ -162,6 +176,16 @@ protected:
     }
 
     void frame() { compositor.updateTextures(renderer); }
+
+    wm::Window *mapApp(compositor::Surface *surface)
+    {
+        auto pool = testsupport::makePool(200 * 100 * 4);
+        surface->attach(pool->createBuffer({200, 100}, 0, 200 * 4, render::PixelFormat::Bgrx8888, nullptr), {});
+        surface->damage({0, 0, 200, 100});
+        surface->commit();
+        frame();
+        return manager.createWindow(surface, {.requestedSize = {200, 100}, .applicationId = "test-app"});
+    }
 
     void move(double x, double y)
     {
@@ -531,51 +555,258 @@ TEST_F(MenuBarViewTest, ThePictureBehindTheBarPicksItsColours)
     bar->backdrop().setUnavailable();
 }
 
-TEST_F(MenuBarViewTest, ItsBackgroundTakesTheWallpapersMeanColour)
+TEST_F(MenuBarViewTest, ASystemTintReactsToTheThemeWithoutFollowingWallpaper)
 {
+    RestoreTheme restore;
+    const auto light = ui::Color::rgb(0xF6F6F6), dark = ui::Color::rgb(0x1E1E1E);
+    auto &model = bar->menuBar();
+    EXPECT_EQ("system", model.backgroundTone());
     EXPECT_EQ((ui::Color {0, 0, 0, 0}), bar->fill());
     compositor::Surface *surface = bar->window()->surface();
     EXPECT_TRUE(surface->backgroundBlurRect().isEmpty());
-    bar->menuBar().setBackgroundShown(true);
+    desktopTheme.setDarkMode(false);
+    model.setBackgroundShown(true);
+    model.setBackgroundOpacity(100);
     EXPECT_EQ(base::Rect(0, 0, bar->window()->geometry().width(), shell::MenuBarWindow::kHeight),
               surface->backgroundBlurRect());
-    bar->backdrop().setColor(ui::Color::rgb(0x9CC8E2));
-    EXPECT_EQ(ui::Color::rgb(0x9CC8E2).withAlpha(0.6), bar->fill());
+    auto settle = [&] {
+        return test::runUntil([&] {
+            frame();
+            return !shell->renderer()->isScheduled(bar->window());
+        });
+    };
+    auto switchTheme = [&](bool toDark, const ui::Color &expected) {
+        ASSERT_TRUE(settle());
+        ASSERT_TRUE(surface->isMapped());
+        ASSERT_FALSE(shell->renderer()->isScheduled(bar->window()));
+        // No tint setter, remap, wallpaper update or other input wakes the panel.
+        desktopTheme.setDarkMode(toDark);
+        EXPECT_EQ(expected, bar->fill());
+        EXPECT_TRUE(shell->renderer()->isScheduled(bar->window()));
+        frame();
+        const auto image = bar->window()->window()->grab();
+        ASSERT_GT(image.width(), 0);
+        ASSERT_GT(image.height(), 0);
+        EXPECT_EQ(expected, image.pixel(image.width() / 4, image.height() / 2));
+        EXPECT_TRUE(surface->isMapped());
+    };
+    bar->backdrop().setColor(ui::Color::rgb(0xf0f0f0));
+    EXPECT_EQ(light, bar->fill());
     EXPECT_FALSE(bar->lightContents());
-    bar->backdrop().setColor(ui::Color::rgb(0x203040));
-    EXPECT_EQ(ui::Color::rgb(0x203040).withAlpha(0.6), bar->fill());
+    switchTheme(true, dark); // Dark tint over a deliberately light wallpaper.
     EXPECT_TRUE(bar->lightContents());
-    bar->menuBar().setBackgroundOpacity(35);
-    EXPECT_EQ(ui::Color::rgb(0x203040).withAlpha(0.35), bar->fill());
+    bar->backdrop().setColor(ui::Color::rgb(0x101010));
+    EXPECT_EQ(dark, bar->fill());
+    switchTheme(false, light); // Light tint over a dark wallpaper.
+    model.setBackgroundOpacity(35);
+    EXPECT_EQ(light.withAlpha(0.35), bar->fill());
 
     render::setOpaqueBackdrop(render::Color {0.9f, 0.9f, 0.9f, 1});
     bar->backdrop().setColor(ui::Color::rgb(0x203041));
     EXPECT_EQ(ui::Color::rgb(0xDADADA), bar->fill());
     render::setOpaqueBackdrop(std::nullopt);
-
-    bar->menuBar().setBackgroundShown(false);
+    model.setBackgroundShown(false);
     EXPECT_EQ((ui::Color {0, 0, 0, 0}), bar->fill());
     EXPECT_TRUE(surface->backgroundBlurRect().isEmpty());
     bar->backdrop().setUnavailable();
 }
 
-TEST_F(MenuBarViewTest, AForcedBarToneKeepsTheForegroundLegibleAcrossOpacityLevels)
+TEST_F(MenuBarViewTest, ManualTintsIgnoreThemeChangesButTextFollowsTheVisibleBlend)
 {
+    RestoreTheme restore;
+    auto &model = bar->menuBar();
+    model.setBackgroundShown(true);
+    model.setBackgroundOpacity(100);
+    for (const bool forcedDark : {false, true}) {
+        SCOPED_TRACE(forcedDark);
+        const auto tint = ui::Color::rgb(forcedDark ? 0x1E1E1E : 0xF6F6F6);
+        model.setBackgroundTone(forcedDark ? "dark" : "light");
+        for (const bool dark : {true, false}) {
+            ui::Theme::setCurrent(dark ? ui::Theme::dark() : ui::Theme::light());
+            frame();
+            EXPECT_EQ(tint, bar->fill());
+            EXPECT_EQ(forcedDark, bar->lightContents());
+        }
+    }
     bar->backdrop().setColor(ui::Color::rgb(0xffffff));
-    bar->menuBar().setBackgroundShown(true);
-    bar->menuBar().setBackgroundTone("dark");
-    bar->menuBar().setBackgroundOpacity(100);
-    EXPECT_EQ(ui::Color::rgb(0x1e1e1e), bar->fill());
-    EXPECT_TRUE(bar->lightContents());
-
-    bar->menuBar().setBackgroundOpacity(20);
-    EXPECT_EQ(ui::Color::rgb(0x1e1e1e).withAlpha(0.2), bar->fill());
+    model.setBackgroundOpacity(20);
+    EXPECT_EQ(ui::Color::rgb(0x1E1E1E).withAlpha(0.2), bar->fill());
     EXPECT_FALSE(bar->lightContents());
-    bar->menuBar().setBackgroundTone("wallpaper");
-    EXPECT_EQ(ui::Color::rgb(0xffffff).withAlpha(0.2), bar->fill());
-    bar->menuBar().setBackgroundShown(false);
+    model.setBackgroundShown(false);
     EXPECT_EQ((ui::Color {0, 0, 0, 0}), bar->fill());
     EXPECT_FALSE(bar->lightContents());
+}
+
+TEST_F(MenuBarViewTest, MaximizationTemporarilyReplacesTheEntireMaterialNotJustItsOpacity)
+{
+    auto &model = bar->menuBar();
+    model.setBackgroundShown(true);
+    model.setBackgroundTone("light");
+    model.setBackgroundOpacity(35);
+    compositor::Surface *panel = bar->window()->surface();
+    const auto wholeBar = base::Rect(0, 0, bar->window()->geometry().width(), shell::MenuBarWindow::kHeight);
+    const auto chosen = ui::Color::rgb(0xF6F6F6).withAlpha(0.35);
+    const auto dark = ui::Color::rgb(0x1E1E1E);
+    auto appSurface = compositor.createSurface();
+    auto *app = mapApp(appSurface.get());
+    auto checkOverride = [&] {
+        frame();
+        EXPECT_EQ(dark, bar->fill());
+        EXPECT_TRUE(bar->lightContents());
+        EXPECT_TRUE(panel->backgroundBlurRect().isEmpty());
+        EXPECT_TRUE(panel->backgroundBlurShape().isEmpty());
+        EXPECT_TRUE(panel->backgroundBlurItems().empty());
+        EXPECT_FALSE(panel->glass().enabled);
+        const auto image = bar->window()->window()->grab();
+        ASSERT_GT(image.height(), 2);
+        const int x = image.width() / 4;
+        for (int y = 0; y < image.height(); ++y)
+            ASSERT_EQ(dark, image.pixel(x, y)) << y;
+    };
+    for (bool gradient : {false, true}) {
+        SCOPED_TRACE(gradient);
+        model.setBackgroundGradient(gradient);
+        // A selected plate normally requests its own blur even in gradient mode.
+        bar->controlIcon()->setChecked(true);
+        frame();
+        const auto normalBlur = panel->backgroundBlurRect();
+        ASSERT_FALSE(normalBlur.isEmpty());
+        EXPECT_EQ(!gradient, normalBlur == wholeBar);
+        shell::waitForFileThread();
+        const auto saved = base::file::read(directory.filePath("shell.conf"));
+        ASSERT_TRUE(saved);
+        app->maximize();
+        checkOverride();
+        app->minimize();
+        frame();
+        EXPECT_EQ(chosen, bar->fill());
+        EXPECT_EQ(normalBlur, panel->backgroundBlurRect());
+        app->restore(); // The minimized application was maximized.
+        checkOverride();
+        app->restore(); // Return to its normal bounds and the user's material.
+        frame();
+        EXPECT_EQ(chosen, bar->fill());
+        EXPECT_EQ(normalBlur, panel->backgroundBlurRect());
+        const auto image = bar->window()->window()->grab();
+        EXPECT_NEAR(255 * 0.35, image.pixel(image.width() / 4, 0).a, 1);
+        EXPECT_EQ(gradient ? 0 : chosen.a, image.pixel(image.width() / 4, image.height() - 1).a);
+        EXPECT_EQ("light", model.backgroundTone());
+        EXPECT_EQ(35, model.backgroundOpacity());
+        EXPECT_EQ(gradient, model.backgroundGradient());
+        shell::waitForFileThread();
+        EXPECT_EQ(saved, base::file::read(directory.filePath("shell.conf")));
+    }
+    model.setBackgroundTone("dark");
+    model.setBackgroundShown(false);
+    bar->controlIcon()->setChecked(false);
+    shell::waitForFileThread();
+    const auto darkConfig = base::file::read(directory.filePath("shell.conf"));
+    ASSERT_TRUE(darkConfig);
+    render::setOpaqueBackdrop(render::Color {0.9f, 0.9f, 0.9f, 1});
+    app->maximize();
+    checkOverride();
+    app->restore();
+    render::setOpaqueBackdrop(std::nullopt);
+    bar->backdrop().setColor(ui::Color::rgb(0xabcdef));
+    EXPECT_EQ((ui::Color {0, 0, 0, 0}), bar->fill());
+    EXPECT_EQ("dark", model.backgroundTone());
+    EXPECT_FALSE(model.isBackgroundShown());
+    shell::waitForFileThread();
+    EXPECT_EQ(darkConfig, base::file::read(directory.filePath("shell.conf")));
+}
+
+TEST_F(MenuBarViewTest, MaximizationStaysOnThePanelsOutputAndActiveDesk)
+{
+    const base::Rect secondary(kOutput.width(), 0, 900, 600);
+    const display::DisplayId first("A"), second("B");
+    const display::LogicalDisplay primary {first, {first}, "OUT-A", kOutput, kOutput, {},
+                                          display::DisplayRotation::Normal, true};
+    const display::LogicalDisplay other {second, {second}, "OUT-B", secondary, secondary, {},
+                                        display::DisplayRotation::Normal, false};
+    display::DisplayManager displays;
+    auto physical = [](const display::DisplayId &id, const std::string &name, base::Size size) {
+        display::DisplaySnapshot panel;
+        panel.sessionId = id;
+        panel.persistentKey = "edid-" + name;
+        panel.portKey = "port-" + name;
+        panel.connectorName = name;
+        panel.devicePath = "/dev/dri/card0";
+        panel.physicalSizeMm = {600, 340};
+        panel.modes = {{size, 60000, 148500, size.width() + 100, size.height() + 50, 0, "mode", true}};
+        panel.currentMode = panel.modes.front();
+        return panel;
+    };
+    ASSERT_TRUE(displays.installHardware({"fixture", "seat0", 1,
+            {physical(first, "A", kOutput.size()), physical(second, "B", secondary.size())}}));
+    ASSERT_TRUE(displays.installApplied({"fixture", 1, 1, {}, {primary, other},
+                                        {{second, first, display::LayoutEdge::Right, 0}}}));
+    struct Detach {
+        wm::WindowManager &manager;
+        ~Detach() { manager.setDisplayManager(nullptr); }
+    } detach {manager};
+    manager.setDisplayManager(&displays);
+    ASSERT_EQ("OUT-A", bar->window()->outputName());
+    auto &model = bar->menuBar();
+    model.setBackgroundShown(true);
+    model.setBackgroundTone("light");
+    model.setBackgroundOpacity(60);
+    const auto normal = ui::Color::rgb(0xf6f6f6).withAlpha(0.6);
+    const auto solid = ui::Color::rgb(0x1e1e1e);
+    auto appSurface = compositor.createSurface();
+    auto *app = mapApp(appSurface.get());
+    app->setBounds({secondary.x() + 50, 50, 200, 100});
+    app->maximize();
+    frame();
+    EXPECT_EQ(secondary, manager.outputBoundsFor(app));
+    EXPECT_EQ(normal, bar->fill());
+    app->restore();
+    app->setBounds({100, 70, 200, 100});
+    app->maximize();
+    frame();
+    EXPECT_EQ(kOutput, manager.outputBoundsFor(app));
+    EXPECT_EQ(solid, bar->fill());
+    auto *desks = manager.desks();
+    auto *initial = desks->activeDesk();
+    auto *otherDesk = desks->newDesk(wm::DesksCreationRemovalSource::Api);
+    ASSERT_NE(nullptr, otherDesk);
+    desks->activateDesk(otherDesk, wm::DesksSwitchSource::ApiSwitch);
+    frame();
+    EXPECT_FALSE(app->isVisible());
+    EXPECT_EQ(normal, bar->fill());
+    desks->activateDesk(initial, wm::DesksSwitchSource::ApiSwitch);
+    frame();
+    EXPECT_TRUE(app->isVisible());
+    EXPECT_EQ(solid, bar->fill());
+    appSurface.reset(); // Closing the last maximized application also restores the material.
+    frame();
+    EXPECT_EQ(normal, bar->fill());
+}
+
+TEST_F(MenuBarViewTest, FullscreenStillHidesTheBarRatherThanForcingTheMaximizedTint)
+{
+    auto &model = bar->menuBar();
+    model.setBackgroundShown(true);
+    model.setBackgroundTone("light");
+    model.setBackgroundOpacity(100);
+    wm::DockLayoutManager edges(&manager);
+    auto appSurface = compositor.createSurface();
+    auto *app = mapApp(appSurface.get());
+    auto *panel = bar->window()->wmWindow();
+    app->maximize();
+    frame();
+    ASSERT_EQ(wm::DockAutoHideState::Shown, edges.autoHideState(panel));
+    EXPECT_EQ(ui::Color::rgb(0x1e1e1e), bar->fill());
+    app->setFullscreen(true);
+    frame();
+    EXPECT_EQ(wm::DockAutoHideState::Hidden, edges.autoHideState(panel));
+    EXPECT_EQ(ui::Color::rgb(0xf6f6f6), bar->fill());
+    app->setFullscreen(false);
+    frame();
+    EXPECT_EQ(wm::DockAutoHideState::Shown, edges.autoHideState(panel));
+    EXPECT_EQ(ui::Color::rgb(0x1e1e1e), bar->fill());
+    app->restore();
+    frame();
+    EXPECT_EQ(ui::Color::rgb(0xf6f6f6), bar->fill());
 }
 
 TEST_F(MenuBarViewTest, GradientFadesTheSelectedTintAllTheWayToTransparent)
@@ -585,8 +816,10 @@ TEST_F(MenuBarViewTest, GradientFadesTheSelectedTintAllTheWayToTransparent)
         frame();
         return bar->window()->window()->grab();
     };
-    const auto tint = ui::Color::rgb(0x4080c0);
-    bar->backdrop().setColor(tint);
+    RestoreTheme restore;
+    ui::Theme::setCurrent(ui::Theme::light());
+    const auto tint = ui::Color::rgb(0xF6F6F6);
+    bar->backdrop().setColor(ui::Color::rgb(0x4080c0)); // Distinct from the automatic tint.
     model.setBackgroundShown(true);
     model.setBackgroundOpacity(100);
     EXPECT_FALSE(model.backgroundGradient());
@@ -627,6 +860,16 @@ TEST_F(MenuBarViewTest, GradientFadesTheSelectedTintAllTheWayToTransparent)
             EXPECT_NEAR(color.b, tint.b * (color.a / 255.0), 1.5);
         }
     }
+    // A theme toggle changes only the top tint, not the fade direction, endpoints or opacity.
+    ui::Theme::setCurrent(ui::Theme::dark());
+    const auto switched = capture();
+    const auto top = switched.pixel(x, y0);
+    EXPECT_EQ(51, top.a);
+    EXPECT_NEAR(0x1e * 0.2, top.r, 1);
+    EXPECT_EQ(top.r, top.g);
+    EXPECT_EQ(top.r, top.b);
+    EXPECT_EQ(0, switched.pixel(x, y1).a);
+    ui::Theme::setCurrent(ui::Theme::light());
     // Validate pixel-center alignment again when one logical pixel maps to
     // multiple device pixels; a half-logical-pixel correction alone is wrong.
     model.setBackgroundOpacity(100);
@@ -642,11 +885,13 @@ TEST_F(MenuBarViewTest, GradientFadesTheSelectedTintAllTheWayToTransparent)
     EXPECT_TRUE(bar->window()->surface()->backgroundBlurRect().isEmpty());
     // With the same light tint at the top, the transparent bottom now reveals
     // the wallpaper, so a change from white to near-black can change the text.
-    model.setBackgroundTone("light");
+    ASSERT_EQ("system", model.backgroundTone());
     model.setBackgroundOpacity(20);
     bar->backdrop().setColor(ui::Color::rgb(0xffffff));
+    EXPECT_EQ(tint.withAlpha(0.2), bar->fill());
     EXPECT_FALSE(bar->lightContents());
     bar->backdrop().setColor(ui::Color::rgb(0x101010));
+    EXPECT_EQ(tint.withAlpha(0.2), bar->fill());
     EXPECT_TRUE(bar->lightContents());
     // The compositor's opaque fallback takes precedence over the requested gradient.
     render::setOpaqueBackdrop(render::Color {0.9f, 0.9f, 0.9f, 1});

@@ -922,6 +922,69 @@ TEST(MenuBarTest, AppearanceChangesRoundTripThroughTheBusAndSurviveRestart)
     shell::waitForFileThread();
 }
 
+TEST(MenuBarTest, LegacyTintsMigrateWithoutOverwritingIndependentChoices)
+{
+    for (const auto *legacy : {"auto", "wallpaper"}) {
+        SCOPED_TRACE(legacy);
+        test::TemporaryDirectory directory;
+        const std::string path = directory.filePath("shell.conf");
+        directory.write("shell.conf", std::string("[MenuBar]\nBackgroundTone=") + legacy +
+                        "\nBackgroundOpacity=47\nBackgroundGradient=true\n");
+        shell::MenuBar bar(sessionBus(), nullptr, nullptr, path);
+        ASSERT_TRUE(test::runUntil([&] { return bar.backgroundOpacity() == 47; }));
+        EXPECT_EQ("system", bar.backgroundTone());
+        EXPECT_TRUE(bar.backgroundGradient());
+        shell::waitForFileThread();
+        const base::Settings saved(path);
+        EXPECT_EQ("system", saved.stringValue("MenuBar/BackgroundTone"));
+        EXPECT_TRUE(saved.boolValue("MenuBar/BackgroundGradient", false));
+        EXPECT_EQ(47, saved.intValue("MenuBar/BackgroundOpacity", -1));
+    }
+}
+
+TEST(MenuBarTest, LoadingAMissingOrUnknownTintDoesNotRewriteUnrelatedSettings)
+{
+    for (const bool missing : {true, false}) {
+        SCOPED_TRACE(missing);
+        test::TemporaryDirectory directory;
+        const auto path = directory.filePath("shell.conf");
+        std::string config = "[MenuBar]\nBackgroundOpacity=42\n";
+        if (!missing) config += "BackgroundTone=future-style\n";
+        directory.write("shell.conf", config);
+        shell::MenuBar bar(sessionBus(), nullptr, nullptr, path);
+        ASSERT_TRUE(test::runUntil([&] { return bar.backgroundOpacity() == 42; }));
+        EXPECT_EQ("system", bar.backgroundTone());
+        shell::waitForFileThread();
+        const base::Settings saved(path);
+        EXPECT_EQ(!missing, saved.contains("MenuBar/BackgroundTone"));
+        if (!missing) EXPECT_EQ("future-style", saved.stringValue("MenuBar/BackgroundTone"));
+    }
+}
+
+TEST(MenuBarTest, OlderClientsCanSelectTheSystemTintOnDBus)
+{
+    test::TemporaryDirectory directory;
+    const std::string path = directory.filePath("shell.conf");
+    directory.write("shell.conf", "[MenuBar]\nBackgroundTone=dark\n");
+    shell::MenuBar bar(sessionBus(), nullptr, nullptr, path);
+    ASSERT_TRUE(bar.registerServices());
+    ASSERT_TRUE(test::runUntil([&] { return bar.backgroundTone() == "dark"; }));
+    test::DBusTestClient client;
+    const auto choose = [&](const char *value) {
+        client.call("org.cutefish.MenuBar", "/MenuBar", "org.cutefish.MenuBar", "setBackgroundTone", std::string(value));
+    };
+    for (auto *legacy : {"wallpaper", "auto", "system"}) {
+        choose("light");
+        ASSERT_EQ("light", bar.backgroundTone());
+        choose("not-a-tone");
+        EXPECT_EQ("light", bar.backgroundTone());
+        choose(legacy);
+        EXPECT_EQ("system", bar.backgroundTone());
+        shell::waitForFileThread();
+        EXPECT_EQ("system", base::Settings(path).stringValue("MenuBar/BackgroundTone"));
+    }
+}
+
 TEST(MenuBarTest, OpacityIsBoundedOnLoadAndWhenChanged)
 {
     test::TemporaryDirectory directory;
@@ -936,20 +999,23 @@ TEST(MenuBarTest, OpacityIsBoundedOnLoadAndWhenChanged)
 TEST(MenuBarTest, EarlyChangesWinAgainstTheAsynchronousInitialRead)
 {
     test::TemporaryDirectory directory;
-    directory.write("shell.conf", "[MenuBar]\nBackgroundOpacity=92\nBackgroundGradient=true\nShowClockDate=false\nShowClockSeconds=true\n");
+    directory.write("shell.conf", "[MenuBar]\nBackgroundOpacity=92\nBackgroundTone=auto\nBackgroundGradient=true\nShowClockDate=false\nShowClockSeconds=true\n");
     shell::MenuBar bar(sessionBus(), nullptr, nullptr, directory.filePath("shell.conf"));
     // Restoring the defaults before the first read has completed must still write them.
     bar.setBackgroundOpacity(60);
+    bar.setBackgroundTone("dark");
     bar.setBackgroundGradient(false);
     bar.setClockDateShown(true);
     bar.setClockSecondsShown(false);
     shell::waitForFileThread();
     test::runFor(std::chrono::milliseconds(20));
     EXPECT_EQ(bar.backgroundOpacity(), 60);
+    EXPECT_EQ("dark", bar.backgroundTone());
     EXPECT_TRUE(bar.clockDateShown());
     EXPECT_FALSE(bar.clockSecondsShown());
     const base::Settings saved(directory.filePath("shell.conf"));
     EXPECT_EQ(saved.intValue("MenuBar/BackgroundOpacity", -1), 60);
+    EXPECT_EQ("dark", saved.stringValue("MenuBar/BackgroundTone"));
     EXPECT_FALSE(bar.backgroundGradient());
     EXPECT_FALSE(saved.boolValue("MenuBar/BackgroundGradient", true));
     EXPECT_TRUE(saved.boolValue("MenuBar/ShowClockDate", false));

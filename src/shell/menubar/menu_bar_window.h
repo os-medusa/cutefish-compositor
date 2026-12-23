@@ -19,6 +19,7 @@
 #include "shell/menubar/menu_bar.h"
 #include "shell/menubar/menu_bar_app_menus.h"
 #include "shell/menubar/menu_bar_panels.h"
+#include "wm/window_observer.h"
 
 namespace cutefish::input {
 class KeyboardSettings;
@@ -41,7 +42,7 @@ class StopItem;
 class SystemTrayView;
 class Wallpaper;
 
-class MenuBarWindow : public Component, public BarContext, public MenuBarLevelItems
+class MenuBarWindow : public Component, public BarContext, public MenuBarLevelItems, private wm::WindowObserver
 {
 public:
     static constexpr int kHeight = 32;
@@ -102,6 +103,11 @@ public:
 private:
     class Root;
 
+    void observeApplication(wm::Window *window);
+    void refreshMaximizedBackdrop();
+    void onWindowStateTypeChanged(wm::Window *, wm::WindowStateType) override { refreshMaximizedBackdrop(); }
+    void onWindowVisibilityChanged(wm::Window *, bool) override { refreshMaximizedBackdrop(); }
+    void onWindowBoundsChanged(wm::Window *window, const base::Rect &) override;
     void updateGeometry();
     void updateLook();
     void updateIndicators();
@@ -153,12 +159,12 @@ private:
     // shows next, after a suspend, and whenever the system time is set.
     int m_clockFd = -1;
     int m_clockWatch = 0;
+    bool m_maximizedBackdrop = false;
     bool m_lightContents = false;
     ui::Color m_fill {0, 0, 0, 0};
     // In window coordinates; empty for none.
     ui::RectF m_blurPlate;
     std::vector<base::Subscription> m_subscriptions;
-    std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
 };
 
 } // namespace cutefish::shell

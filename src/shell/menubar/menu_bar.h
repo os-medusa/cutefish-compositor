@@ -123,7 +123,7 @@ private:
     std::array<bool, kControlCount> m_controlSet {};
     bool m_backgroundShown = false;
     bool m_backgroundSet = false;
-    std::string m_backgroundTone = "wallpaper";
+    std::string m_backgroundTone = "system";
     bool m_backgroundGradient = false;
     int m_backgroundOpacity = kDefaultBackgroundOpacity;
     bool m_clockDate = true;

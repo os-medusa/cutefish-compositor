@@ -117,18 +117,6 @@ protected:
 
     void pointerPress(const ui::PointerEvent &) override { m_bar->closePopups(); }
 
-    void layout() override
-    {
-        ui::RowLayout::layout();
-        if (ui::Theme::generation() != m_themeGeneration) {
-            m_themeGeneration = ui::Theme::generation();
-            core::mainLoop()->post([bar = m_bar, alive = std::weak_ptr<bool>(m_bar->m_alive)] {
-                if (alive.lock())
-                    bar->updateLook();
-            });
-        }
-    }
-
     void childrenLaidOut() override
     {
         if (m_bar->m_statusItems)
@@ -139,7 +127,6 @@ protected:
 private:
     std::optional<ui::Color> m_gradient;
     MenuBarWindow *m_bar;
-    uint64_t m_themeGeneration = 0;
 };
 
 class MenuSlot final : public ui::View
@@ -280,11 +267,29 @@ MenuBarWindow::MenuBarWindow(Shell *shell, std::unique_ptr<MenuBar> menuBar,
         updateLook();
         updatePlateBlur();
     }));
+    // The shell's ThemeFollower updates the toolkit theme when the session
+    // appearance changes. Repaint even if the bar's layout did not change.
+    m_subscriptions.push_back(ui::Theme::changed().connect([this] { updateLook(); }));
     m_subscriptions.push_back(m_backdrop->changed.connect([this] { updateLook(); }));
     if (bus)
         setDeviceUsage(DeviceUsage::create(&m_shell->tasks()));
     m_subscriptions.push_back(m_shell->outputsChanged.connect([this] { updateGeometry(); }));
     m_subscriptions.push_back(m_window->mappedChanged.connect([this] { updateLook(); }));
+
+    if (auto *manager = m_shell->windowManager()) {
+        for (auto *window : manager->windows())
+            observeApplication(window);
+        m_subscriptions.push_back(manager->windowAdded.connect([this](wm::Window *window) {
+            observeApplication(window);
+            refreshMaximizedBackdrop();
+        }));
+        m_subscriptions.push_back(manager->windowRemoved.connect([this](wm::Window *window) {
+            if (window->hasObserver(this)) {
+                window->removeObserver(this);
+                refreshMaximizedBackdrop();
+            }
+        }));
+    }
 
     updateGeometry();
     updateKeyboardLayout();
@@ -309,6 +314,12 @@ MenuBarWindow::~MenuBarWindow()
         m_controlMenu->close();
     }
     m_subscriptions.clear();
+    if (auto *manager = m_shell->windowManager()) {
+        for (auto *window : manager->windows()) {
+            if (window->hasObserver(this))
+                window->removeObserver(this);
+        }
+    }
     m_panelSubscriptions.clear();
     m_indicatorsChanged.reset();
     m_deviceUsageChanged.reset();
@@ -322,6 +333,31 @@ MenuBarWindow::~MenuBarWindow()
         close(m_clockFd);
 }
 
+void MenuBarWindow::observeApplication(wm::Window *window)
+{
+    if (window->role() == wm::WindowRole::Normal && !window->isPopup())
+        window->addObserver(this);
+}
+
+void MenuBarWindow::onWindowBoundsChanged(wm::Window *window, const base::Rect &)
+{
+    // A maximized window can move between monitors without changing state.
+    if (window->stateType() == wm::WindowStateType::Maximized)
+        refreshMaximizedBackdrop();
+}
+
+void MenuBarWindow::refreshMaximizedBackdrop()
+{
+    const auto *manager = m_shell->windowManager();
+    const auto *output = m_shell->output(m_window->outputName());
+    const bool maximized = manager && output && manager->hasMaximizedWindow(output->bounds);
+    if (m_maximizedBackdrop == maximized)
+        return;
+    m_maximizedBackdrop = maximized;
+    updateLook();
+    updatePlateBlur();
+}
+
 void MenuBarWindow::updateGeometry()
 {
     const Shell::Output *output = m_shell->output({});
@@ -331,6 +367,7 @@ void MenuBarWindow::updateGeometry()
     m_window->setGeometry(base::Rect(output->bounds.x(), output->bounds.y(), output->bounds.width(), kHeight));
     m_window->setExclusiveZone(wm::ScreenEdge::Top, kHeight);
     updateStatusItemLimits();
+    refreshMaximizedBackdrop();
     updatePlateBlur();
 }
 
@@ -350,7 +387,7 @@ void MenuBarWindow::setWallpaper(Wallpaper *wallpaper)
         m_wallpaper->setGradientSuppressed(false);
     m_wallpaper = wallpaper;
     if (m_wallpaper)
-        m_wallpaper->setGradientSuppressed(m_menuBar->isBackgroundShown());
+        m_wallpaper->setGradientSuppressed(m_maximizedBackdrop || m_menuBar->isBackgroundShown());
     m_backdrop->follow(wallpaper);
 }
 
@@ -378,7 +415,10 @@ void MenuBarWindow::updateLook()
     bool light = m_backdrop->isValid() ? m_backdrop->useLightForeground() : dark;
     m_fill = {0, 0, 0, 0};
     std::optional<ui::Color> gradient;
-    if (opaque) {
+    if (m_maximizedBackdrop) {
+        m_fill = ui::Color::rgb(0x1E1E1E);
+        light = true;
+    } else if (opaque) {
         m_fill = dark ? ui::Color::rgb(0x202020) : ui::Color::rgb(0xDADADA);
         light = dark;
     } else if (m_menuBar->isBackgroundShown()) {
@@ -388,9 +428,8 @@ void MenuBarWindow::updateLook()
                 : dark                                ? ui::Color::rgb(0x1E1E1E)
                                                       : ui::Color::rgb(0xF6F6F6);
         const auto &tone = m_menuBar->backgroundTone();
-        const ui::Color tint = tone == "light" ? ui::Color::rgb(0xF6F6F6)
-                : tone == "dark"              ? ui::Color::rgb(0x1E1E1E)
-                                              : mean;
+        const bool darkTint = tone == "dark" || (tone == "system" && dark);
+        const ui::Color tint = darkTint ? ui::Color::rgb(0x1E1E1E) : ui::Color::rgb(0xF6F6F6);
         const double alpha = m_menuBar->backgroundOpacity() / 100.0;
         m_fill = tint.withAlpha(alpha);
         if (m_menuBar->backgroundGradient()) {
@@ -402,7 +441,7 @@ void MenuBarWindow::updateLook()
         }
     }
     if (m_wallpaper)
-        m_wallpaper->setGradientSuppressed(m_menuBar->isBackgroundShown());
+        m_wallpaper->setGradientSuppressed(m_maximizedBackdrop || m_menuBar->isBackgroundShown());
     m_root->setGradient(gradient);
     // Paint either the gradient or the uniform fill, never both: a second
     // layer would make a translucent bar more opaque than requested.
@@ -444,6 +483,15 @@ void MenuBarWindow::updatePlateBlur()
 {
     if (!m_window || !m_root)
         return;
+    if (m_maximizedBackdrop) {
+        // Clear the compositor's actual blur request, including a hovered
+        // item's plate. An opaque fill alone would still run the filter.
+        if (m_blurPlate.width > 0) {
+            m_blurPlate = {};
+            m_window->setBackgroundBlur({}, 0);
+        }
+        return;
+    }
     // A full-width blur would still obscure the wallpaper at the transparent
     // end of the fade. Only interactive plates request blur in that mode.
     if (m_menuBar->isBackgroundShown() && (!m_menuBar->backgroundGradient() || render::opaqueBackdrop().has_value())) {
