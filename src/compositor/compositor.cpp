@@ -51,9 +51,12 @@ public:
     {
         for (const scene::Node *part = &node; part->parent(); part = part->parent()) {
             auto *parent = part->parent();
+            const auto &siblings = parent->children();
+            // The topmost (often only) child cannot be hidden by a sibling.
+            if (siblings.back() == part)
+                continue;
             if (m_visited.insert(parent).second) {
                 bool blocked = false;
-                const auto &siblings = parent->children();
                 for (auto it = siblings.rbegin(); it != siblings.rend(); ++it) {
                     const auto *sibling = *it;
                     if (blocked)

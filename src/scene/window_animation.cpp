@@ -740,15 +740,6 @@ bool WindowAnimation::occludesViewport(const base::Rect &viewport) const
 {
     if (viewport.isEmpty() || !isVisible() || !settled() || m_style == Style::Popup)
         return false;
-    // An animation steps only when drawn, so one below must stay drawn.
-    if (const Node *container = parent()) {
-        for (const Node *sibling : container->children()) {
-            if (sibling == this)
-                break;
-            if (sibling->paintsSubtree() || sibling->paintsWhenHidden())
-                return false;
-        }
-    }
     const std::function<bool(const Node &)> covers = [&](const Node &node) {
         for (const Node *child : node.children()) {
             if (!child->isVisible())
@@ -769,7 +760,19 @@ bool WindowAnimation::occludesViewport(const base::Rect &viewport) const
         }
         return false;
     };
-    return covers(*this);
+    // Avoid scanning all lower siblings for each ordinary non-covering window.
+    if (!covers(*this))
+        return false;
+    // An animation steps only when drawn, so one below must stay drawn.
+    if (const Node *container = parent()) {
+        for (const Node *sibling : container->children()) {
+            if (sibling == this)
+                break;
+            if (sibling->paintsSubtree() || sibling->paintsWhenHidden())
+                return false;
+        }
+    }
+    return true;
 }
 
 } // namespace cutefish::scene
