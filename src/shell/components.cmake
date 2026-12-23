@@ -7,7 +7,9 @@ add_library(cutefish-shell-wallpaper STATIC
     src/shell/wallpaper/wallpaper_cache.cpp
     src/shell/wallpaper/wallpaper_cache.h
 )
-target_link_libraries(cutefish-shell-wallpaper PUBLIC cutefish-shell Cutefish::AppearanceClient)
+find_path(MEDUSA_WALLPAPER_INCLUDE_DIR NAMES medusa/wallpaper/heic_asset.h REQUIRED)
+target_include_directories(cutefish-shell-wallpaper PRIVATE ${MEDUSA_WALLPAPER_INCLUDE_DIR})
+target_link_libraries(cutefish-shell-wallpaper PUBLIC cutefish-shell Cutefish::AppearanceClient PRIVATE cutefish-session)
 target_link_libraries(cutefish-compositor PRIVATE cutefish-shell-wallpaper)
 
 add_library(cutefish-shell-osd STATIC

@@ -9,6 +9,11 @@ management are designed after Chromium's Exo and Ash.
 ## Dependencies
 
 cutefish-toolkit, the cutefish-framework clients and libwayland 1.23 or newer.
+The Medusa HEIC integration also needs the `medusa/wallpaper/heic_asset.h`
+header installed by the matching Medusa core build. To build against an
+uninstalled core checkout, set
+`-DMEDUSA_WALLPAPER_INCLUDE_DIR=/path/to/core/cutefish-services/appearance/include`.
+It does not add a video player or an image codec to the compositor.
 At runtime it needs `adwaita-icon-theme` and `xwayland`. Tests also need
 `libgtest-dev`.
 
@@ -43,6 +48,22 @@ CUTEFISH_TEST_DRM_DEVICE=/dev/dri/renderD128 ctest --test-dir build -L gbm --no-
 
 Use the device appropriate for the target GPU. In this mode a skipped GBM
 test fails the check instead of being mistaken for hardware coverage.
+
+## HEIC wallpapers
+
+Settings imports the original file; the shell schedules the resulting local
+stills. The selected wallpaper remains the registered cover, and the desktop
+and session lock share the ordinary image cache. Registration is not attempted
+for arbitrary JPEGs. Light/dark changes and local solar-coordinate edits take
+effect without reselecting the wallpaper; clock-based schedules recheck civil
+time at least once per minute while awake and immediately after resume. Midnight
+wrapping and phase selection are defined in the shared core header. A missing
+or unreadable phase falls back to the cover. The login greeter is unchanged.
+
+`medusa_heic_wallpaper_test` exercises actual JPEG decoding, the lock and
+desktop nodes, time-zone changes on resume, offline location edits, and the
+fallback. The three solid-color test images are generated fixtures, not Apple
+assets.
 
 ## Display managers
 
