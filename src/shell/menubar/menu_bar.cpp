@@ -27,6 +27,7 @@ static const char *const kControlKeys[] = {"MenuBar/ShowWiFi", "MenuBar/ShowBatt
 static constexpr bool kControlDefaults[] = {true, true, true, false};
 static const char *const kBackgroundKey = "MenuBar/ShowBackground";
 
+static constexpr const char *kGradientKey = "MenuBar/BackgroundGradient";
 static constexpr const char *kToneKey = "MenuBar/BackgroundTone";
 static constexpr const char *kOpacityKey = "MenuBar/BackgroundOpacity";
 static constexpr const char *kClockDateKey = "MenuBar/ShowClockDate";
@@ -38,6 +39,7 @@ struct LoadedSettings
 {
     std::array<bool, std::size(kControlDefaults)> shown {};
     bool background = false;
+    bool gradient = false;
     std::string tone;
     int opacity = MenuBar::kDefaultBackgroundOpacity;
     bool clockDate = true;
@@ -83,6 +85,7 @@ MenuBar::MenuBar(dbus::Connection *sessionBus, dbus::Connection *systemBus, Task
                 for (int i = 0; i < kControlCount; ++i)
                     loaded.shown[i] = settings.boolValue(kControlKeys[i], kControlDefaults[i]);
                 loaded.background = settings.boolValue(kBackgroundKey, false);
+                loaded.gradient = settings.boolValue(kGradientKey, false);
                 loaded.tone = settings.stringValue(kToneKey, "wallpaper");
                 if (loaded.tone != "light" && loaded.tone != "dark")
                     loaded.tone = "wallpaper";
@@ -102,6 +105,10 @@ MenuBar::MenuBar(dbus::Connection *sessionBus, dbus::Connection *systemBus, Task
                 }
                 if (changed)
                     controlsChanged();
+                const bool gradientChanged = !m_gradientKnown && loaded.gradient != m_backgroundGradient;
+                if (!m_gradientKnown)
+                    m_backgroundGradient = loaded.gradient;
+                m_gradientKnown = true;
                 const bool toneChanged = !m_toneKnown && loaded.tone != m_backgroundTone;
                 if (!m_toneKnown)
                     m_backgroundTone = std::move(loaded.tone);
@@ -122,7 +129,7 @@ MenuBar::MenuBar(dbus::Connection *sessionBus, dbus::Connection *systemBus, Task
                 if (!m_backgroundSet && loaded.background != m_backgroundShown) {
                     m_backgroundShown = loaded.background;
                     backgroundChanged();
-                } else if (toneChanged || oldOpacity != m_backgroundOpacity) {
+                } else if (gradientChanged || toneChanged || oldOpacity != m_backgroundOpacity) {
                     backgroundChanged();
                 }
             });
@@ -151,6 +158,8 @@ bool MenuBar::registerServices()
                 dbus::ArgumentNames{{"control", "shown"}, {}});
         object->addMethod("setBackgroundShown", [this](bool shown) { setBackgroundShown(shown); },
                           dbus::ArgumentNames{{"shown"}, {}});
+        object->addMethod("setBackgroundGradient", [this](bool enabled) { setBackgroundGradient(enabled); },
+                          dbus::ArgumentNames{{"enabled"}, {}});
         object->addMethod("setBackgroundTone", [this](const std::string &tone) { setBackgroundTone(tone); },
                           dbus::ArgumentNames{{"tone"}, {}});
         object->addMethod("setBackgroundOpacity", [this](int32_t percent) { setBackgroundOpacity(percent); },
@@ -219,6 +228,16 @@ void MenuBar::setBackgroundShown(bool shown)
         return;
     m_backgroundShown = shown;
     writeSettings(m_settingsPath, [shown](base::Settings &settings) { settings.setValue(kBackgroundKey, shown); });
+    backgroundChanged();
+}
+
+void MenuBar::setBackgroundGradient(bool enabled)
+{
+    if (m_gradientKnown && m_backgroundGradient == enabled)
+        return;
+    m_gradientKnown = true;
+    m_backgroundGradient = enabled;
+    writeSettings(m_settingsPath, [enabled](base::Settings &settings) { settings.setValue(kGradientKey, enabled); });
     backgroundChanged();
 }
 

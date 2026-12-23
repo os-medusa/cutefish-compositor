@@ -891,12 +891,15 @@ TEST(MenuBarTest, AppearanceChangesRoundTripThroughTheBusAndSurviveRestart)
         ASSERT_TRUE(bar.registerServices());
         ASSERT_TRUE(test::runUntil([&] { return bar.twentyFourTime(); }));
         EXPECT_EQ(bar.backgroundOpacity(), 60);
+        EXPECT_FALSE(bar.backgroundGradient());
         EXPECT_TRUE(bar.clockDateShown());
         EXPECT_FALSE(bar.clockSecondsShown());
         test::DBusTestClient client;
         client.call("org.cutefish.MenuBar", "/MenuBar", "org.cutefish.MenuBar", "setBackgroundOpacity", int32_t(80));
         client.call("org.cutefish.MenuBar", "/MenuBar", "org.cutefish.MenuBar", "setBackgroundTone",
                     std::string("dark"));
+        client.call("org.cutefish.MenuBar", "/MenuBar", "org.cutefish.MenuBar", "setBackgroundGradient", true);
+        EXPECT_TRUE(bar.backgroundGradient());
         client.call("org.cutefish.MenuBar", "/MenuBar", "org.cutefish.MenuBar", "setClockDateShown", false);
         client.call("org.cutefish.MenuBar", "/MenuBar", "org.cutefish.MenuBar", "setClockSecondsShown", true);
         EXPECT_EQ(base::Locale(bar.timeLocale()).toString(time, bar.timeFormat()), "13:40:37");
@@ -904,13 +907,14 @@ TEST(MenuBarTest, AppearanceChangesRoundTripThroughTheBusAndSurviveRestart)
         const base::Settings saved(path);
         EXPECT_EQ(saved.intValue("MenuBar/BackgroundOpacity", -1), 80);
         EXPECT_EQ(saved.stringValue("MenuBar/BackgroundTone"), "dark");
+        EXPECT_TRUE(saved.boolValue("MenuBar/BackgroundGradient", false));
         EXPECT_FALSE(saved.boolValue("MenuBar/ShowClockDate", true));
         EXPECT_TRUE(saved.boolValue("MenuBar/ShowClockSeconds", false));
     }
     shell::MenuBar restored(sessionBus(), nullptr, nullptr, path);
     ASSERT_TRUE(test::runUntil([&] {
         return restored.backgroundOpacity() == 80 && restored.backgroundTone() == "dark" && !restored.clockDateShown()
-                && restored.clockSecondsShown() && restored.twentyFourTime();
+                && restored.clockSecondsShown() && restored.backgroundGradient() && restored.twentyFourTime();
     }));
     EXPECT_EQ(base::Locale(restored.timeLocale()).toString(time, restored.timeFormat()), "13:40:37");
     restored.setClockDateShown(true);
@@ -932,10 +936,11 @@ TEST(MenuBarTest, OpacityIsBoundedOnLoadAndWhenChanged)
 TEST(MenuBarTest, EarlyChangesWinAgainstTheAsynchronousInitialRead)
 {
     test::TemporaryDirectory directory;
-    directory.write("shell.conf", "[MenuBar]\nBackgroundOpacity=92\nShowClockDate=false\nShowClockSeconds=true\n");
+    directory.write("shell.conf", "[MenuBar]\nBackgroundOpacity=92\nBackgroundGradient=true\nShowClockDate=false\nShowClockSeconds=true\n");
     shell::MenuBar bar(sessionBus(), nullptr, nullptr, directory.filePath("shell.conf"));
     // Restoring the defaults before the first read has completed must still write them.
     bar.setBackgroundOpacity(60);
+    bar.setBackgroundGradient(false);
     bar.setClockDateShown(true);
     bar.setClockSecondsShown(false);
     shell::waitForFileThread();
@@ -945,6 +950,8 @@ TEST(MenuBarTest, EarlyChangesWinAgainstTheAsynchronousInitialRead)
     EXPECT_FALSE(bar.clockSecondsShown());
     const base::Settings saved(directory.filePath("shell.conf"));
     EXPECT_EQ(saved.intValue("MenuBar/BackgroundOpacity", -1), 60);
+    EXPECT_FALSE(bar.backgroundGradient());
+    EXPECT_FALSE(saved.boolValue("MenuBar/BackgroundGradient", true));
     EXPECT_TRUE(saved.boolValue("MenuBar/ShowClockDate", false));
     EXPECT_FALSE(saved.boolValue("MenuBar/ShowClockSeconds", true));
 }

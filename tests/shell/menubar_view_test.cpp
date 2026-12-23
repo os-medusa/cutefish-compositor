@@ -47,6 +47,7 @@
 #include "ui/menu.h"
 #include "ui/theme.h"
 #include "wm/status_items.h"
+#include "ui/image.h"
 #include "wm/window.h"
 #include "wm/window_manager.h"
 #include "wm/window_visual_controller.h"
@@ -575,6 +576,93 @@ TEST_F(MenuBarViewTest, AForcedBarToneKeepsTheForegroundLegibleAcrossOpacityLeve
     bar->menuBar().setBackgroundShown(false);
     EXPECT_EQ((ui::Color {0, 0, 0, 0}), bar->fill());
     EXPECT_FALSE(bar->lightContents());
+}
+
+TEST_F(MenuBarViewTest, GradientFadesTheSelectedTintAllTheWayToTransparent)
+{
+    auto &model = bar->menuBar();
+    auto capture = [&] {
+        frame();
+        return bar->window()->window()->grab();
+    };
+    const auto tint = ui::Color::rgb(0x4080c0);
+    bar->backdrop().setColor(tint);
+    model.setBackgroundShown(true);
+    model.setBackgroundOpacity(100);
+    EXPECT_FALSE(model.backgroundGradient());
+    const ui::Image flat = capture();
+    ASSERT_GT(flat.width(), 300);
+    ASSERT_GT(flat.height(), 8);
+    const int x = flat.width() / 4;
+    const int y0 = 0, y1 = flat.height() - 1;
+    EXPECT_EQ(tint, flat.pixel(x, y0));
+    EXPECT_EQ(tint, flat.pixel(x, y1));
+    model.setBackgroundGradient(true);
+    for (const int percent : {100, 20}) {
+        SCOPED_TRACE(percent);
+        model.setBackgroundOpacity(percent);
+        const ui::Image image = capture();
+        ASSERT_EQ(image.width(), flat.width());
+        ASSERT_EQ(image.height(), flat.height());
+        // Bitmap::pixel returns premultiplied ARGB. Reading the root as a
+        // Bitmap makes its encoding explicit even when the window is transparent.
+        const ui::Bitmap ink = bar->window()->window()->contentView()->grab(1);
+        ASSERT_EQ(ink.width(), image.width());
+        ASSERT_EQ(ink.height(), image.height());
+        const int topAlpha = 255 * percent / 100;
+        EXPECT_EQ(topAlpha, image.pixel(x, y0).a);
+        EXPECT_EQ(0, image.pixel(x, y1).a);
+        int previous = topAlpha;
+        for (int y = y0; y <= y1; ++y) {
+            SCOPED_TRACE(y);
+            const auto sample = image.pixel(x, y);
+            EXPECT_EQ(sample, image.pixel(2 * x, y));
+            EXPECT_LE(sample.a, previous);
+            EXPECT_NEAR(sample.a, topAlpha * (1.0 - double(y) / y1), 2);
+            previous = sample.a;
+            const auto color = ui::Color::fromArgb(ink.pixel(x, y));
+            EXPECT_EQ(color.a, sample.a);
+            EXPECT_NEAR(color.r, tint.r * (color.a / 255.0), 1.5);
+            EXPECT_NEAR(color.g, tint.g * (color.a / 255.0), 1.5);
+            EXPECT_NEAR(color.b, tint.b * (color.a / 255.0), 1.5);
+        }
+    }
+    // Validate pixel-center alignment again when one logical pixel maps to
+    // multiple device pixels; a half-logical-pixel correction alone is wrong.
+    model.setBackgroundOpacity(100);
+    for (const double scale : {1.5, 2.0}) {
+        SCOPED_TRACE(scale);
+        const auto bitmap = bar->window()->window()->contentView()->grab(scale);
+        ASSERT_EQ(bitmap.height(), int(flat.height() * scale));
+        const int column = bitmap.width() / 4;
+        EXPECT_EQ(bitmap.pixel(column, 0) >> 24, 255u);
+        EXPECT_EQ(bitmap.pixel(column, bitmap.height() - 1) >> 24, 0u);
+        EXPECT_NEAR(bitmap.pixel(column, 1) >> 24, 255 * (1.0 - 1.0 / (bitmap.height() - 1)), 2);
+    }
+    EXPECT_TRUE(bar->window()->surface()->backgroundBlurRect().isEmpty());
+    // With the same light tint at the top, the transparent bottom now reveals
+    // the wallpaper, so a change from white to near-black can change the text.
+    model.setBackgroundTone("light");
+    model.setBackgroundOpacity(20);
+    bar->backdrop().setColor(ui::Color::rgb(0xffffff));
+    EXPECT_FALSE(bar->lightContents());
+    bar->backdrop().setColor(ui::Color::rgb(0x101010));
+    EXPECT_TRUE(bar->lightContents());
+    // The compositor's opaque fallback takes precedence over the requested gradient.
+    render::setOpaqueBackdrop(render::Color {0.9f, 0.9f, 0.9f, 1});
+    bar->backdrop().setColor(ui::Color::rgb(0xfefefe));
+    const ui::Image opaque = capture();
+    render::setOpaqueBackdrop(std::nullopt);
+    ASSERT_EQ(opaque.height(), flat.height());
+    ASSERT_EQ(opaque.width(), flat.width());
+    EXPECT_EQ(opaque.pixel(x, y0), opaque.pixel(x, y1));
+    EXPECT_EQ(opaque.pixel(x, y0).a, 255);
+    model.setBackgroundShown(false);
+    const ui::Image hidden = capture();
+    ASSERT_EQ(hidden.height(), flat.height());
+    ASSERT_EQ(hidden.width(), flat.width());
+    EXPECT_EQ(hidden.pixel(x, y0).a, 0);
+    EXPECT_EQ(hidden.pixel(x, y1).a, 0);
 }
 
 TEST_F(MenuBarViewTest, TrayItemsSitRightToLeftAndTakeClicks)

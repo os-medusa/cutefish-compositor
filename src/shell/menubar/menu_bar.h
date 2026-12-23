@@ -87,6 +87,8 @@ public:
     static constexpr int kDefaultBackgroundOpacity = 60;
     const std::string &backgroundTone() const { return m_backgroundTone; }
     void setBackgroundTone(const std::string &tone);
+    bool backgroundGradient() const { return m_backgroundGradient; }
+    void setBackgroundGradient(bool enabled);
     int backgroundOpacity() const { return m_backgroundOpacity; }
     void setBackgroundOpacity(int percent);
     bool clockDateShown() const { return m_clockDate; }
@@ -122,10 +124,12 @@ private:
     bool m_backgroundShown = false;
     bool m_backgroundSet = false;
     std::string m_backgroundTone = "wallpaper";
+    bool m_backgroundGradient = false;
     int m_backgroundOpacity = kDefaultBackgroundOpacity;
     bool m_clockDate = true;
     bool m_clockSeconds = false;
     // An explicit choice wins even when the initial asynchronous read is pending.
+    bool m_gradientKnown = false;
     bool m_toneKnown = false;
     bool m_opacityKnown = false;
     bool m_clockDateKnown = false;

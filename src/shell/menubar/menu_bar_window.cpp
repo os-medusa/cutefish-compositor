@@ -35,6 +35,7 @@
 #include "ui/embedded_window.h"
 #include "ui/cell_layout.h"
 #include "ui/menu.h"
+#include "ui/painter.h"
 #include "ui/path.h"
 #include "render/renderer.h"
 #include "ui/theme.h"
@@ -58,6 +59,27 @@ static std::string layoutText(std::string layout)
     return layout;
 }
 
+namespace {
+
+// The top is the selected tint over the wallpaper; the bottom is the
+// wallpaper alone. Either end can be the lighter one.
+bool gradientPrefersWhite(ui::Color top, ui::Color wallpaper)
+{
+    const auto luminance = [top, wallpaper](double alpha, double factor) {
+        return BarBackdrop::relativeLuminance(std::lerp(wallpaper.r, top.r, alpha) * factor,
+                std::lerp(wallpaper.g, top.g, alpha) * factor, std::lerp(wallpaper.b, top.b, alpha) * factor);
+    };
+    constexpr double darkTextTransmission = (255.0 - 217.0) / 255.0;
+    const auto blackContrast = [&](double alpha) {
+        return (luminance(alpha, 1.0) + 0.05) / (luminance(alpha, darkTextTransmission) + 0.05);
+    };
+    const double alpha = top.a / 255.0;
+    const double worstWhite = 1.05 / (std::max(luminance(alpha, 1.0), luminance(0.0, 1.0)) + 0.05);
+    return worstWhite >= std::min(blackContrast(alpha), blackContrast(0.0));
+}
+
+} // namespace
+
 class MenuBarWindow::Root final : public ui::RowLayout
 {
 public:
@@ -68,9 +90,31 @@ public:
         setSpacing(0);
     }
 
+    void setGradient(std::optional<ui::Color> tint)
+    {
+        if (m_gradient == tint)
+            return;
+        m_gradient = tint;
+        requestPaint();
+    }
+
     bool acceptsPointer() const override { return true; }
 
 protected:
+    void paint(ui::Painter &painter) override
+    {
+        if (!m_gradient)
+            return;
+        const auto bounds = localRect();
+        // Align the stops with pixel centers so the last row is fully clear,
+        // not merely almost transparent. The shader clamps outside the stops.
+        const double halfPixel = 0.5 / painter.scale();
+        const ui::LinearGradient gradient {{bounds.x, bounds.y + halfPixel},
+                                           {bounds.x, bounds.bottom() - halfPixel},
+                                           {{0, *m_gradient}, {1, m_gradient->withAlpha(0)}}};
+        painter.fillRoundedRect(bounds, 0, gradient);
+    }
+
     void pointerPress(const ui::PointerEvent &) override { m_bar->closePopups(); }
 
     void layout() override
@@ -93,6 +137,7 @@ protected:
     }
 
 private:
+    std::optional<ui::Color> m_gradient;
     MenuBarWindow *m_bar;
     uint64_t m_themeGeneration = 0;
 };
@@ -332,6 +377,7 @@ void MenuBarWindow::updateLook()
     const bool opaque = render::opaqueBackdrop().has_value();
     bool light = m_backdrop->isValid() ? m_backdrop->useLightForeground() : dark;
     m_fill = {0, 0, 0, 0};
+    std::optional<ui::Color> gradient;
     if (opaque) {
         m_fill = dark ? ui::Color::rgb(0x202020) : ui::Color::rgb(0xDADADA);
         light = dark;
@@ -347,12 +393,20 @@ void MenuBarWindow::updateLook()
                                               : mean;
         const double alpha = m_menuBar->backgroundOpacity() / 100.0;
         m_fill = tint.withAlpha(alpha);
-        light = BarBackdrop::prefersWhite(BarBackdrop::relativeLuminance(std::lerp(mean.r, tint.r, alpha),
-                std::lerp(mean.g, tint.g, alpha), std::lerp(mean.b, tint.b, alpha)));
+        if (m_menuBar->backgroundGradient()) {
+            gradient = m_fill;
+            light = gradientPrefersWhite(*gradient, mean);
+        } else {
+            light = BarBackdrop::prefersWhite(BarBackdrop::relativeLuminance(std::lerp(mean.r, tint.r, alpha),
+                    std::lerp(mean.g, tint.g, alpha), std::lerp(mean.b, tint.b, alpha)));
+        }
     }
     if (m_wallpaper)
         m_wallpaper->setGradientSuppressed(m_menuBar->isBackgroundShown());
-    m_window->window()->setBackgroundColor(m_fill);
+    m_root->setGradient(gradient);
+    // Paint either the gradient or the uniform fill, never both: a second
+    // layer would make a translucent bar more opaque than requested.
+    m_window->window()->setBackgroundColor(gradient ? ui::Color {0, 0, 0, 0} : m_fill);
     m_lightContents = light;
     if (m_appMenus)
         m_appMenus->barChanged();
@@ -390,7 +444,9 @@ void MenuBarWindow::updatePlateBlur()
 {
     if (!m_window || !m_root)
         return;
-    if (m_menuBar->isBackgroundShown()) {
+    // A full-width blur would still obscure the wallpaper at the transparent
+    // end of the fade. Only interactive plates request blur in that mode.
+    if (m_menuBar->isBackgroundShown() && (!m_menuBar->backgroundGradient() || render::opaqueBackdrop().has_value())) {
         const base::Size size = m_window->geometry().size();
         const ui::RectF bar {0, 0, double(size.width()), double(size.height())};
         if (bar == m_blurPlate)
