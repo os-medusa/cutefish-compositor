@@ -2230,6 +2230,33 @@ TEST_F(DrmOutputTest, ADarkOutputNeverHoldsTheSecureBarrierOpen)
     EXPECT_TRUE(drm->lastPresentedFrameWasSecure());
 }
 
+TEST_F(DrmOutputTest, DpmsOfOneRouteLeavesPeerWithPendingFlipUntouched)
+{
+    auto second = secondOutput();
+    ASSERT_TRUE(second);
+    ASSERT_TRUE(drm->enable());
+    ASSERT_TRUE(second->enable());
+    ASSERT_EQ(events.size(), 2u);
+    unsigned peerDiscarded = 0;
+    auto observe = second->frameDiscarded.connect([&](uint64_t) { ++peerDiscarded; });
+
+    drm->setSecureScanout(true);
+    device.commits.clear();
+    ASSERT_TRUE(Output::configure({{drm.get(), drm->mode(), false}}, false));
+    ASSERT_TRUE(Output::configure({{drm.get(), drm->mode(), true}}, false));
+    EXPECT_TRUE(drm->lastPresentedFrameWasSecure());
+    EXPECT_TRUE(second->isEnabled());
+    EXPECT_EQ(peerDiscarded, 0u);
+    // The disabled and recovered route is the only one tested and committed.
+    ASSERT_EQ(device.commits.size(), 4u);
+    for (const auto &commit : device.commits)
+        for (const auto &property : commit.request.properties) {
+            EXPECT_NE(property.objectId, 4u); // Peer connector.
+            EXPECT_NE(property.objectId, 8u); // Peer CRTC.
+            EXPECT_NE(property.objectId, 12u); // Peer primary plane.
+        }
+}
+
 TEST_F(DrmOutputTest, DpmsWakeWhileLockedComesBackSecureFromItsFirstFrame)
 {
     update();
