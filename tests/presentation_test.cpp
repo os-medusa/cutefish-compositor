@@ -17,6 +17,7 @@
 #include "fake_renderer.h"
 #include "scene/scene.h"
 #include "scene/surface_node.h"
+#include "scene/window_animation.h"
 #include "shm_test_util.h"
 
 using namespace cutefish;
@@ -319,6 +320,39 @@ TEST_F(PresentationTest, OpaqueOcclusionDoesNotPresentCoveredContent)
     tracker.submitted(1, std::move(submission));
     complete(1);
     EXPECT_EQ(results.size(), 1u);
+}
+
+TEST_F(PresentationTest, CoveredFeedbackOnlyCommitResumesOnRevealWithoutAnotherCommit)
+{
+    const base::Rect viewport(0, 0, 16, 16);
+    compositor.setOutputViews({{"output", viewport, {}}});
+    auto* window = static_cast<scene::WindowAnimation*>(
+            scene.root()->addChild(std::make_unique<scene::WindowAnimation>()));
+    window->setGeometry(viewport);
+    window->finish();
+    auto* cover = static_cast<scene::SurfaceNode*>(
+            window->addChild(std::make_unique<scene::SurfaceNode>()));
+    cover->setGeometry(viewport);
+    std::vector<uint8_t> pixels(16 * 16 * 4, 255);
+    cover->setTexture(renderer.createTexture(viewport.size(), pixels.data(), 64,
+                                             render::PixelFormat::Rgba8888));
+    cover->setOpaque(true);
+    ASSERT_TRUE(window->occludesViewport(viewport));
+
+    request();
+    surface->commit();
+    EXPECT_EQ(surface->committedFrameCallbackCount(), 0u);
+    EXPECT_FALSE(compositor.awaitsFrame(viewport));
+    compositor.frameSubmittedForOutput(viewport, 1);
+    compositor.frameDrawn(5, 1);
+    EXPECT_TRUE(results.empty());
+    window->setVisible(false);
+    EXPECT_TRUE(compositor.awaitsFrame(viewport));
+    compositor.frameSubmittedForOutput(viewport, 2);
+    tracker.submitted(2, drawOn(viewport));
+    complete(2);
+    ASSERT_EQ(results.size(), 1u);
+    EXPECT_TRUE(results[0].valid());
 }
 
 TEST_F(PresentationTest, ContentLeftOutOfAPartialRepaintIsStillPresented)
