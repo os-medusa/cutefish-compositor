@@ -1195,9 +1195,18 @@ bool DrmOutput::renderAttempt(uint64_t frame, bool modeset, bool allowPromotion,
     render::SyncFence drawnFence;
     if (direct) {
         m_renderer->cancelFrame();
+        m_compositedOverlays.clear();
     } else {
-        // Plane promotion changes pixels without changing scene revisions.
-        if (retry || planes.size() > 1 || m_scanoutFrame.planes.size() > 1) {
+        std::vector<std::pair<uint64_t, base::Rect>> overlays;
+        for (size_t i = 1; i < planes.size(); ++i) {
+            const auto &plane = planes[i];
+            if (plane.node)
+                overlays.emplace_back(plane.node->damageId(), plane.displayRect);
+        }
+        // Changes in which pixels are composited are not necessarily scene
+        // mutations. Rebuild on a layout change (and on retry), but let EGL
+        // repair ordinary damage if only a stable overlay's buffer changed.
+        if (retry || overlays != m_compositedOverlays) {
             const auto viewport = m_renderer->outputContext().logicalViewport;
             m_renderer->prepareDamage(viewport.isEmpty() ? base::Rect(size()) : viewport,
                                       {});
@@ -1218,6 +1227,7 @@ bool DrmOutput::renderAttempt(uint64_t frame, bool modeset, bool allowPromotion,
             clearPromotions();
             return false;
         }
+        m_compositedOverlays = std::move(overlays);
         if (blended)
             m_untintedRepaints = 0;
         else if (m_untintedRepaints > 0)

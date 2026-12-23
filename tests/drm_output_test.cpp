@@ -1526,6 +1526,63 @@ TEST_F(DrmOutputTest, MixedCompositionAndOverlayHaveDifferentWireFlags)
     ASSERT_GE(roundtrip(), 0);
 }
 
+TEST_F(DrmOutputTest, StableOverlayBuffersUseSceneDamageUntilPromotionChanges)
+{
+    update();
+    ASSERT_TRUE(drm->enable());
+    flip(0);
+
+    const base::Size overlaySize(8, 8);
+    auto node = std::make_unique<scene::SurfaceNode>();
+    auto *overlay = node.get();
+    overlay->setGeometry({0, 0, 8, 8});
+    overlay->setOpaque(true);
+    const auto pixels = solidRgba(overlaySize, {30, 90, 180, 255});
+    overlay->setTexture(egl->createTexture(overlaySize, pixels.data()));
+    ASSERT_TRUE(overlay->texture());
+    auto first = std::make_shared<ScanoutStorage>(overlaySize);
+    overlay->setScanoutBuffer(first);
+    scene.root()->addChild(std::move(node));
+
+    // Inspect whether DRM supplied forced damage before the scene computes
+    // its damage. Pbuffers need not support EGL buffer age.
+    std::vector<bool> forcedDamage;
+    drm->setRenderCallback([&](render::Renderer &renderer, uint64_t) {
+        forcedDamage.push_back(renderer.paintClip.has_value());
+        scene.render(renderer);
+    });
+    drm->scheduleFrame();
+    ASSERT_TRUE(waitEvents(2));
+    flip(1, 43);
+    ASSERT_EQ(drm->overlayFrames(), 1u);
+    ASSERT_EQ(first->references, 1);
+
+    auto second = std::make_shared<ScanoutStorage>(overlaySize);
+    overlay->setScanoutBuffer(second);
+    overlay->notifyDamage(base::Rect(0, 0, 8, 8));
+    drm->scheduleFrame();
+    ASSERT_TRUE(waitEvents(3));
+    flip(2, 44);
+    EXPECT_EQ(drm->overlayFrames(), 2u);
+    EXPECT_EQ(first->references, 0);
+    EXPECT_EQ(second->references, 1);
+
+    overlay->setPosition({8, 0});
+    drm->scheduleFrame();
+    ASSERT_TRUE(waitEvents(4));
+    flip(3, 45);
+    EXPECT_EQ(drm->overlayFrames(), 3u);
+
+    overlay->setScanoutBuffer(nullptr);
+    drm->scheduleFrame();
+    ASSERT_TRUE(waitEvents(5));
+    flip(4, 46);
+    EXPECT_EQ(drm->overlayFrames(), 3u);
+    EXPECT_EQ(second->references, 0);
+    EXPECT_EQ(forcedDamage, (std::vector<bool>{true, false, true, true}));
+    drm->setRenderCallback({});
+}
+
 TEST_F(DrmOutputTest, RetirementPassesTheReplacementFenceAndKeepsItOwned)
 {
     update();

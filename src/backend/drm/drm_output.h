@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <utility>
 #include <vector>
 #include <xf86drmMode.h>
 
@@ -388,6 +389,9 @@ private:
     // Cleared once the frame is committed, so a later fallback composites them
     // again.
     std::vector<scene::SurfaceNode *> m_promoted;
+    // Which surface pixels were omitted from the last swapped composited
+    // buffer. This follows EGL buffer history, not the last completed KMS flip.
+    std::vector<std::pair<uint64_t, base::Rect>> m_compositedOverlays;
     PresentationTracker m_presentations;
     SubmittedFrame m_pendingFrame;
     SubmittedFrame m_scanoutFrame;
