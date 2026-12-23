@@ -2,11 +2,13 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <algorithm>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <functional>
 
+#include <libintl.h>
 #include <linux/input-event-codes.h>
 #include <xkbcommon/xkbcommon-keysyms.h>
 
@@ -44,6 +46,7 @@
 #include "ui/bitmap.h"
 #include "ui/image.h"
 #include "ui/embedded_window.h"
+#include "ui/combo_box.h"
 #include "ui/menu.h"
 #include "ui/list_view.h"
 #include "ui/test_driver.h"
@@ -363,7 +366,16 @@ TEST_F(LaunchpadWindowTest, ResizingToANarrowOutputKeepsTheMenuAndSearchOnscreen
     const auto &m = view()->metrics();
     EXPECT_TRUE(base::Rect(launchpadWindow->window()->geometry().size()).contains(m.searchRow));
     ui::TestDriver driver(*launchpadWindow->window()->window(), [](const std::string &error) { ADD_FAILURE() << error; });
-    EXPECT_FALSE(driver.shows("launchpad-alphabetical"));
+    EXPECT_FALSE(driver.shows("launchpad-categories"));
+    auto *picker = driver.find<ui::ComboBox>("launchpad-category-picker");
+    ASSERT_NE(picker, nullptr);
+    ASSERT_TRUE(picker->isVisible());
+    ASSERT_EQ(2u, picker->items().size()); // All and Other for this unclassified catalog.
+    EXPECT_EQ("All", model().category());
+    ASSERT_TRUE(driver.click("launchpad-category-picker"));
+    ASSERT_TRUE(picker->isMenuOpen());
+    ASSERT_TRUE(driver.choosePopupItem(picker->items()[1]));
+    EXPECT_EQ("Other", model().category());
     key(KEY_T);
     ASSERT_TRUE(test::runUntil([this] { return model().count() == 1; }));
     EXPECT_EQ("terminal", model().rows()[0].id);
@@ -371,43 +383,129 @@ TEST_F(LaunchpadWindowTest, ResizingToANarrowOutputKeepsTheMenuAndSearchOnscreen
     EXPECT_FALSE(launchpad().isShown());
 }
 
-TEST_F(LaunchpadWindowTest, AlphabeticalListIgnoresGridOrderAndLaunchesTheLastVisibleRow)
+TEST_F(LaunchpadWindowTest, CategoriesFilterTheGridWithoutChangingPersonalFoldersOrGlobalSearch)
 {
-    // The index must include individual apps inside saved folders, never the folder itself.
-    directory.write("shell.conf", "[Launchpad]\norder=terminal, folder:1, app12\n"
+    directory.write("shell.conf", "[Launchpad]\norder=terminal, folder:1, app03, app12\n"
                     "Folder1/name=Tools\nFolder1/apps=app00, app02\n");
-    applications->add("terminal", "[Desktop Entry]\nType=Application\nName=Terminal\nExec=/nonexistent-test-terminal\n");
-    open(30);
+    applications->addSimple("app00", "Zebra Studio", {}, "Categories=Network;Graphics;Network;");
+    applications->addSimple("app02", "Alpha Paint", {}, "Categories=Graphics;");
+    applications->addSimple("app03", "A Browser", {}, "Categories=Network;WebBrowser;");
+    applications->addSimple("app04", "Audio player", {}, "Categories=AudioVideo;Audio;Video;");
+    applications->addSimple("app05", "Health Journal", {}, "Categories=HealthFitness;");
+    applications->addSimple("app06", "Unknown", {}, "Categories=X-Sample;graphics;");
+    applications->scan();
+    open(30); // 31 apps; two share a folder.
     launchpad().show();
     frame();
     ui::TestDriver driver(*launchpadWindow->window()->window(), [](const std::string &error) { ADD_FAILURE() << error; });
-    auto *list = driver.find<ui::ListView>("launchpad-alphabetical");
+    auto *list = driver.find<ui::ListView>("launchpad-categories");
     ASSERT_NE(list, nullptr);
     ASSERT_TRUE(list->isVisible());
-    EXPECT_EQ("terminal", model().rows().front().id);
-    ASSERT_EQ(31u, list->rowCount());
-    auto *first = list->itemForRow(0);
-    ASSERT_NE(first, nullptr);
-    EXPECT_EQ("launchpad-index:app00", first->name());
-    const auto inside = first->mapToWindow({first->geometry().width / 2, first->geometry().height / 2});
-    click(inside.x, inside.y, BTN_RIGHT);
+    EXPECT_EQ(6u, list->rowCount()); // All, Multimedia, Graphics, Network, Health and Other.
+    EXPECT_FALSE(driver.shows("launchpad-category:Office"));
+    auto select = [&](const char *id) { return driver.click(std::string("launchpad-category:") + id); };
+    auto ids = [&] {
+        std::vector<std::string> result;
+        for (const auto &row : model().rows()) result.push_back(row.id);
+        return result;
+    };
+    ASSERT_EQ("All", model().category());
+    const auto original = ids();
+    ASSERT_EQ("terminal", original[0]);
+    ASSERT_EQ("folder:1", original[1]);
+    view()->goToPage(1);
+    view()->stopSwipe();
+
+    ASSERT_TRUE(select("Graphics"));
+    EXPECT_EQ(0, view()->currentPage());
+    EXPECT_EQ("Graphics", model().category());
+    EXPECT_EQ((std::vector<std::string>{"app02", "app00"}), ids()); // alphabetical, including folder contents
+    EXPECT_EQ("folder:1", model().folderOf("app00"));
+    // Cross-category results are not writable indices into the personal grid.
+    model().move(1, 0);
+    model().removeFromFolder("app00");
+    EXPECT_TRUE(model().merge("app00", "app03", "Unwanted").empty());
+    EXPECT_EQ("folder:1", model().folderOf("app00"));
+    ASSERT_TRUE(select("Network"));
+    EXPECT_EQ((std::vector<std::string>{"app03", "app00"}), ids()); // no repeated row for the repeated tag
+    ASSERT_TRUE(select("AudioVideo"));
+    EXPECT_EQ((std::vector<std::string>{"app04"}), ids());
+    ASSERT_TRUE(select("HealthFitness"));
+    EXPECT_EQ((std::vector<std::string>{"app05"}), ids());
+    ASSERT_TRUE(select("Other"));
+    const auto other = ids();
+    EXPECT_NE(std::find(other.begin(), other.end(), "terminal"), other.end()); // missing Categories
+    EXPECT_NE(std::find(other.begin(), other.end(), "app06"), other.end());   // vendor/lowercase tags
+    EXPECT_EQ(std::find(other.begin(), other.end(), "app05"), other.end());
+
+    ASSERT_TRUE(select("Graphics"));
+    auto *search = view()->searchField();
+    search->setText("Terminal"); // Global, even though Terminal is in Other.
+    ASSERT_TRUE(test::runUntil([&] { return ids() == std::vector<std::string>{"terminal"}; }));
+    search->setText({});
+    ASSERT_TRUE(test::runUntil([&] { return ids() == std::vector<std::string>{"app02", "app00"}; }));
+    search->setText("Zebra");
+    ASSERT_TRUE(test::runUntil([&] { return ids() == std::vector<std::string>{"app00"}; }));
+    ASSERT_TRUE(select("All"));
+    EXPECT_TRUE(search->text().empty());
+    EXPECT_EQ(original, ids());
+    EXPECT_EQ(1, view()->currentPage());
+    ASSERT_NE(model().item("folder:1"), nullptr);
+    EXPECT_EQ(2u, model().item("folder:1")->children.size());
+    EXPECT_EQ("Tools", model().item("folder:1")->name);
+}
+
+TEST_F(LaunchpadWindowTest, KeysLaunchTheCategoryResultAndReopeningRestoresAll)
+{
+    applications->add("terminal", "[Desktop Entry]\nType=Application\nName=Terminal\n"
+                      "Exec=/nonexistent-test-terminal\nCategories=System;TerminalEmulator;\n");
+    applications->scan();
+    open();
+    launchpad().show();
     frame();
-    ASSERT_TRUE(view()->isMenuOpen());
-    key(KEY_ESC);
-    frame();
-    ASSERT_FALSE(view()->isMenuOpen());
-    ASSERT_TRUE(launchpad().isShown());
-    list->scrollToRow(30);
-    frame();
-    auto *row = list->itemForRow(30);
-    ASSERT_NE(row, nullptr);
-    EXPECT_EQ("launchpad-index:terminal", row->name());
+    ui::TestDriver driver(*launchpadWindow->window()->window(), [](const std::string &error) { ADD_FAILURE() << error; });
+    for (int i = 0; i < 10 && !driver.hasFocus("launchpad-category:All"); ++i)
+        key(KEY_TAB);
+    ASSERT_TRUE(driver.hasFocus("launchpad-category:All"));
+    key(KEY_END);
+    EXPECT_EQ("Other", model().category());
+    key(KEY_HOME);
+    EXPECT_EQ("All", model().category());
+    key(KEY_DOWN);
+    ASSERT_TRUE(driver.hasFocus("launchpad-category:System"));
+    ASSERT_EQ("System", model().category());
+    ASSERT_EQ(1, model().count());
+    ASSERT_EQ("terminal", model().rows().front().id);
     int launches = 0;
     auto launched = model().applicationLaunched.connect([&] { ++launches; });
-    const auto point = row->mapToWindow({row->geometry().width / 2, row->geometry().height / 2});
-    click(point.x, point.y);
+    key(KEY_RIGHT);
+    EXPECT_EQ(0, view()->selectedIndex());
+    key(KEY_ENTER);
     EXPECT_EQ(1, launches);
-    EXPECT_FALSE(launchpad().isShown());
+    ASSERT_FALSE(launchpad().isShown());
+    launchpad().show();
+    frame();
+    EXPECT_EQ("All", model().category());
+    EXPECT_EQ(31, model().count());
+}
+
+TEST_F(LaunchpadWindowTest, RemovingTheFinalAppFromACategoryRestoresAllAndRefreshesTheList)
+{
+    applications->addSimple("app00", "Test Application", {}, "Categories=Office;");
+    applications->scan();
+    open();
+    launchpad().show();
+    frame();
+    ui::TestDriver driver(*launchpadWindow->window()->window(), [](const std::string &error) { ADD_FAILURE() << error; });
+    ASSERT_TRUE(driver.click("launchpad-category:Office"));
+    ASSERT_EQ(1, model().count());
+    applications->addSimple("app00", "Test Application", {}, "Categories=Utility;");
+    applications->scan();
+    ASSERT_TRUE(test::runUntil([&] { frame(); return model().category() == "All" && model().count() == 31; }));
+    EXPECT_FALSE(driver.shows("launchpad-category:Office"));
+    ASSERT_TRUE(driver.click("launchpad-category:Utility"));
+    ASSERT_EQ(1, model().count());
+    EXPECT_EQ("app00", model().rows().front().id);
 }
 
 TEST_F(LaunchpadWindowTest, DrawsTheWindowedLauncherWithASampleCatalog)
@@ -418,22 +516,51 @@ TEST_F(LaunchpadWindowTest, DrawsTheWindowedLauncherWithASampleCatalog)
         snprintf(id, sizeof(id), "app%02d", i);
         applications->remove(id);
     }
-    const struct { const char *id; const char *name; const char *icon; } catalog[] = {
-        {"calculator", "Calculator", "cutefish-calculator"}, {"calendar", "Calendar", "calendar"},
-        {"camera", "Camera", "camera-photo"}, {"browser", "Chromium", "chromium"},
-        {"clock", "Clock", "cutefish-clock"}, {"documents", "Documents", "accessories-document-viewer"},
-        {"files", "Files", "system-file-manager"}, {"music", "Music", "cutefish-music"},
-        {"preview", "Preview", "cutefish-preview"}, {"screenshot", "Screenshot", "cutefish-screenshot"},
-        {"settings", "Settings", "preferences-system"}, {"monitor", "System Monitor", "system-monitor"},
-        {"editor", "Text Editor", "text-editor"}, {"video", "Video Player", "cutefish-videoplayer"}
+    // When producing a localized preview, read the build's staged gettext
+    // catalog, not files installed on the tester's desktop.
+    struct PreviewDomain {
+        std::string original = textdomain(nullptr);
+        std::string directory = bindtextdomain("cutefish-compositor", nullptr);
+        PreviewDomain()
+        {
+            if (auto *root = std::getenv("CUTEFISH_LAUNCHPAD_PREVIEW_LOCALEDIR")) {
+                bindtextdomain("cutefish-compositor", root);
+                textdomain("cutefish-compositor");
+            }
+        }
+        ~PreviewDomain()
+        {
+            textdomain(original.c_str());
+            bindtextdomain("cutefish-compositor", directory.c_str());
+        }
+    } previewDomain;
+    const bool ru = std::string(gettext("Categories")) == "Категории";
+    const struct { const char *id, *name, *russian, *icon, *category; } catalog[] = {
+        {"calculator", "Calculator", "Калькулятор", "cutefish-calculator", "Utility"},
+        {"calendar", "Calendar", "Календарь", "calendar", "Office"},
+        {"camera", "Camera", "Камера", "camera-photo", "AudioVideo"},
+        {"browser", "Chromium", "Chromium", "chromium", "Network"},
+        {"clock", "Clock", "Часы", "cutefish-clock", "Utility"},
+        {"documents", "Documents", "Документы", "accessories-document-viewer", "Office"},
+        {"files", "Files", "Файлы", "system-file-manager", "System"},
+        {"music", "Music", "Музыка", "cutefish-music", "AudioVideo;Audio"},
+        {"preview", "Preview", "Просмотр", "cutefish-preview", "Graphics"},
+        {"screenshot", "Screenshot", "Снимок экрана", "cutefish-screenshot", "Graphics;Utility"},
+        {"settings", "Settings", "Настройки", "preferences-system", "Settings"},
+        {"monitor", "System Monitor", "Монитор системы", "system-monitor", "System"},
+        {"editor", "Text Editor", "Редактор текста", "text-editor", "Utility"},
+        {"video", "Video Player", "Видеоплеер", "cutefish-videoplayer", "AudioVideo;Video"}
     };
     for (const auto &app : catalog)
-        applications->addSimple(app.id, app.name, app.icon);
+        applications->addSimple(app.id, ru ? app.russian : app.name, app.icon,
+                                std::string("Categories=") + app.category + ";\n");
+    applications->addSimple("terminal", ru ? "Терминал" : "Terminal", "utilities-terminal", "Categories=System;");
     applications->scan();
-    // The saved grid is personal: put Files and Terminal first and file two
-    // utilities together. The index still lists every application by name.
-    directory.write("shell.conf", "[Launchpad]\norder=files, terminal, folder:1, browser\n"
-                    "Folder1/name=Utilities\nFolder1/apps=calculator, screenshot\n");
+    // List all top-level items explicitly so the preview isn't full of "new" badges.
+    const std::string folderName = ru ? "Утилиты" : "Utilities";
+    directory.write("shell.conf", "[Launchpad]\norder=files, terminal, folder:1, browser, calendar, camera, "
+                    "clock, documents, music, preview, settings, monitor, editor, video\nFolder1/name="
+                    + folderName + "\nFolder1/apps=calculator, screenshot\n");
     open(int(std::size(catalog))); // + Terminal, - one row for the folder.
     ASSERT_EQ("files", model().rows()[0].id);
     ASSERT_EQ("folder:1", model().rows()[2].id);
@@ -446,6 +573,9 @@ TEST_F(LaunchpadWindowTest, DrawsTheWindowedLauncherWithASampleCatalog)
     };
     const auto previous = ui::Theme::current();
     const ui::Image light = grab(ui::Theme::light());
+    ui::TestDriver driver(*launchpadWindow->window()->window(), [](const std::string &error) { ADD_FAILURE() << error; });
+    EXPECT_TRUE(driver.click("launchpad-category:System"));
+    EXPECT_EQ(3, model().count()); // The screenshot demonstrates selecting a category, not just its labels.
     const ui::Image dark = grab(ui::Theme::dark());
     ui::Theme::setCurrent(previous);
     ASSERT_FALSE(light.isNull());

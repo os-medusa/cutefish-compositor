@@ -23,6 +23,7 @@ namespace cutefish::ui {
 class Label;
 class Menu;
 class ListView;
+class ComboBox;
 } // namespace cutefish::ui
 
 namespace cutefish::shell {
@@ -30,6 +31,7 @@ namespace cutefish::shell {
 class ApplicationBadges;
 class Launchpad;
 class LaunchpadCell;
+struct LaunchpadCategory;
 class LaunchpadFolderView;
 class LaunchpadPageIndicator;
 class LaunchpadSearchField;
@@ -141,11 +143,9 @@ private:
     void setMergeTarget(const std::string &id);
     void setHovered(const std::string &id);
     void updateBackdrop();
-    void syncIndex();
-    struct IndexEntry {
-        std::string id, name, icon;
-        bool operator==(const IndexEntry &) const = default;
-    };
+    void syncCategories();
+    void updateCategorySelection();
+    void selectCategory(const std::string &id);
     void retranslate();
     void retire(std::unique_ptr<ui::View> view);
 
@@ -158,10 +158,12 @@ private:
     LaunchpadMetrics m_metrics;
     bool m_shown = false;
 
-    ui::ListView *m_index = nullptr;
-    ui::Label *m_indexTitle = nullptr;
+    ui::ComboBox *m_categoryPicker = nullptr;
+    ui::ListView *m_categoriesList = nullptr;
+    ui::Label *m_categoriesTitle = nullptr;
     ui::Label *m_gridTitle = nullptr;
-    std::vector<IndexEntry> m_indexEntries;
+    std::vector<const LaunchpadCategory *> m_categories;
+    int m_homePage = 0;
     Pages *m_pagesView = nullptr;
     std::vector<Page *> m_pages;
     std::map<std::string, LaunchpadCell *> m_cells;

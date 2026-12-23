@@ -10,7 +10,8 @@
 #include <utility>
 
 #include "base/i18n.h"
-#include "base/locale.h"
+#include "base/strings.h"
+#include "shell/launchpad/launchpad_category.h"
 #include "render/renderer.h"
 #include "core/main_loop.h"
 #include "shell/common/application_badges.h"
@@ -23,6 +24,7 @@
 #include "shell/launchpad/launchpad_wallpaper.h"
 #include "ui/application.h"
 #include "ui/button.h"
+#include "ui/combo_box.h"
 #include "ui/list_view.h"
 #include "ui/drag.h"
 #include "ui/icon.h"
@@ -43,57 +45,57 @@ static ui::RectF asViewRect(const base::Rect &r)
     return {double(r.x()), double(r.y()), double(r.width()), double(r.height())};
 }
 
-// This list is an alternative way into the same catalogue, not a second
-// launch history. Rows are recycled by the toolkit as the list scrolls.
-class IndexRow final : public ui::Button
+class CategoryRow final : public ui::Button
 {
 public:
-    std::function<void(ui::PointF)> onContext;
-    IndexRow()
+    std::function<bool(uint32_t)> onNavigate;
+
+    CategoryRow()
     {
         setTracksHover(true);
-        m_icon = addChild<FileThemeIcon>(std::string(), 24);
+        m_icon = addChild<FileThemeIcon>(std::string(), 20);
         m_label = addChild<ui::Label>();
         m_label->setFontSize(13);
         m_label->setElide(ui::Label::Elide::Right);
     }
-    void bind(const std::string &id, const std::string &name, const std::string &icon)
+    void bind(const LaunchpadCategory &category, bool selected)
     {
-        setName("launchpad-index:" + id);
-        m_icon->setIconName(icon.empty() ? "application-x-desktop" : icon);
-        m_label->setText(name);
+        setName(std::string("launchpad-category:") + category.id);
+        m_icon->setIconName(category.icon);
+        m_label->setText(tr(category.label));
+        m_label->setWeight(selected ? 600 : 400);
+        m_selected = selected;
+        requestPaint();
     }
 protected:
     void layout() override
     {
         const auto r = localRect();
-        m_icon->setGeometry({6, (r.height - 24) / 2, 24, 24});
-        m_label->setGeometry({38, 0, std::max(0., r.width - 44), r.height});
+        m_icon->setGeometry({10, (r.height - 20) / 2, 20, 20});
+        const double line = std::min(r.height, std::ceil(m_label->sizeHint().height));
+        m_label->setGeometry({39, std::round((r.height - line) / 2), std::max(0., r.width - 46), line});
     }
-    void pointerPress(const ui::PointerEvent &event) override
+    bool keyPress(const ui::KeyEvent &event) override
     {
-        m_rightPressed = event.button == ui::MouseButton::Right;
-        if (!m_rightPressed)
-            ui::Button::pointerPress(event);
-    }
-    void pointerRelease(const ui::PointerEvent &event) override
-    {
-        if (event.button == ui::MouseButton::Right) {
-            const bool open = std::exchange(m_rightPressed, false) && localRect().contains(event.position);
-            if (open && onContext)
-                onContext(mapToWindow(event.position));
-        } else {
-            ui::Button::pointerRelease(event);
-        }
+        // Scrolling the list may recycle and rebind this row during navigation.
+        const auto navigate = onNavigate;
+        if (event.modifiers == ui::NoModifier && navigate && navigate(event.key))
+            return true;
+        return ui::Button::keyPress(event);
     }
     void hoverChanged() override { requestPaint(); }
     void paint(ui::Painter &painter) override
     {
-        if (isHovered() || hasFocus())
-            painter.fillRoundedRect(localRect(), 7, ui::Theme::current().highlight.withAlpha(hasFocus() ? 0.24 : 0.14));
+        const auto accent = ui::Theme::current().highlight;
+        if (m_selected || hasFocus() || isHovered())
+            painter.fillRoundedRect(localRect(), 7, accent.withAlpha(m_selected ? 0.20 : 0.11));
+        if (m_selected)
+            painter.fillRoundedRect({2, (localRect().height - 14) / 2, 3, 14}, 1.5, accent);
+        if (hasFocus())
+            painter.strokeRoundedRect(localRect().adjusted(0.5, 0.5, -0.5, -0.5), 7, accent);
     }
 private:
-    bool m_rightPressed = false;
+    bool m_selected = false;
     FileThemeIcon *m_icon;
     ui::Label *m_label;
 };
@@ -191,16 +193,43 @@ LaunchpadView::LaunchpadView(Launchpad &launchpad, LaunchpadWallpaper &wallpaper
     setClipsChildren(true);
     setChildClipRadius(LaunchpadMetrics::kPanelRadius);
     m_pagesView->setClipsChildren(true);
-    m_index = addChild<ui::ListView>();
-    m_index->setName("launchpad-alphabetical");
-    m_index->setRowHeight(34);
-    m_index->createItem = [] { return std::make_unique<IndexRow>(); };
-    m_index->bindItem = [this](ui::View *view, size_t row) {
-        auto *item = static_cast<IndexRow *>(view);
-        const auto &entry = m_indexEntries.at(row);
-        item->bind(entry.id, entry.name, entry.icon);
-        item->onContext = [this, id = entry.id](ui::PointF pos) { openMenu(id, pos); };
-        item->onClicked = [this, id = entry.id] { m_launchpad.applications().launch(id); };
+    m_categoriesList = addChild<ui::ListView>();
+    m_categoriesList->setName("launchpad-categories");
+    m_categoriesList->setRowHeight(34);
+    m_categoriesList->createItem = [] { return std::make_unique<CategoryRow>(); };
+    m_categoriesList->bindItem = [this](ui::View *view, size_t row) {
+        auto *button = static_cast<CategoryRow *>(view);
+        const auto *group = m_categories.at(row);
+        const auto &selected = m_launchpad.applications().category();
+        button->bind(*group, isSearching() ? std::string_view(group->id) == "All" : selected == group->id);
+        button->onClicked = [this, group] { selectCategory(group->id); };
+        button->onNavigate = [this, row](uint32_t key) {
+            const size_t last = m_categories.size() - 1;
+            size_t next = row;
+            switch (key) {
+            case ui::key::Up: next = row == 0 ? 0 : row - 1; break;
+            case ui::key::Down: next = std::min(last, row + 1); break;
+            case ui::key::Home: next = 0; break;
+            case ui::key::End: next = last; break;
+            case ui::key::Right:
+                setFocus();
+                if (m_launchpad.applications().count() > 0)
+                    setSelectedIndex(std::max(0, currentPage()) * m_metrics.pageCount);
+                return true;
+            default: return false;
+            }
+            selectCategory(m_categories[next]->id);
+            m_categoriesList->scrollToRow(next);
+            if (auto *button = m_categoriesList->itemForRow(next))
+                button->setFocus();
+            return true;
+        };
+    };
+    m_categoryPicker = addChild<ui::ComboBox>();
+    m_categoryPicker->setName("launchpad-category-picker");
+    m_categoryPicker->onActivated = [this](int i) {
+        if (i >= 0 && size_t(i) < m_categories.size())
+            selectCategory(m_categories[size_t(i)]->id);
     };
     auto title = [this](const char *name, const std::string &text) {
         auto *label = addChild<ui::Label>(text);
@@ -210,7 +239,7 @@ LaunchpadView::LaunchpadView(Launchpad &launchpad, LaunchpadWallpaper &wallpaper
         label->setElide(ui::Label::Elide::Right);
         return label;
     };
-    m_indexTitle = title("launchpad-index-title", tr("Alphabetical"));
+    m_categoriesTitle = title("launchpad-categories-title", tr("Categories"));
     m_gridTitle = title("launchpad-grid-title", tr("My apps"));
     m_search = addChild<LaunchpadSearchField>();
     m_notFound = addChild<ui::Label>(tr("Not found"));
@@ -266,8 +295,8 @@ LaunchpadView::LaunchpadView(Launchpad &launchpad, LaunchpadWallpaper &wallpaper
     m_search->onKey = [this](uint32_t key) { return searchKey(key); };
 
     LaunchpadModel &model = m_launchpad.applications();
-    m_subscriptions.push_back(model.catalogChanged.connect([this] { syncIndex(); }));
-    syncIndex();
+    m_subscriptions.push_back(model.catalogChanged.connect([this] { syncCategories(); }));
+    syncCategories();
     const auto changed = [this] { syncCells(); };
     m_subscriptions.push_back(model.rowsInserted.connect([changed](int, int) { changed(); }));
     m_subscriptions.push_back(model.rowsRemoved.connect([changed](int, int) { changed(); }));
@@ -319,6 +348,8 @@ void LaunchpadView::setShown(bool shown)
     m_searchTimer.stop();
     m_search->setText({});
     applySearch({});
+    if (m_launchpad.applications().category() != "All")
+        selectCategory("All");
     setSelectedIndex(-1);
     m_backgroundPressed = false;
     m_flicking = false;
@@ -336,7 +367,7 @@ bool LaunchpadView::acceptsFocus() const
 
 bool LaunchpadView::isSearching() const
 {
-    return !m_search->text().empty();
+    return !base::strings::trimmed(m_search->text()).empty();
 }
 
 LaunchpadCell *LaunchpadView::cell(const std::string &id) const
@@ -376,7 +407,7 @@ ui::Menu *LaunchpadView::menu() const
 
 bool LaunchpadView::isMenuOpen() const
 {
-    return m_menu && m_menu->isOpen();
+    return (m_menu && m_menu->isOpen()) || m_categoryPicker->isMenuOpen();
 }
 
 std::vector<ui::PointF> LaunchpadView::indicatorDots() const
@@ -401,13 +432,19 @@ void LaunchpadView::layout()
     const bool changed = !(metrics == m_metrics);
     m_metrics = metrics;
     m_pagesView->setGeometry(asViewRect(metrics.gridArea));
-    m_gridTitle->setGeometry(asViewRect(metrics.gridHeader));
     const auto &side = metrics.sidebar;
-    m_indexTitle->setVisible(side.width() > 0);
-    m_index->setVisible(side.width() > 0);
-    m_indexTitle->setGeometry({double(side.x() + 4), double(side.y()), double(std::max(0, side.width() - 4)),
+    const bool compact = side.width() == 0;
+    const auto header = asViewRect(metrics.gridHeader);
+    m_categoryPicker->setVisible(compact);
+    const double pickerWidth = std::min(190.0, compact && isSearching() ? header.width * 0.47 : header.width);
+    m_categoryPicker->setGeometry({header.x, header.y, pickerWidth, header.height});
+    m_gridTitle->setVisible(!compact || isSearching());
+    m_gridTitle->setGeometry(compact ? header.adjusted(pickerWidth + 8, 0, 0, 0) : header);
+    m_categoriesTitle->setVisible(side.width() > 0);
+    m_categoriesList->setVisible(side.width() > 0);
+    m_categoriesTitle->setGeometry({double(side.x() + 4), double(side.y()), double(std::max(0, side.width() - 4)),
                               double(metrics.gridHeader.height())});
-    m_index->setGeometry(asViewRect(side.adjusted(0, metrics.gridHeader.height(), 0, 0)));
+    m_categoriesList->setGeometry(asViewRect(side.adjusted(0, metrics.gridHeader.height(), 0, 0)));
 
     const base::Rect row = m_metrics.searchRow;
     m_search->setMetrics(m_metrics);
@@ -463,34 +500,64 @@ void LaunchpadView::retranslate()
 {
     if (m_menu)
         m_menu->close();
-    m_indexTitle->setText(tr("Alphabetical"));
-    m_gridTitle->setText(isSearching() ? tr("Search results") : tr("My apps"));
+    m_categoriesTitle->setText(tr("Categories"));
+    syncCategories();
     m_search->retranslate();
     m_notFound->setText(tr("Not found"));
     requestLayout();
 }
 
-void LaunchpadView::syncIndex()
+void LaunchpadView::syncCategories()
 {
-    std::vector<IndexEntry> entries;
-    auto append = [&](const LaunchpadItem &item) { entries.push_back({item.id, item.name, item.iconName}); };
-    for (const auto &item : m_launchpad.applications().allItems()) {
-        if (item.isFolder())
-            for (const auto &child : item.children)
-                append(child);
-        else
-            append(item);
+    const auto &available = m_launchpad.applications().availableCategories();
+    std::vector<std::string> names, icons;
+    m_categories.clear();
+    for (const auto &group : kLaunchpadCategories) {
+        if (!available.count(group.id))
+            continue;
+        m_categories.push_back(&group);
+        names.push_back(tr(group.label));
+        icons.emplace_back(group.icon);
     }
-    const auto &locale = base::Locale::system();
-    std::sort(entries.begin(), entries.end(), [&](const IndexEntry &a, const IndexEntry &b) {
-        const auto order = locale.compare(a.name, b.name);
-        return order == 0 ? a.id < b.id : order < 0;
-    });
-    if (entries == m_indexEntries)
-        return;
-    m_indexEntries = std::move(entries);
-    m_index->setRowCount(m_indexEntries.size());
-    m_index->reload();
+    m_categoryPicker->setItems(std::move(names));
+    m_categoryPicker->setItemIcons(std::move(icons));
+    m_categoriesList->setRowCount(m_categories.size());
+    updateCategorySelection();
+}
+
+void LaunchpadView::updateCategorySelection()
+{
+    const auto &selected = m_launchpad.applications().category();
+    const std::string displayId = isSearching() ? "All" : selected;
+    for (size_t i = 0; i < m_categories.size(); ++i) {
+        const auto &group = *m_categories[i];
+        if (displayId != group.id)
+            continue;
+        m_categoryPicker->setCurrentIndex(int(i));
+        m_gridTitle->setText(isSearching() ? tr("Search results")
+                                          : selected == "All" ? tr("My apps") : tr(group.label));
+        break;
+    }
+    m_categoriesList->reload();
+}
+
+void LaunchpadView::selectCategory(const std::string &id)
+{
+    auto &model = m_launchpad.applications();
+    closeFolder();
+    m_searchTimer.stop();
+    m_search->setText({});
+    if (id != model.category()) {
+        if (model.category() == "All")
+            m_homePage = std::max(0, currentPage());
+        stopSwipe();
+        m_slide.finish();
+        model.setCategory(id);
+        jumpToPage(model.category() == "All" ? m_homePage : 0);
+        setSelectedIndex(-1);
+    }
+    updateCategorySelection();
+    setFocus();
 }
 
 void LaunchpadView::syncCells()
@@ -833,8 +900,9 @@ void LaunchpadView::closeFolder()
     m_folder->close();
 }
 
-void LaunchpadView::applySearch(const std::string &text)
+void LaunchpadView::applySearch(const std::string &input)
 {
+    const std::string text(base::strings::trimmed(input));
     if (!text.empty())
         closeFolder();
     if (!text.empty() && m_pageBeforeSearch < 0)
@@ -860,9 +928,10 @@ void LaunchpadView::flushSearch()
 
 void LaunchpadView::searchTextChanged()
 {
-    m_gridTitle->setText(isSearching() ? tr("Search results") : tr("My apps"));
+    updateCategorySelection();
+    requestLayout();
     m_notFound->setVisible(isSearching() && m_launchpad.applications().count() == 0);
-    if (m_search->text().empty()) {
+    if (!isSearching()) {
         m_searchTimer.stop();
         applySearch({});
     } else {
@@ -1075,7 +1144,7 @@ void LaunchpadView::openMenu(std::string id, ui::PointF windowPosition, Launchpa
         menu->addItem(tr("Ungroup"), [&model, id] { model.ungroupFolder(id); });
     } else {
         menu->addItem(tr("Open"), [&launchpad, id] { launchpad.applications().launch(id); });
-        if (!isSearching()) {
+        if (!isSearching() && !model.isFiltered()) {
             const std::string current = model.folderOf(id);
             if (current.empty()) {
                 menu->addItem(tr("New Folder"), [this, &model, id] {
@@ -1122,7 +1191,7 @@ void LaunchpadView::openMenu(std::string id, ui::PointF windowPosition, Launchpa
 
 bool LaunchpadView::startCellDrag(LaunchpadCell *cell, ui::View *icon)
 {
-    if (isSearching() || !m_draggedId.empty())
+    if (isSearching() || m_launchpad.applications().isFiltered() || !m_draggedId.empty())
         return false;
     ui::DragSource source;
     source.mimeTypes = {kDesktopIdMimeType};
@@ -1349,9 +1418,9 @@ void LaunchpadView::updateDragTarget(ui::PointF position)
 
     int edge = 0;
     bool inEdge = false;
-    if (m_shown && !isSearching() && pageTotal() > 1) {
+    if (m_shown && !m_launchpad.applications().isFiltered() && !isSearching() && pageTotal() > 1) {
         // Inside the grid, just outside the first/last icon column. The
-        // alphabetical list is not a drop target or a page-switch hot zone.
+        // category list is not a drop target or a page-switch hot zone.
         const double left = m_metrics.gridArea.x();
         const double right = m_metrics.gridArea.right();
         if (position.x >= left - m_metrics.outerMarginH && position.x < left + 7) {
@@ -1372,7 +1441,7 @@ void LaunchpadView::updateDragTarget(ui::PointF position)
 
     std::string hovered;
     std::string mergeTarget;
-    if (!inEdge && !isSearching() && m_currentPage >= 0) {
+    if (!inEdge && !m_launchpad.applications().isFiltered() && !isSearching() && m_currentPage >= 0) {
         const base::Rect grid = m_metrics.pageGrid();
         const double x = position.x - (pageX(m_currentPage) - m_contentX);
         if (x >= grid.x() && position.y >= grid.y() && x < grid.x() + grid.width()

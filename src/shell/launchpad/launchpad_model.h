@@ -32,6 +32,9 @@ struct LaunchpadItem {
     // Never empty for a folder; empty for an application.
     std::vector<LaunchpadItem> children;
 
+    // Derived from the installed desktop entry, never persisted in shell.conf.
+    std::vector<std::string> categories;
+
     static constexpr const char *kFolderPrefix = "folder:";
     static bool isFolderId(const std::string &id) { return id.rfind(kFolderPrefix, 0) == 0; }
     bool isFolder() const { return isFolderId(id); }
@@ -57,6 +60,10 @@ public:
     int count() const { return int(m_rows.rows().size()); }
     const std::vector<LaunchpadItem> &allItems() const { return m_items; }
 
+    const std::string &category() const { return m_category; }
+    const std::set<std::string> &availableCategories() const { return m_availableCategories; }
+    void setCategory(const std::string &id);
+    bool isFiltered() const { return !m_searchKey.empty() || m_category != "All"; }
     void search(const std::string &key);
     // -1 for none, also for an application in a folder.
     int findById(const std::string &id) const;
@@ -127,6 +134,8 @@ private:
     std::vector<Absent> m_absent;
     SyncedList<LaunchpadItem> m_rows;
     std::string m_searchKey;
+    std::string m_category = "All";
+    std::set<std::string> m_availableCategories {"All"};
     std::set<std::string> m_openedUnknownIds;
     bool m_loaded = false;
     bool m_firstLoad = false;

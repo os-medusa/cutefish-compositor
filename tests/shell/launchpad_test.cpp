@@ -60,6 +60,25 @@ protected:
 
 } // namespace
 
+TEST_F(LaunchpadTest, NoDisplayDoesNotLeakThroughCategoriesFoldersOrGlobalSearch)
+{
+    applications.addSimple("alpha", "Visible game", "", "Categories=Game;\n");
+    applications.addSimple("helper", "Helper", "", "Categories=Game;Development;\nNoDisplay=true\n");
+    start("[Launchpad]\norder=folder:1, zeta\nFolder1/name=Tools\nFolder1/apps=alpha, helper, mid\n");
+    applications.scan();
+    ASSERT_TRUE(test::runUntil([&] { return model().count() == 2; }));
+    const auto *folder = model().item("folder:1");
+    ASSERT_NE(folder, nullptr);
+    ASSERT_EQ(folder->children.size(), 2u);
+    EXPECT_EQ(folder->children[0].id, "alpha");
+    EXPECT_EQ(folder->children[1].id, "mid");
+    EXPECT_FALSE(model().availableCategories().count("Development"));
+    model().setCategory("Game");
+    EXPECT_EQ(ids(), (std::vector<std::string>{"alpha"}));
+    model().search("Helper");
+    EXPECT_TRUE(ids().empty());
+}
+
 TEST_F(LaunchpadTest, SortsTheFirstListAndKeepsTheUsersOrderAfter)
 {
     start();

@@ -1,6 +1,7 @@
 add_library(cutefish-shell-launchpad STATIC
     launchpad.cpp
     launchpad.h
+    launchpad_category.h
     launchpad_model.cpp
     launchpad_model.h
 )

@@ -335,9 +335,6 @@ msgstr ""
 msgid "Remove"
 msgstr ""
 
-#: src/shell/launchpad/launchpad_search_field.cpp
-msgid "Search"
-msgstr ""
 
 #: src/shell/launchpad/launchpad_view.cpp
 msgid "New Folder"
@@ -817,9 +814,6 @@ msgstr ""
 msgid "overview;windows;desktops;desks;switch;"
 msgstr ""
 
-#: src/shell/launchpad/launchpad_view.cpp
-msgid "Alphabetical"
-msgstr ""
 
 #: src/shell/launchpad/launchpad_view.cpp
 msgid "My apps"
@@ -827,4 +821,64 @@ msgstr ""
 
 #: src/shell/launchpad/launchpad_view.cpp
 msgid "Search results"
+msgstr ""
+
+#: src/shell/launchpad/launchpad_view.cpp
+msgid "Categories"
+msgstr ""
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "All applications"
+msgstr ""
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Multimedia"
+msgstr ""
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Development"
+msgstr ""
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Education"
+msgstr ""
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Games"
+msgstr ""
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Graphics"
+msgstr ""
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Internet"
+msgstr ""
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Office"
+msgstr ""
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Science"
+msgstr ""
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Health and fitness"
+msgstr ""
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "System"
+msgstr ""
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Utilities"
+msgstr ""
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Other"
+msgstr ""
+
+#: src/shell/launchpad/launchpad_search_field.cpp
+msgid "Search all applications"
 msgstr ""

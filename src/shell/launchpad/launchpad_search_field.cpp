@@ -91,7 +91,7 @@ LaunchpadSearchField::LaunchpadSearchField()
     m_placeholder = addChild<ui::View>();
     m_placeholder->setOpacity(0.6);
     m_glyph = m_placeholder->addChild<ui::Icon>("search");
-    m_label = m_placeholder->addChild<ui::Label>(tr("Search"));
+    m_label = m_placeholder->addChild<ui::Label>(tr("Search all applications"));
 }
 
 LaunchpadSearchField::~LaunchpadSearchField() = default;
@@ -118,7 +118,7 @@ void LaunchpadSearchField::focusField()
 
 void LaunchpadSearchField::retranslate()
 {
-    m_label->setText(tr("Search"));
+    m_label->setText(tr("Search all applications"));
     layoutPlaceholder();
 }
 

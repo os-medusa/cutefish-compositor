@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include "shell/launchpad/launchpad_model.h"
+#include "shell/launchpad/launchpad_category.h"
 
 #include <algorithm>
 #include <cstring>
@@ -30,6 +31,7 @@ static void updateItem(LaunchpadItem *item, const base::DesktopEntry &entry)
     item->genericName = entry.genericName;
     item->comment = entry.comment;
     item->iconName = entry.icon;
+    item->categories = launchpadCategories(entry.categories);
 }
 
 static std::string absolutePath(const std::string &path)
@@ -50,11 +52,11 @@ LaunchpadModel::LaunchpadModel(Applications &applications, ApplicationLauncher &
     , m_rows(*this, [](const LaunchpadItem &item) { return item.id; },
              [](const LaunchpadItem &a, const LaunchpadItem &b) {
                  return a.name == b.name && a.genericName == b.genericName && a.comment == b.comment
-                         && a.iconName == b.iconName && a.newInstalled == b.newInstalled
+                         && a.iconName == b.iconName && a.categories == b.categories && a.newInstalled == b.newInstalled
                          && std::equal(a.children.begin(), a.children.end(), b.children.begin(),
                                        b.children.end(), [](const LaunchpadItem &x, const LaunchpadItem &y) {
                                            return x.id == y.id && x.name == y.name && x.iconName == y.iconName
-                                                   && x.newInstalled == y.newInstalled;
+                                                   && x.categories == y.categories && x.newInstalled == y.newInstalled;
                                        });
              })
 {
@@ -212,6 +214,15 @@ void LaunchpadModel::endReorder(bool keep)
         delaySave();
 }
 
+void LaunchpadModel::setCategory(const std::string &id)
+{
+    const std::string next = m_availableCategories.count(id) ? id : "All";
+    if (next == m_category)
+        return;
+    m_category = next;
+    updateRows();
+}
+
 void LaunchpadModel::search(const std::string &key)
 {
     const std::string trimmed(base::strings::trimmed(key));
@@ -223,14 +234,17 @@ void LaunchpadModel::search(const std::string &key)
 
 void LaunchpadModel::updateRows()
 {
-    if (m_searchKey.empty()) {
+    if (!isFiltered()) {
         m_rows.sync(m_items);
         return;
     }
     std::vector<LaunchpadItem> results;
     const auto match = [this, &results](const LaunchpadItem &item) {
-        if (containsIgnoringCase(item.name, m_searchKey) || containsIgnoringCase(item.genericName, m_searchKey)
-            || containsIgnoringCase(item.comment, m_searchKey) || containsIgnoringCase(item.id, m_searchKey))
+        const bool include = m_searchKey.empty()
+                ? std::find(item.categories.begin(), item.categories.end(), m_category) != item.categories.end()
+                : containsIgnoringCase(item.name, m_searchKey) || containsIgnoringCase(item.genericName, m_searchKey)
+                        || containsIgnoringCase(item.comment, m_searchKey) || containsIgnoringCase(item.id, m_searchKey);
+        if (include)
             results.push_back(item);
     };
     for (const LaunchpadItem &item : m_items) {
@@ -238,6 +252,13 @@ void LaunchpadModel::updateRows()
             match(item);
         for (const LaunchpadItem &child : item.children)
             match(child);
+    }
+    if (m_searchKey.empty()) {
+        const auto &locale = base::Locale::system();
+        std::sort(results.begin(), results.end(), [&](const LaunchpadItem &a, const LaunchpadItem &b) {
+            const int order = locale.compare(a.name, b.name);
+            return order == 0 ? a.id < b.id : order < 0;
+        });
     }
     m_rows.sync(results);
 }
@@ -279,7 +300,7 @@ void LaunchpadModel::move(int from, int to)
 {
     // Indices are into the whole list, which the rows are only outside a
     // search.
-    if (from == to || !m_searchKey.empty())
+    if (from == to || isFiltered())
         return;
     if (from < 0 || to < 0 || size_t(from) >= m_items.size() || size_t(to) >= m_items.size())
         return;
@@ -429,7 +450,7 @@ void LaunchpadModel::changed()
 std::string LaunchpadModel::createFolder(const std::string &id, const std::string &name)
 {
     const int index = findById(id);
-    if (!m_searchKey.empty() || index < 0 || m_items[size_t(index)].isFolder())
+    if (isFiltered() || index < 0 || m_items[size_t(index)].isFolder())
         return {};
     LaunchpadItem folder;
     folder.id = newFolderId();
@@ -442,7 +463,7 @@ std::string LaunchpadModel::createFolder(const std::string &id, const std::strin
 
 std::string LaunchpadModel::merge(const std::string &id, const std::string &target, const std::string &name)
 {
-    if (!m_searchKey.empty() || id == target || LaunchpadItem::isFolderId(id) || findById(target) < 0
+    if (isFiltered() || id == target || LaunchpadItem::isFolderId(id) || findById(target) < 0
         || folderOf(id) == target)
         return {};
     std::optional<LaunchpadItem> app = takeApplication(id);
@@ -466,7 +487,7 @@ std::string LaunchpadModel::merge(const std::string &id, const std::string &targ
 void LaunchpadModel::removeFromFolder(const std::string &id)
 {
     const std::string folder = folderOf(id);
-    if (!m_searchKey.empty() || folder.empty())
+    if (isFiltered() || folder.empty())
         return;
     const int index = findById(folder);
     const size_t count = m_items.size();
@@ -479,7 +500,7 @@ void LaunchpadModel::removeFromFolder(const std::string &id)
 void LaunchpadModel::moveInFolder(const std::string &folder, int from, int to)
 {
     const int index = findById(folder);
-    if (!m_searchKey.empty() || index < 0 || from == to)
+    if (isFiltered() || index < 0 || from == to)
         return;
     auto &children = m_items[size_t(index)].children;
     if (from < 0 || to < 0 || size_t(from) >= children.size() || size_t(to) >= children.size())
@@ -502,7 +523,7 @@ void LaunchpadModel::renameFolder(const std::string &folder, const std::string &
 void LaunchpadModel::ungroupFolder(const std::string &folder)
 {
     const int index = findById(folder);
-    if (!m_searchKey.empty() || index < 0 || !m_items[size_t(index)].isFolder())
+    if (isFiltered() || index < 0 || !m_items[size_t(index)].isFolder())
         return;
     std::vector<LaunchpadItem> children = std::move(m_items[size_t(index)].children);
     m_items.erase(m_items.begin() + index);
@@ -700,6 +721,20 @@ bool LaunchpadModel::reconcile()
     }
 
     m_items = std::move(updated);
+    m_availableCategories = {"All"};
+    const auto collect = [this](const LaunchpadItem &app) {
+        m_availableCategories.insert(app.categories.begin(), app.categories.end());
+    };
+    for (const auto &item : m_items) {
+        if (item.isFolder()) {
+            for (const auto &child : item.children)
+                collect(child);
+        } else {
+            collect(item);
+        }
+    }
+    if (!m_availableCategories.count(m_category))
+        m_category = "All";
     catalogChanged();
     return true;
 }

@@ -332,9 +332,6 @@ msgstr "Очистить Корзину"
 msgid "Remove"
 msgstr "Удалить"
 
-#: src/shell/launchpad/launchpad_search_field.cpp
-msgid "Search"
-msgstr "Поиск"
 
 #: src/shell/launchpad/launchpad_view.cpp
 msgid "New Folder"
@@ -820,9 +817,6 @@ msgstr ""
 msgid "overview;windows;desktops;desks;switch;"
 msgstr ""
 
-#: src/shell/launchpad/launchpad_view.cpp
-msgid "Alphabetical"
-msgstr "По алфавиту"
 
 #: src/shell/launchpad/launchpad_view.cpp
 msgid "My apps"
@@ -831,3 +825,63 @@ msgstr "Мои приложения"
 #: src/shell/launchpad/launchpad_view.cpp
 msgid "Search results"
 msgstr "Результаты поиска"
+
+#: src/shell/launchpad/launchpad_view.cpp
+msgid "Categories"
+msgstr "Категории"
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "All applications"
+msgstr "Все приложения"
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Multimedia"
+msgstr "Мультимедиа"
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Development"
+msgstr "Разработка"
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Education"
+msgstr "Образование"
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Games"
+msgstr "Игры"
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Graphics"
+msgstr "Графика"
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Internet"
+msgstr "Интернет"
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Office"
+msgstr "Офис"
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Science"
+msgstr "Наука"
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Health and fitness"
+msgstr "Здоровье и фитнес"
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "System"
+msgstr "Система"
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Utilities"
+msgstr "Утилиты"
+
+#: src/shell/launchpad/launchpad_category.h
+msgid "Other"
+msgstr "Прочее"
+
+#: src/shell/launchpad/launchpad_search_field.cpp
+msgid "Search all applications"
+msgstr "Поиск по всем приложениям"

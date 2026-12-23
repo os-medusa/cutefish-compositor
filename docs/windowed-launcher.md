@@ -6,15 +6,22 @@ the primary monitor’s work area, above a bottom dock or beside a side dock.
 Its maximum size is 800 × 500 logical pixels. It follows changes to the dock,
 output scale, resolution, and reserved desktop edges.
 
-- **Alphabetical** lists installed applications in the session locale’s
-  alphabetical order, including applications inside folders. The list scrolls
-  separately and uses the same launch and context-menu actions as the grid.
-- **My apps** retains the user's page order, folders, badges and drag-and-drop.
-  On small screens the index disappears so the grid and search remain usable.
-- Start typing to search, including in non-Latin layouts. Arrow keys select a
-  result and Enter launches it. Escape backs out of a folder or dismisses the
-  launcher. Clicking or tapping outside dismisses it without activating the
-  object underneath. Right-click an app to see its existing actions.
+- **All applications** is selected when the menu opens. Its grid keeps
+  your saved order, folders, badges, and drag-and-drop.
+- The sidebar lists the nonempty [XDG application categories](https://specifications.freedesktop.org/menu/latest/category-registry.html)
+  reported by installed `.desktop` entries. Choose one to see its apps
+  alphabetically, including those inside folders. Applications tagged with
+  several main categories appear once in each relevant group. Audio and
+  Video share **Multimedia**; unrecognised or missing tags go to **Other**.
+  There is no separate editable ordering in a filtered category.
+- On narrow screens a dropdown above the grid replaces the sidebar. The
+  category filters are the same in both layouts.
+- Type to search across **all** apps, including in non-Latin layouts.
+  Clear the query to return to the previous category or choose a category to
+  end the search. Arrow keys select a result and Enter launches it. Escape
+  backs out of a folder or dismisses the launcher. Clicking or tapping
+  outside dismisses it without activating the object underneath. Right-click
+  an app for actions such as opening it or pinning it to the dock.
 - The card uses the system light/dark palette and existing Cutefish icons.
   There is no new service, favourite-list migration, or usage tracking.
 
