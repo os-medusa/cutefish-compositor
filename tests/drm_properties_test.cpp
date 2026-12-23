@@ -151,3 +151,34 @@ TEST(DrmPropertyMap, HdrMetadataSignalsPqAndOutputMasteringPrimaries)
     EXPECT_EQ(info.max_display_mastering_luminance, 800u);
     EXPECT_EQ(info.max_cll, 0u);
 }
+
+TEST(DrmPropertyMap, KeepsHigherTransportCapsAndCanRestorePartialInheritedSignaling)
+{
+    DrmPropertyMap map;
+    map.insert("HDR_OUTPUT_METADATA", {40, 77, DRM_MODE_PROP_BLOB, {}, {}});
+    map.insert("Colorspace", {41, 17, DRM_MODE_PROP_ENUM, {}, {{"Default", 3}, {"BT2020_RGB", 17}}});
+    EXPECT_FALSE(DrmHdrProperties::fromConnector(map));
+    EXPECT_TRUE(DrmHdrProperties::needsSdrReset(map));
+    AtomicRequest reset;
+    DrmHdrProperties::clearForSdr(reset, 9, map);
+    ASSERT_EQ(reset.properties.size(), 2u);
+    EXPECT_EQ(reset.properties[0].value, 0u);
+    EXPECT_EQ(reset.properties[1].value, 3u);
+
+    map.insert("max bpc", {42, 12, DRM_MODE_PROP_RANGE, std::pair{12u, 12u}, {}});
+    const auto props = DrmHdrProperties::fromConnector(map);
+    ASSERT_TRUE(props);
+    AtomicRequest hdr;
+    props->addTo(hdr, 9, 99);
+    EXPECT_EQ(hdr.properties.at(2).value, 12u); // cap, not a measurement of the link
+    AtomicRequest sdr;
+    props->addTo(sdr, 9, 0);
+    EXPECT_EQ(sdr.properties.at(2).value, 12u);
+
+    map.insert("HDR_OUTPUT_METADATA", {40, 77, DRM_MODE_PROP_BLOB | DRM_MODE_PROP_IMMUTABLE, {}, {}});
+    map.insert("Colorspace", {41, 17, DRM_MODE_PROP_ENUM | DRM_MODE_PROP_IMMUTABLE, {}, {{"Default", 3}}});
+    EXPECT_FALSE(DrmHdrProperties::needsSdrReset(map));
+    AtomicRequest immutable;
+    DrmHdrProperties::clearForSdr(immutable, 9, map);
+    EXPECT_TRUE(immutable.properties.empty());
+}

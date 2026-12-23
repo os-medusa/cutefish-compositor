@@ -60,6 +60,7 @@ public:
 
     // Probes and creates the real compositor programs and FP16 working target.
     bool supportsManagedColor();
+    bool supportsManagedSdrCapture() override { return supportsManagedColor(); }
     // Also verifies the specific target is backed by a >=10-bit RGB buffer.
     bool supportsHdrOutput(EglRenderTarget *target);
     bool canReuseTexture(const Texture *texture) const override;
@@ -122,6 +123,11 @@ public:
                        const base::Region &damage) override;
     using Renderer::createTexture;
 
+    // Between presented frames: an internal, unrotated, sRGB transition image.
+    // Never bind the output window, sample its pixels, swap, or signal presentation.
+    std::unique_ptr<Texture> captureTransitionTexture(EglRenderTarget *output,
+                                                      OutputRenderContext context,
+                                                      const std::function<void()> &paint);
     ui::Bitmap captureFrame(const std::function<void()> &paint) override;
     ui::Bitmap captureImage(const OutputRenderContext &context, const base::Size &size,
                         const std::function<void()> &paint) override;
@@ -175,6 +181,7 @@ private:
     bool initializeManagedColor();
     bool ensureWorkingFramebuffer(const base::Size &size);
     void releaseWorkingFramebuffer();
+    void trimWorkingBuffers();
     bool makeCurrent(EglRenderTarget *target);
     bool makeContextCurrent();
     void applyRepaint(const base::Rect &repaint);
@@ -219,7 +226,7 @@ private:
         GLint description = -1;
         GLint size = -1;
         GLint white = -1;
-        GLint mapToSdr = -1;
+        GLint destinationPeak = -1;
         GLint encodeSdr = -1;
         float lastAlpha = -1;
         float lastSwizzle = -1;
@@ -235,10 +242,11 @@ private:
         GLint flags = -1;
         GLint blend = -1;
         GLint alpha = -1;
-        GLint descriptions = -1;
+        GLint fromDescription = -1;
+        GLint toDescription = -1;
         GLint sizes = -1;
         GLint white = -1;
-        GLint mapToSdr = -1;
+        GLint destinationPeak = -1;
         GLint encodeSdr = -1;
     };
     void resolveCrossFadeUniforms(CrossFadeUniforms &uniforms, const GlProgram &program);
@@ -296,14 +304,14 @@ private:
     unsigned int m_workingFramebuffer = 0;
     bool m_managedFrame = false;
     bool m_frameFailed = false;
-    // One spare avoids reallocating full-size textures when alternating
-    // between two managed displays of different resolutions.
+    // Scratch only, never per-output content history. Bound the number and
+    // size of cached buffers for sessions with several dissimilar outputs.
     struct WorkingFrame {
         base::Size size;
         unsigned int texture = 0;
         unsigned int framebuffer = 0;
     };
-    WorkingFrame m_spareWorkingFrame;
+    std::vector<WorkingFrame> m_spareWorkingFrames; // MRU first
     ColorTransform m_managedTint;
     // Reused by drawTextureGrid() from frame to frame.
     std::vector<float> m_gridVertices;

@@ -283,6 +283,14 @@ std::unique_ptr<GlTexture> GlRenderPass::captureTexture(Renderer &renderer,
     return texture;
 }
 
+std::unique_ptr<Texture> GlRenderPass::snapshot(Renderer &renderer, const OutputRenderContext &context,
+                                               const base::Size &size, const std::function<void()> &paint)
+{
+    RendererState rendererState(renderer);
+    ScopedGlState state(*m_context);
+    return captureTexture(renderer, context, size, paint);
+}
+
 ui::Bitmap GlRenderPass::captureImage(Renderer &renderer, const OutputRenderContext &context,
                                       const base::Size &size, const std::function<void()> &paint)
 {
@@ -382,6 +390,9 @@ bool GlRenderPass::captureToImage(Renderer &renderer, const OutputRenderContext 
             texture->inverted = false;
             renderer.drawTexture(texture.get(), base::Rect(base::Point(), size));
             glFlush();
+            // Importability and a complete FBO alone do not prove this final
+            // client-buffer write succeeded (for example on context loss).
+            complete = glGetError() == GL_NO_ERROR;
         }
     }
     glDeleteTextures(1, &name);
@@ -469,10 +480,12 @@ bool GlRenderPass::render(Renderer &renderer, std::unique_ptr<Texture> &texture,
     const bool managed = renderer.colorManaged();
     const auto working = managed ? std::optional(renderer.outputContext().colorMode) : std::nullopt;
     const float white = workingReferenceWhite(renderer.outputContext());
+    const float peak = renderer.outputContext().colorMode == OutputColorMode::HdrPq
+                       ? renderer.outputContext().peakLuminance : 100.0f;
     // Any previous image at a different encoding or white point must be replaced.
     base::Rect scissor;
     if (!target || target->size() != allocation || target->workingColor != working
-        || (managed && target->workingWhite != white)) {
+        || (managed && (target->workingWhite != white || target->workingPeak != peak))) {
         if (managed && !m_colorResolve)
             return false;
         texture = allocate(m_context, allocation, GL_LINEAR, managed);
@@ -480,6 +493,7 @@ bool GlRenderPass::render(Renderer &renderer, std::unique_ptr<Texture> &texture,
         target->inverted = true;
         target->workingColor = working;
         target->workingWhite = white;
+        target->workingPeak = peak;
     } else if (!repaint.isEmpty()) {
         scissor = base::RectF((base::PointF(repaint.topLeft()) - origin) * renderer.rasterScale(),
                          base::SizeF(repaint.size()) * renderer.rasterScale())

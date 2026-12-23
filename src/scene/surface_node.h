@@ -136,12 +136,8 @@ public:
         if (m_colorDescription == description)
             return;
         m_colorDescription = description;
+        setColorTagged(description != render::ColorDescription{});
         notifyChanged();
-    }
-
-    bool hasNonDefaultColorDescription() const override
-    {
-        return m_colorDescription != render::ColorDescription{};
     }
 
     // Every reader waits on it first.

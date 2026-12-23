@@ -67,6 +67,12 @@ struct DrmHdrProperties {
     // Only mutable properties of the driver-defined types can be programmed.
     static std::optional<DrmHdrProperties> fromConnector(const DrmPropertyMap &properties);
 
+    // A previous master can leave PQ metadata even on a connector that does
+    // not expose all three properties needed to turn our RGB HDR path on.
+    static bool needsSdrReset(const DrmPropertyMap &properties);
+    static void clearForSdr(AtomicRequest &request, uint32_t connector,
+                            const DrmPropertyMap &properties);
+
     // Zero metadata explicitly restores the SDR connector state.
     void addTo(AtomicRequest &request, uint32_t connector, uint32_t metadataBlob) const;
 };

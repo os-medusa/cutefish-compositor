@@ -85,7 +85,7 @@ public:
     ConfigurationResult setPower(const std::vector<DisplayId> &displays,
                                  NativeDisplayDelegate::PowerState state);
 
-    // Set only after the compositor verifies the managed renderer and protocol opt-in.
+    // Set only after verifying the GL working target and Wayland protocol.
     void setExperimentalHdrEnabled(bool enabled) { experimentalHdrEnabled = enabled; }
     HdrOutputState getHdrState(const DisplayId &id) const;
     HdrRequestResult setHdrEnabled(const DisplayId &id, bool enabled);
@@ -97,6 +97,8 @@ public:
     }
 
     std::function<void()> lockRequested;
+    // An effective transport or eligibility change without a layout revision.
+    std::function<void()> outputColorChanged;
     // A rotation's transition waits for it as for the desktop window.
     std::function<bool()> backgroundReady;
     std::function<bool(const std::string &)> capturePending;
@@ -157,6 +159,7 @@ private:
     backend::DrmOutput *nativeOutput(const DisplayId &id) const;
     std::vector<DisplayId> activeHdrOutputs() const;
     void rememberHdrReversions(const std::vector<DisplayId> &outputs, const char *reason);
+    bool independentColorRoutes(const std::vector<DisplayId> &destinations) const;
     std::string hdrEnableBlocker(const DisplayId &id, const backend::DrmOutput *output) const;
     HdrRequestResult changeHdr(const DisplayId &id, backend::DrmOutput &output, bool enabled);
     void bindFrames();
@@ -166,6 +169,10 @@ private:
                                      DisplayIdentity &identity);
     void wakeDisplays();
     void resetWakeRetry();
+    void restoreSuspendedColor();
+    std::set<DisplayId> suspendedColor;
+    bool startupColorPending = false;
+    std::shared_ptr<bool> alive = std::make_shared<bool>(true);
     base::Subscription activityConnection;
     base::Timer wakeRetry {core::mainLoop()};
     std::chrono::steady_clock::time_point wakeRetryNotBefore {};
@@ -176,6 +183,7 @@ private:
     std::vector<std::unique_ptr<compositor::Output>> ownedModels;
     uint64_t nextFrameToken = 0;
     struct OutputBinding {
+        std::shared_ptr<compositor::Output *> modelSlot;
         std::vector<base::Subscription> subscriptions;
         base::Subscription repaint;
     };

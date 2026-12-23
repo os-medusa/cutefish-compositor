@@ -386,6 +386,10 @@ public:
     // A negative level lifts the limit.
     virtual void limitMipmapLevel(Texture *texture, int level) { }
 
+    // Every advertised capture target (SHM/bitmap and DMA-BUF) can repaint a
+    // managed scene into SDR sRGB. Never infer this from the display format.
+    virtual bool supportsManagedSdrCapture() { return false; }
+
     // Capture only inside a frame; the display render target remains untouched.
     virtual ui::Bitmap captureFrame(const std::function<void()> &paint) { return {}; }
 

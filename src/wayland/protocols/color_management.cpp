@@ -7,7 +7,10 @@
 #include <color-management-v1-server-protocol.h>
 
 #include <algorithm>
+#include <map>
 #include <optional>
+#include <set>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -23,20 +26,77 @@ using render::ColorTransfer;
 using SurfaceToken = std::shared_ptr<compositor::Surface *>;
 
 constexpr ColorDescription kSdr {};
-constexpr ColorDescription kHdr {ColorPrimaries::Bt2020, ColorTransfer::Pq};
-constexpr ColorDescription kWideSdr {ColorPrimaries::Bt2020, ColorTransfer::Srgb};
+// Tables shared by request validation, capability advertisement and info.
+// Gamma 2.6 is not ST 428, nor is generic relative linear Windows-scRGB.
+struct Primaries {
+    uint32_t wire;
+    ColorPrimaries value;
+    int32_t xy[8]; // R, G, B and white; x/y in millionths
+};
+constexpr Primaries primaries[] = {
+    {WP_COLOR_MANAGER_V1_PRIMARIES_SRGB, ColorPrimaries::Srgb,
+     {640000,330000,300000,600000,150000,60000,312700,329000}},
+    {WP_COLOR_MANAGER_V1_PRIMARIES_BT2020, ColorPrimaries::Bt2020,
+     {708000,292000,170000,797000,131000,46000,312700,329000}},
+    {WP_COLOR_MANAGER_V1_PRIMARIES_DISPLAY_P3, ColorPrimaries::DisplayP3,
+     {680000,320000,265000,690000,150000,60000,312700,329000}},
+    {WP_COLOR_MANAGER_V1_PRIMARIES_DCI_P3, ColorPrimaries::DciP3,
+     {680000,320000,265000,690000,150000,60000,314000,351000}},
+};
+struct Transfer {
+    uint32_t wire;
+    ColorTransfer value;
+    uint32_t minimum; // scaled by 10000, per wp_image_description_info_v1
+    uint32_t maximum, reference;
+};
+constexpr Transfer transfers[] = {
+    {WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB, ColorTransfer::Srgb, 2000,80,80},
+    {WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ, ColorTransfer::Pq, 50,10000,203},
+    {WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG, ColorTransfer::Hlg, 50,1000,203},
+    {WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_BT1886, ColorTransfer::Bt1886, 100,100,100},
+    {WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22, ColorTransfer::Gamma22, 2000,80,80},
+};
 
-// Only three distinct records are supported. Equal identities always
-// describe the same immutable record, regardless of its protocol object ID.
-uint32_t identity(ColorDescription description)
+// All parameters, including independent content light levels, affect identity.
+// Records with client-supplied parameters occupy storage only while referenced.
+// The 32-bit v1 identity may be recycled once no resource uses that record.
+using Key = std::tuple<ColorPrimaries, ColorTransfer, uint32_t, uint32_t, uint32_t, uint32_t>;
+struct Record;
+std::map<Key,std::weak_ptr<Record>> &records()
 {
-    if (description == kSdr)
-        return 1;
-    if (description == kHdr)
-        return 2;
-    if (description == kWideSdr)
-        return 3;
-    return 0;
+    static std::map<Key,std::weak_ptr<Record>> entries;
+    return entries;
+}
+std::set<uint32_t> &liveIds()
+{
+    static std::set<uint32_t> ids;
+    return ids;
+}
+struct Record {
+    Key key;
+    uint32_t id;
+    Record(Key k, uint32_t i) : key(k), id(i) {}
+    ~Record() { records().erase(key); liveIds().erase(id); }
+};
+std::shared_ptr<Record> recordFor(const ColorDescription &c)
+{
+    Key key{c.primaries, c.transfer, c.maxCll, c.maxFall, c.masteringMax, c.referenceWhite};
+    if (auto found = records().find(key); found != records().end())
+        if (auto record = found->second.lock())
+            return record;
+    // Plain named encodings keep stable small IDs even between requests.
+    uint32_t id = 1 + 32 * uint32_t(c.primaries) + uint32_t(c.transfer);
+    if (c.maxCll || c.maxFall || c.masteringMax || c.referenceWhite) {
+        static uint32_t serial = 256;
+        do {
+            id = serial++;
+            if (serial < 256) serial = 256;
+        } while (liveIds().contains(id));
+    }
+    auto record = std::make_shared<Record>(key, id);
+    liveIds().insert(id);
+    records().emplace(key, record);
+    return record;
 }
 
 void destroy(wl_client *, wl_resource *resource)
@@ -46,23 +106,14 @@ void destroy(wl_client *, wl_resource *resource)
 
 struct Description {
     ColorDescription color;
-    bool ready;
+    std::shared_ptr<Record> record;
     bool information;
 };
-
-struct Chromaticities {
-    int32_t redX, redY, greenX, greenY, blueX, blueY;
-};
-
-constexpr Chromaticities kRec709 {640000, 330000, 300000, 600000, 150000, 60000};
-constexpr Chromaticities kRec2020 {708000, 292000, 170000, 797000, 131000, 46000};
-constexpr int32_t kD65X = 312700;
-constexpr int32_t kD65Y = 329000;
 
 void getInformation(wl_client *client, wl_resource *resource, uint32_t id)
 {
     const auto &description = *getUserDataAs<Description>(resource);
-    if (!description.ready) {
+    if (!description.record) {
         wl_resource_post_error(resource, WP_IMAGE_DESCRIPTION_V1_ERROR_NOT_READY,
                                "image description was not created");
         return;
@@ -78,24 +129,32 @@ void getInformation(wl_client *client, wl_resource *resource, uint32_t id)
         wl_client_post_no_memory(client);
         return;
     }
-    const bool wide = description.color.primaries == ColorPrimaries::Bt2020;
-    const bool pq = description.color.transfer == ColorTransfer::Pq;
-    const auto &xy = wide ? kRec2020 : kRec709;
+    // Only output/preferred records expose info; source-only Windows-scRGB
+    // records have already been rejected above. Never invent unknown TFs.
+    const auto *p = std::ranges::find(primaries, description.color.primaries, &Primaries::value);
+    const auto *t = std::ranges::find(transfers, description.color.transfer, &Transfer::value);
+    if (p == std::end(primaries) || t == std::end(transfers)) {
+        wl_client_post_implementation_error(client, "unrepresentable output color description");
+        wl_resource_destroy(info);
+        return;
+    }
+    const auto &xy = p->xy;
     wp_image_description_info_v1_send_primaries(
-            info, xy.redX, xy.redY, xy.greenX, xy.greenY, xy.blueX, xy.blueY, kD65X, kD65Y);
-    wp_image_description_info_v1_send_primaries_named(
-            info, wide ? WP_COLOR_MANAGER_V1_PRIMARIES_BT2020 : WP_COLOR_MANAGER_V1_PRIMARIES_SRGB);
-    wp_image_description_info_v1_send_tf_named(
-            info, pq ? WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ
-                     : WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB);
-    // Canonical coding ranges, not a claim about measured panel luminance.
-    const uint32_t minLuminance = pq ? 50 : 2000; // cd/m² times 10000
-    const uint32_t maxLuminance = pq ? 10000 : 80;
-    const uint32_t reference = pq ? 203 : 80;
-    wp_image_description_info_v1_send_luminances(info, minLuminance, maxLuminance, reference);
+            info, xy[0],xy[1],xy[2],xy[3],xy[4],xy[5],xy[6],xy[7]);
+    wp_image_description_info_v1_send_primaries_named(info, p->wire);
+    wp_image_description_info_v1_send_tf_named(info, t->wire);
+    const auto white = description.color.referenceWhite;
+    wp_image_description_info_v1_send_luminances(info, t->minimum, t->maximum,
+                                                white ? white : t->reference);
     wp_image_description_info_v1_send_target_primaries(
-            info, xy.redX, xy.redY, xy.greenX, xy.greenY, xy.blueX, xy.blueY, kD65X, kD65Y);
-    wp_image_description_info_v1_send_target_luminance(info, minLuminance, maxLuminance);
+            info, xy[0],xy[1],xy[2],xy[3],xy[4],xy[5],xy[6],xy[7]);
+    // Coding range (e.g. PQ 10000) and committed output target peak differ.
+    const auto peak = description.color.masteringMax;
+    wp_image_description_info_v1_send_target_luminance(info, t->minimum, peak ? peak : t->maximum);
+    if (description.color.maxCll)
+        wp_image_description_info_v1_send_target_max_cll(info, description.color.maxCll);
+    if (description.color.maxFall)
+        wp_image_description_info_v1_send_target_max_fall(info, description.color.maxFall);
     wp_image_description_info_v1_send_done(info);
     wl_resource_destroy(info);
 }
@@ -111,12 +170,12 @@ void sendDescription(wl_client *client, uint32_t id, std::optional<ColorDescript
         wl_client_post_no_memory(client);
         return;
     }
-    const uint32_t record = color ? identity(*color) : 0;
+    const auto record = color ? recordFor(*color) : nullptr;
     setImplementation(resource, &descriptionImplementation,
                       std::make_unique<Description>(Description {color.value_or(kSdr),
-                                                                record != 0, information}));
+                                                                record, information}));
     if (record) {
-        wp_image_description_v1_send_ready(resource, record);
+        wp_image_description_v1_send_ready(resource, record->id);
     } else {
         wp_image_description_v1_send_failed(
                 resource, cause, cause == WP_IMAGE_DESCRIPTION_V1_CAUSE_NO_OUTPUT
@@ -156,7 +215,7 @@ void setImageDescription(wl_client *, wl_resource *resource, wl_resource *image,
     }
     if (!wl_resource_instance_of(image, &wp_image_description_v1_interface,
                                  &descriptionImplementation)
-        || !getUserDataAs<Description>(image)->ready) {
+        || !getUserDataAs<Description>(image)->record) {
         wl_resource_post_error(resource, WP_COLOR_MANAGEMENT_SURFACE_V1_ERROR_IMAGE_DESCRIPTION,
                                "image description is not ready");
         return;
@@ -244,14 +303,18 @@ struct Feedback {
         : surface(std::move(surface))
         , display(display)
         , resource(resource)
-        , preferred(preferredOutputColor(display))
+        , bounds(visibleSurfaceBounds(*this->surface))
+        , preferred(preferredOutputColor(display, bounds))
+        , record(recordFor(preferred))
     {
     }
 
     SurfaceToken surface;
     wl_display *display;
     wl_resource *resource;
+    base::Rect bounds;
     ColorDescription preferred;
+    std::shared_ptr<Record> record;
 
     ~Feedback() { std::erase(feedbacks(), this); }
 };
@@ -310,17 +373,12 @@ void setNamedTransfer(wl_client *, wl_resource *resource, uint32_t value)
         alreadySet(resource);
         return;
     }
-    switch (value) {
-    case WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB:
-        params.transfer = ColorTransfer::Srgb;
-        break;
-    case WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ:
-        params.transfer = ColorTransfer::Pq;
-        break;
-    default:
+    const auto *t = std::ranges::find(transfers, value, &Transfer::wire);
+    if (t != std::end(transfers))
+        params.transfer = t->value;
+    else
         wl_resource_post_error(resource, WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INVALID_TF,
                                "transfer function is not supported");
-    }
 }
 
 void setNamedPrimaries(wl_client *, wl_resource *resource, uint32_t value)
@@ -330,18 +388,13 @@ void setNamedPrimaries(wl_client *, wl_resource *resource, uint32_t value)
         alreadySet(resource);
         return;
     }
-    switch (value) {
-    case WP_COLOR_MANAGER_V1_PRIMARIES_SRGB:
-        params.primaries = ColorPrimaries::Srgb;
-        break;
-    case WP_COLOR_MANAGER_V1_PRIMARIES_BT2020:
-        params.primaries = ColorPrimaries::Bt2020;
-        break;
-    default:
+    const auto *p = std::ranges::find(primaries, value, &Primaries::wire);
+    if (p != std::end(primaries))
+        params.primaries = p->value;
+    else
         wl_resource_post_error(resource,
                                WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INVALID_PRIMARIES_NAMED,
                                "named primaries are not supported");
-    }
 }
 
 void unsupportedParams(wl_resource *resource)
@@ -379,7 +432,7 @@ void makeDescription(wl_client *client, wl_resource *resource, uint32_t id)
         return;
     }
 
-    const uint32_t maximum = *params.transfer == ColorTransfer::Pq ? 10000 : 80;
+    const auto maximum = std::ranges::find(transfers, *params.transfer, &Transfer::value)->maximum;
     const auto valid = [maximum](std::optional<uint32_t> n) {
         return !n || (*n > 0 && *n <= maximum);
     };
@@ -391,12 +444,17 @@ void makeDescription(wl_client *client, wl_resource *resource, uint32_t id)
         return;
     }
 
-    // A valid but unsupported metadata combination fails gracefully. Do not
-    // silently claim mastering or content light-level handling.
-    if (params.maxCll || params.maxFall)
+    // The renderer uses light-level hints for absolute HDR sources. Do not
+    // silently accept a supported-but-ignored combination on relative SDR.
+    if ((params.maxCll || params.maxFall)
+        && *params.transfer != ColorTransfer::Pq && *params.transfer != ColorTransfer::Hlg) {
         sendDescription(client, id, std::nullopt, false);
-    else
-        sendDescription(client, id, ColorDescription {*params.primaries, *params.transfer}, false);
+        wl_resource_destroy(resource);
+        return;
+    }
+    sendDescription(client, id, ColorDescription {*params.primaries, *params.transfer,
+                                               params.maxCll.value_or(0),
+                                               params.maxFall.value_or(0)}, false);
     wl_resource_destroy(resource);
 }
 
@@ -432,11 +490,20 @@ void unsupportedCreator(wl_client *, wl_resource *resource, uint32_t)
                            "only parametric color descriptions are supported");
 }
 
+void createWindowsScRgb(wl_client *client, wl_resource *resource, uint32_t id)
+{
+    if (!wl_resource_get_user_data(resource)) {
+        unsupportedCreator(client, resource, id);
+        return;
+    }
+    sendDescription(client, id, ColorDescription{ColorPrimaries::Srgb, ColorTransfer::Scrgb}, false);
+}
+
 const struct wp_color_manager_v1_interface managerImplementation = {
-    destroy, getOutput, getSurface, getFeedback, unsupportedCreator, getParams, unsupportedCreator,
+    destroy, getOutput, getSurface, getFeedback, unsupportedCreator, getParams, createWindowsScRgb,
 };
 
-void bind(wl_client *client, void *, uint32_t, uint32_t id)
+void bind(wl_client *client, void *capabilities, uint32_t, uint32_t id)
 {
     // Version 1 works with the 1.41+ XML and remains interoperable with
     // releases carrying newer interface revisions.
@@ -445,45 +512,55 @@ void bind(wl_client *client, void *, uint32_t, uint32_t id)
         wl_client_post_no_memory(client);
         return;
     }
-    wl_resource_set_implementation(resource, &managerImplementation, nullptr, nullptr);
+    wl_resource_set_implementation(resource, &managerImplementation, capabilities, nullptr);
     wp_color_manager_v1_send_supported_intent(resource, WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
     wp_color_manager_v1_send_supported_feature(resource, WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC);
-    wp_color_manager_v1_send_supported_tf_named(resource, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB);
-    wp_color_manager_v1_send_supported_tf_named(resource, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ);
-    wp_color_manager_v1_send_supported_primaries_named(resource, WP_COLOR_MANAGER_V1_PRIMARIES_SRGB);
-    wp_color_manager_v1_send_supported_primaries_named(resource, WP_COLOR_MANAGER_V1_PRIMARIES_BT2020);
+    if (capabilities)
+        wp_color_manager_v1_send_supported_feature(resource, WP_COLOR_MANAGER_V1_FEATURE_WINDOWS_SCRGB);
+    for (auto &tf : transfers)
+        wp_color_manager_v1_send_supported_tf_named(resource, tf.wire);
+    for (auto &p : primaries)
+        wp_color_manager_v1_send_supported_primaries_named(resource, p.wire);
     wp_color_manager_v1_send_done(resource);
 }
 
 } // namespace
 
-void notifyPreferredOutputColor(wl_display *display)
+void notifyPreferredOutputColor(wl_display *display, bool geometryOnly)
 {
-    const ColorDescription color = preferredOutputColor(display);
-    const uint32_t record = identity(color);
-    if (!record)
-        return;
     for (auto *feedback : feedbacks()) {
-        if (feedback->display == display && *feedback->surface && feedback->preferred != color) {
-            feedback->preferred = color;
+        if (feedback->display != display || !*feedback->surface)
+            continue;
+        // Membership updates run for each output. Unchanged geometry cannot
+        // change overlap except on a topology/metrics update (geometryOnly=false).
+        const auto bounds = visibleSurfaceBounds(*feedback->surface);
+        if (geometryOnly && feedback->bounds == bounds)
+            continue;
+        feedback->bounds = bounds;
+        const auto preferred = preferredOutputColor(display, bounds);
+        if (feedback->preferred != preferred) {
+            feedback->preferred = preferred;
+            feedback->record = recordFor(preferred);
             wp_color_management_surface_feedback_v1_send_preferred_changed(feedback->resource,
-                                                                           record);
+                                                                           feedback->record->id);
         }
     }
 }
 
 bool colorManagementProtocolAvailable() { return true; }
 
-wl_global *createColorManagerGlobal(wl_display *display)
+wl_global *createColorManagerGlobal(wl_display *display, bool windowsScRgb)
 {
-    return wl_global_create(display, &wp_color_manager_v1_interface, 1, nullptr, bind);
+    static char enabled; // immutable capability marker, lifetime of every global
+    return wl_global_create(display, &wp_color_manager_v1_interface, 1,
+                            windowsScRgb ? &enabled : nullptr, bind);
 }
 
 } // namespace cutefish::wayland
 #else
 namespace cutefish::wayland {
-void notifyPreferredOutputColor(wl_display *) {}
+void notifyPreferredOutputColor(wl_display *, bool) {}
 bool colorManagementProtocolAvailable() { return false; }
-wl_global *createColorManagerGlobal(wl_display *) { return nullptr; }
+wl_global *createColorManagerGlobal(wl_display *, bool) { return nullptr; }
 } // namespace cutefish::wayland
 #endif

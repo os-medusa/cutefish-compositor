@@ -96,9 +96,8 @@ DrmOutput::DrmOutput(DrmDeviceApi *device, Config config, std::function<bool()> 
     m_flipTimeout.onTimeout = [this] { onFlipTimeout(); };
     m_scheduler.setMaxPendingFrames(2);
     m_hdrProperties = DrmHdrProperties::fromConnector(m_config.connectorProperties);
-    m_clearInheritedHdr = m_hdrProperties
-            && m_config.connectorProperties.value("HDR_OUTPUT_METADATA") != 0;
-    if (m_config.experimentalHdr) {
+    m_clearInheritedHdr = DrmHdrProperties::needsSdrReset(m_config.connectorProperties);
+    if (m_config.allowHdr) {
         const auto sink = display::parseEdid(m_config.edid).hdr;
         m_hdrSink = sink.supportsHdr10();
         m_hdrPeakLuminance = float(std::clamp(std::round(sink.desiredMaxLuminance.value_or(1000)),
@@ -247,8 +246,14 @@ std::unique_ptr<render::Texture>
 DrmOutput::renderOffscreen(const render::OutputRenderContext &context,
                            const std::function<void(render::Renderer &)> &paint)
 {
-    if (!m_enabled || m_blanked || hdrActive() || m_retiring || !m_renderer || !m_target)
+    if (!m_enabled || m_blanked || m_retiring || !m_renderer || !m_target)
         return {};
+    if (hdrActive()) {
+        if (m_secureScanout || !m_sessionActive || !m_sessionActive())
+            return {};
+        return m_renderer->captureTransitionTexture(m_target.get(), context,
+                                                    [&] { paint(*m_renderer); });
+    }
     m_renderer->setOutputContext(context);
     if (!m_renderer->beginFrame(m_target.get()))
         return {};
@@ -342,12 +347,19 @@ bool DrmOutput::isSecureConfiguration(const std::vector<PlaneContent> &planes)
 std::vector<uint32_t> DrmOutput::hdrFormats() const
 {
     std::vector<uint32_t> formats;
-    if (!m_backend || m_backend->usesForeignRenderer() || !m_renderer || !m_hdrSink
-        || !m_hdrProperties || m_backend->allOutputs().size() != 1)
+    if ((!m_backend && !m_createTarget) || (m_backend && m_backend->usesForeignRenderer())
+        || !m_renderer || !m_hdrSink || !m_hdrProperties)
         return formats;
     const auto plane = primaryPlaneFormats();
-    for (const uint32_t fourcc : {DRM_FORMAT_XRGB2101010, DRM_FORMAT_ARGB2101010}) {
-        if (plane.contains(fourcc) && m_renderer->supportsTenBitTargetFormat(fourcc))
+    for (const uint32_t fourcc : {DRM_FORMAT_XRGB2101010, DRM_FORMAT_ARGB2101010,
+                                  DRM_FORMAT_XBGR2101010, DRM_FORMAT_ABGR2101010}) {
+        // An injected target factory supplies its own fixed EGL config. Always check
+        // the real RGB precision and the acquired framebuffer again before TEST_ONLY.
+        const bool tenBit = plane.contains(fourcc)
+                && (m_createTarget ? render::EglRenderTarget::configHasTenBitColor(
+                                             m_renderer->eglDisplay(), m_renderer->eglConfig())
+                                   : m_renderer->supportsTenBitTargetFormat(fourcc));
+        if (tenBit)
             formats.push_back(fourcc);
     }
     return formats;
@@ -467,6 +479,19 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
         return result == DrmCommitStatus::Success;
     };
     std::set<std::pair<DrmDeviceApi *, uint32_t>> connectors, crtcs, primaryPlanes;
+    std::set<DrmDeviceApi *> devices;
+    bool adoptsHdr = false;
+    bool requestsHdr = false;
+    bool allDark = true;
+    bool needsSecureFrame = false;
+    const auto uncertified = [](const DrmOutput *out) {
+        if (!out->m_secureScanout || !out->m_enabled || out->m_blanked)
+            return false;
+        const auto &previous = out->m_pendingFrame.planes.empty() ? out->m_scanoutFrame
+                                                                  : out->m_pendingFrame;
+        return !out->m_lastPresentedSecure || !previous.secure
+                || !isSecureConfiguration(previous.planes);
+    };
     std::map<DrmBackend *, uint64_t> epochs;
     std::vector<std::unique_ptr<base::AutoReset<bool>>> guards;
     for (const auto &change : configuration) {
@@ -477,6 +502,14 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
             || primaryPlanes.contains({output->m_device, output->m_config.planeId}))
             return report(DrmCommitStatus::InvalidRequest);
         device = output->m_device;
+        devices.insert(device);
+        // On first takeover, a previous master's framebuffer and metadata blob
+        // are not ours to replay after a later GPU fails. Do not risk changing
+        // an inherited HDR route as a side effect of a cross-device HDR request.
+        adoptsHdr |= output->m_clearInheritedHdr;
+        requestsHdr |= change.hdr;
+        allDark &= !change.enabled || change.blanked;
+        needsSecureFrame |= uncertified(output);
         connectors.insert({device, output->m_config.connectorId});
         crtcs.insert({device, output->m_config.crtcId});
         primaryPlanes.insert({device, output->m_config.planeId});
@@ -497,6 +530,14 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
         return report(DrmCommitStatus::InvalidRequest);
     if (!valid())
         return report(DrmCommitStatus::Invalidated);
+    if (devices.size() > 1 && needsSecureFrame && !allDark) {
+        detail = "Wait for a secure frame before reconfiguring multiple DRM devices";
+        return report(DrmCommitStatus::Invalidated);
+    }
+    if (devices.size() > 1 && adoptsHdr && requestsHdr) {
+        detail = "Establish an owned SDR route before changing HDR across multiple GPUs";
+        return report(DrmCommitStatus::InvalidRequest);
+    }
     report(DrmCommitStatus::PreparationFailed);
 
     struct Prepared {
@@ -509,6 +550,8 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
         std::unique_ptr<CompositedBuffer> buffer;
         uint32_t blob = 0;
         uint32_t hdrBlob = 0;
+        int referenceWhite = 203;
+        bool parkOnCompensation = false;
 
         ~Prepared()
         {
@@ -533,6 +576,8 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
         AtomicRequest previous;
         bool committed = false;
         bool restored = false;
+        bool inherited = false;
+        bool parksUncertifiedRoute = false;
     };
 
     std::vector<std::unique_ptr<DeviceBatch>> batches;
@@ -550,14 +595,19 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
         device = output->m_device;
         report(DrmCommitStatus::PreparationFailed);
         auto *batch = batchFor(device);
+        batch->inherited |= output->m_clearInheritedHdr;
         auto item = std::make_unique<Prepared>();
         item->output = output;
         item->mode = change.mode;
         item->enabled = change.enabled;
         item->blanked = change.enabled && change.blanked;
-        if (change.hdr && (!change.enabled || change.blanked || configuration.size() != 1
-                           || !output->supportsHdr())) {
-            detail = "HDR10 requires one eligible native output with a managed 10-bit pipeline";
+        if (change.referenceWhite < 80 || change.referenceWhite > 400) {
+            detail = "SDR reference white must be in the range 80..400 cd/m²";
+            return report(DrmCommitStatus::InvalidRequest);
+        }
+        item->referenceWhite = change.referenceWhite;
+        if (change.hdr && (!change.enabled || change.blanked || !output->supportsHdr())) {
+            detail = "HDR10 requires an enabled native output with a managed 10-bit pipeline";
             return report(DrmCommitStatus::InvalidRequest);
         }
         std::vector<PlaneContent> planes;
@@ -568,21 +618,32 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
                 return false;
             if (change.hdr) {
                 for (uint32_t format : output->hdrFormats()) {
-                    item->surface = output->createSurface(size, format);
-                    if (item->surface) {
-                        item->target = output->m_renderer->createTarget(item->surface, size, format);
-                        if (item->target && output->m_renderer->supportsHdrOutput(item->target.get())
-                            && output->fillModesetBuffer(item->target.get(), size, false, true)) {
-                            item->buffer = output->acquireComposited(item->surface);
-                            if (item->buffer && item->buffer->primary.format == format)
-                                break;
-                        }
-                        item->buffer.reset();
-                        if (item->target)
-                            output->m_renderer->releaseTarget(item->target.get());
-                        item->target.reset();
-                        gbm_surface_destroy(std::exchange(item->surface, nullptr));
+                    if (output->m_createTarget) {
+                        item->target = output->m_createTarget(size);
+                    } else {
+                        item->surface = output->createSurface(size, format);
+                        if (item->surface)
+                            item->target = output->m_renderer->createTarget(item->surface, size, format);
                     }
+                    if (item->target && output->m_renderer->supportsHdrOutput(item->target.get())
+                        && output->fillModesetBuffer(item->target.get(), size, false, true,
+                                                     change.referenceWhite)) {
+                        item->buffer = output->m_createTarget ? output->m_acquireBuffer()
+                                                             : output->acquireComposited(item->surface);
+                        const auto *primary = output->m_scanout->planeById(output->m_config.planeId);
+                        if (item->buffer && primary && item->buffer->primary.format == format
+                            && primary->supportsFormat(format, item->buffer->primary.modifier)) {
+                            item->buffer->primary.planeId = primary->id;
+                            item->buffer->primary.displayRect = base::Rect(size);
+                            break;
+                        }
+                    }
+                    item->buffer.reset();
+                    if (item->target)
+                        output->m_renderer->releaseTarget(item->target.get());
+                    item->target.reset();
+                    if (item->surface)
+                        gbm_surface_destroy(std::exchange(item->surface, nullptr));
                 }
                 if (!item->buffer) {
                     detail = "Could not produce a compatible 10-bit PQ framebuffer";
@@ -640,9 +701,16 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
             disabled.planeId = output->m_config.planeId;
             oldPlanes.push_back(disabled);
         }
+        // Power-off must not wait for a secure frame. If a later GPU rejects
+        // its commit, keep an uncertified route dark, never replay its planes.
+        item->parkOnCompensation = devices.size() > 1 && uncertified(output);
+        batch->parksUncertifiedRoute |= item->parkOnCompensation;
+        const bool park = item->parkOnCompensation;
         const auto previous = output->m_scanout->buildRequest(
-                oldPlanes, true, output->m_modeBlobId, !output->m_enabled, false,
-                colorTransition ? std::optional(output->m_hdrMetadataBlob) : std::nullopt);
+                park ? std::vector<PlaneContent>() : oldPlanes, true,
+                park ? 0 : output->m_modeBlobId, park || !output->m_enabled,
+                output->m_secureScanout,
+                colorTransition ? std::optional(park ? 0u : output->m_hdrMetadataBlob) : std::nullopt);
         batch->previous.properties.insert(batch->previous.properties.end(),
                                           previous.properties.begin(), previous.properties.end());
         prepared.push_back(std::move(item));
@@ -690,7 +758,10 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
                              [batch] {
                                  batch->restored = batch->device->atomicCommit(
                                          batch->previous, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
-                                 return batch->restored;
+                                 // For an unowned route this compensation parks
+                                 // the CRTC; it cannot restore the old master's frame.
+                                 return batch->restored && !batch->inherited
+                                         && !batch->parksUncertifiedRoute;
                              }});
     }
     const auto committed = DrmMultiDeviceCommitCoordinator::run(transactions, 0, [&] {
@@ -702,7 +773,8 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
         if (outcome == DrmCommitStatus::Success)
             outcome = DrmCommitStatus::Invalidated;
         for (const auto &batch : batches)
-            if (batch->committed && !batch->restored)
+            if (batch->committed
+                && (!batch->restored || batch->inherited || batch->parksUncertifiedRoute))
                 outcome = DrmCommitStatus::RollbackFailed;
         if (outcome != DrmCommitStatus::RollbackFailed)
             return report(outcome);
@@ -711,8 +783,16 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
     for (auto &item : prepared) {
         auto *output = item->output;
         auto *batch = batchFor(output->m_device);
-        if (!committed.succeeded && (!batch->committed || batch->restored))
-            continue;
+        if (!committed.succeeded) {
+            if (!batch->committed || (batch->restored && !item->parkOnCompensation))
+                continue;
+            if (batch->restored) {
+                // The safe compensation was acknowledged: the head is detached
+                // until reprobe. Do not publish an attempted mode or new white.
+                item->enabled = item->blanked = false;
+                item->referenceWhite = output->requestedReferenceWhite();
+            }
+        }
         output->m_wakeup.stop();
         output->m_scheduler.suspend();
         for (const uint64_t frame : output->dropOutstandingFrames())
@@ -724,6 +804,7 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
         output->destroyHdrBlob();
         output->m_hdrMetadataBlob = std::exchange(item->hdrBlob, 0u);
         output->m_hdrFailures = 0;
+        output->m_referenceWhite = item->referenceWhite;
         output->m_clearInheritedHdr = false;
         output->m_enabled = item->enabled;
         output->m_blanked = item->blanked;
@@ -764,14 +845,14 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
 }
 
 bool DrmOutput::fillModesetBuffer(render::EglRenderTarget *target, const base::Size &size,
-                                  bool copyScanout, bool hdr)
+                                  bool copyScanout, bool hdr, int referenceWhite)
 {
     const auto previous = m_renderer->outputContext();
     auto context = render::OutputRenderContext {m_config.name, base::Rect(size), size, 1, 0, 0};
     if (hdr) {
         context.colorMode = render::OutputColorMode::HdrPq;
         context.peakLuminance = hdrPeakLuminance();
-        context.referenceWhite = hdrReferenceWhite();
+        context.referenceWhite = std::min(float(referenceWhite), hdrPeakLuminance());
     }
     m_renderer->setOutputContext(context);
     // The CRTC's current frame carries over into the new mode; a blocked
@@ -1122,11 +1203,16 @@ bool DrmOutput::renderAttempt(uint64_t frame, bool modeset, bool allowPromotion,
     if (!m_enabled || m_blanked)
         return false;
     const auto mode = hdrActive() ? render::OutputColorMode::HdrPq : render::OutputColorMode::Sdr;
-    auto context = m_renderer->outputContext();
-    if (context.colorMode != mode) {
+    // beginFrame chooses a target and may allocate the working space; never use
+    // the previous head's transfer, viewport, white level or tagged-content flag.
+    // A composition retry still needs the geometry installed by this frame's prepare.
+    if (!prepared) {
+        render::OutputRenderContext context {m_config.name, base::Rect(size()), size(), 1, 0, frame};
         context.colorMode = mode;
-        context.peakLuminance = hdrPeakLuminance();
-        context.referenceWhite = hdrReferenceWhite();
+        if (mode == render::OutputColorMode::HdrPq) {
+            context.peakLuminance = hdrPeakLuminance();
+            context.referenceWhite = hdrReferenceWhite();
+        }
         m_renderer->setOutputContext(std::move(context));
     }
     if (!m_renderer->beginFrame(m_target.get()))

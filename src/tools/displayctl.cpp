@@ -297,10 +297,11 @@ int main(int argc, char **argv)
 {
     base::CommandLineParser parser;
     parser.addHelpOption();
+    parser.addOption({"json", "Emit versioned HDR output state as JSON"});
     parser.addOption({"service", "D-Bus service name", "name", "org.cutefish.DisplayConfig"});
     parser.addPositionalArgument("command", "list, test FILE, apply FILE (preview and confirm), "
                                              "set FILE (save immediately), power STATE [DISPLAY...], "
-                                             "or hdr [DISPLAY_ID on|off]");
+                                             "or hdr [ID [on|off]], hdr [ID] --json, hdr preview ID on|off|keep [WHITE_NITS]");
     parser.addPositionalArgument("arguments", "Command arguments", "[arguments...]");
     parser.process(argc, argv);
     const std::vector<std::string> args = parser.positionalArguments();
@@ -308,8 +309,9 @@ int main(int argc, char **argv)
         parser.showHelp(2);
 
     const std::string &command = args.front();
-    if (command == "apply" && !isatty(STDIN_FILENO)) {
-        fail("Previewing a configuration requires a terminal; use set to save it immediately");
+    const bool colorPreview = command == "hdr" && args.size() > 1 && args[1] == "preview";
+    if ((command == "apply" || colorPreview) && !isatty(STDIN_FILENO)) {
+        fail("Preview requires an interactive terminal for confirmation");
         return 2;
     }
 
@@ -321,8 +323,13 @@ int main(int argc, char **argv)
     }
     const dbus::Proxy service(bus.get(), parser.value("service"),
                               "/org/cutefish/DisplayConfig1", "org.cutefish.DisplayConfig1");
-    if (command == "hdr")
+    const bool json = parser.isSet("json");
+    if (json && (command != "hdr" || args.size() > 2 || colorPreview)) { fail("--json is for hdr [ID]"); return 2; }
+    if (command == "hdr" && !colorPreview) {
+        if (json || args.size() == 2)
+            return cutefish::tools::displayColorDetails(service,args.size()==2?args[1]:"",json);
         return cutefish::tools::displayHdrCommand(service, args);
+    }
 
     if (command == "list" && args.size() == 1) {
         const auto reply = service.call("GetState");
@@ -340,7 +347,11 @@ int main(int argc, char **argv)
     }
 
     std::optional<std::string> operation;
-    if ((command == "test" || command == "apply" || command == "set") && args.size() == 2) {
+    if (colorPreview) {
+        const auto reply = cutefish::tools::previewColor(service,args);
+        if (!reply) return 2;
+        operation = operations.wait(*reply);
+    } else if ((command == "test" || command == "apply" || command == "set") && args.size() == 2) {
         const auto configuration = readConfiguration(args[1]);
         if (!configuration) {
             fail("Could not read the configuration JSON");
@@ -352,28 +363,7 @@ int main(int argc, char **argv)
                                                  configuration->generation, configuration->revision,
                                                  configuration->displays, configuration->primary,
                                                  configuration->placements, configuration->mirrorGroups));
-        if (command == "apply" && operation) {
-            const auto state = service.call("GetState");
-            const auto preview = state.value<std::string>(7);
-            const auto deadline = state.value<uint64_t>(8);
-            if (!preview || preview->empty() || !deadline) {
-                fail("The display preview is no longer available");
-                return 1;
-            }
-            const auto decision = askToKeep(loop, *deadline);
-            if (decision == PreviewDecision::Expired) {
-                fail("Display preview expired; the compositor restores the previous configuration");
-                return 1;
-            }
-            const bool keep = decision == PreviewDecision::Confirm;
-            if (!operations.wait(service.call(keep ? "ConfirmConfigurationWithResult"
-                                                   : "RevertConfigurationWithResult", *preview)))
-                return 1;
-            if (!keep) {
-                fail("Display configuration was not saved");
-                return 1;
-            }
-        }
+
     } else if (command == "power" && args.size() >= 2) {
         const std::string &state = args[1];
         const uint32_t value = state == "on" ? 0 : state == "off" ? 1 : state == "suspend" ? 2 : 99;
@@ -388,6 +378,28 @@ int main(int argc, char **argv)
         return 2;
     }
 
+    if ((command == "apply" || colorPreview) && operation) {
+        const auto state = service.call("GetState");
+        const auto preview = state.value<std::string>(7);
+        const auto deadline = state.value<uint64_t>(8);
+        if (!preview || preview->empty() || !deadline) {
+            fail("The display preview is no longer available");
+            return 1;
+        }
+        const auto decision = askToKeep(loop, *deadline);
+        if (decision == PreviewDecision::Expired) {
+            fail("Display preview expired; the compositor restores the previous configuration");
+            return 1;
+        }
+        const bool keep = decision == PreviewDecision::Confirm;
+        if (!operations.wait(service.call(keep ? "ConfirmConfigurationWithResult"
+                                               : "RevertConfigurationWithResult", *preview)))
+            return 1;
+        if (!keep) {
+            fail("Display configuration was not saved");
+            return 1;
+        }
+    }
     if (!operation)
         return 1;
     std::printf("%s\n", operation->c_str());

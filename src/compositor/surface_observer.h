@@ -36,6 +36,10 @@ public:
 
     virtual void onSurfaceWindowHintsChanged(Surface* surface) { }
 
+    // After application of the double-buffered state, including a synchronized
+    // child whose pending state was applied by its parent's commit.
+    virtual void onSurfaceColorDescriptionChanged(Surface* surface) { }
+
     // Validate cached state immediately before hierarchy application.
     virtual bool onSurfaceStateApplying(Surface* surface) { return true; }
 };

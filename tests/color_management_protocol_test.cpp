@@ -1,6 +1,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstring>
@@ -15,9 +16,11 @@
 #include "compositor/compositor.h"
 #include "compositor/output.h"
 #include "compositor/surface.h"
+#include "scene/surface_node.h"
 #include "wayland/protocols/color_management.h"
 #include "wayland/protocols/wl_compositor.h"
 #include "wayland/protocols/wl_output.h"
+#include "wayland/protocols/wl_subcompositor.h"
 #include "wayland/scoped_wl.h"
 
 namespace cutefish::wayland {
@@ -29,12 +32,15 @@ constexpr render::ColorDescription kHdr {render::ColorPrimaries::Bt2020, render:
 class ColorManagementProtocolTest : public testing::Test
 {
 protected:
+    virtual bool windowsScRgb() const { return false; }
+
     void SetUp() override
     {
         server.reset(wl_display_create());
         ASSERT_TRUE(server);
-        ASSERT_TRUE(createColorManagerGlobal(server.get()));
+        ASSERT_TRUE(createColorManagerGlobal(server.get(), windowsScRgb()));
         ASSERT_TRUE(createCompositorGlobal(server.get(), &compositor));
+        ASSERT_TRUE(createSubcompositorGlobal(server.get()));
         outputModel.pixelSize = {1920, 1080};
         outputGlobal = createOutputGlobal(server.get(), &outputModel);
         ASSERT_TRUE(outputGlobal);
@@ -58,7 +64,14 @@ protected:
                 } else if (std::strcmp(interface, "wl_compositor") == 0) {
                     self.clientCompositor = static_cast<wl_compositor *>(
                             wl_registry_bind(registry, name, &wl_compositor_interface, 4));
+                } else if (std::strcmp(interface, "wl_subcompositor") == 0) {
+                    self.subcompositor = static_cast<wl_subcompositor *>(
+                            wl_registry_bind(registry, name, &wl_subcompositor_interface, 1));
+                } else if (std::strcmp(interface, "wp_color_representation_manager_v1") == 0) {
+                    ADD_FAILURE() << "Unimplemented YUV interpretation must not be advertised";
                 } else if (std::strcmp(interface, "wl_output") == 0) {
+                    if (self.output) // movement feedback does not require binding every output
+                        return;
                     self.output = static_cast<wl_output *>(
                             wl_registry_bind(registry, name, &wl_output_interface, 4));
                     self.observeOutput();
@@ -92,6 +105,8 @@ protected:
             wl_surface_destroy(surface);
         if (output)
             wl_output_release(output);
+        if (subcompositor)
+            wl_subcompositor_destroy(subcompositor);
         if (clientCompositor)
             wl_compositor_destroy(clientCompositor);
         if (manager)
@@ -194,17 +209,29 @@ protected:
         wp_image_description_v1_add_listener(image, &listener, &result);
     }
 
-    wp_image_description_v1 *makePqDescription()
+    wp_image_description_v1 *description(uint32_t primary, uint32_t transfer,
+                                         uint32_t maxCll = 0, uint32_t maxFall = 0)
     {
         auto *params = wp_color_manager_v1_create_parametric_creator(manager);
         wp_image_description_creator_params_v1_set_primaries_named(
-                params, WP_COLOR_MANAGER_V1_PRIMARIES_BT2020);
+                params, primary);
         wp_image_description_creator_params_v1_set_tf_named(
-                params, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ);
+                params, transfer);
+        if (maxCll)
+            wp_image_description_creator_params_v1_set_max_cll(params, maxCll);
+        if (maxFall)
+            wp_image_description_creator_params_v1_set_max_fall(params, maxFall);
         return wp_image_description_creator_params_v1_create(params);
     }
 
-    compositor::Compositor compositor {nullptr};
+    wp_image_description_v1 *makePqDescription()
+    {
+        return description(WP_COLOR_MANAGER_V1_PRIMARIES_BT2020,
+                           WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ);
+    }
+
+    scene::Node surfaces {"client surfaces"};
+    compositor::Compositor compositor {&surfaces};
     compositor::Output outputModel;
     compositor::Surface *model = nullptr;
     ScopedWlDisplay server;
@@ -212,6 +239,7 @@ protected:
     wl_display *client = nullptr;
     wl_registry *registry = nullptr;
     wl_compositor *clientCompositor = nullptr;
+    wl_subcompositor *subcompositor = nullptr;
     wl_surface *surface = nullptr;
     wl_output *output = nullptr;
     wp_color_manager_v1 *manager = nullptr;
@@ -223,14 +251,19 @@ protected:
     std::vector<std::string> outputEvents;
 };
 
-TEST_F(ColorManagementProtocolTest, AdvertisesOnlyTheExperimentalNamedColorPath)
+TEST_F(ColorManagementProtocolTest, AdvertisesOnlyImplementedNamedEncodings)
 {
     EXPECT_EQ(intents, std::vector<uint32_t> {WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL});
     EXPECT_EQ(features, std::vector<uint32_t> {WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC});
     EXPECT_EQ(transfers, (std::vector<uint32_t> {WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB,
-                                                WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ}));
+                                                WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ,
+                                                WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG,
+                                                WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_BT1886,
+                                                WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22}));
     EXPECT_EQ(primaries, (std::vector<uint32_t> {WP_COLOR_MANAGER_V1_PRIMARIES_SRGB,
-                                                WP_COLOR_MANAGER_V1_PRIMARIES_BT2020}));
+                                                WP_COLOR_MANAGER_V1_PRIMARIES_BT2020,
+                                                WP_COLOR_MANAGER_V1_PRIMARIES_DISPLAY_P3,
+                                                WP_COLOR_MANAGER_V1_PRIMARIES_DCI_P3}));
     EXPECT_EQ(model->colorDescription(), kSdr);
 }
 
@@ -300,6 +333,250 @@ TEST_F(ColorManagementProtocolTest, OutputChangesBeforeDoneAndDescriptionsAreSna
     wp_image_description_v1_destroy(snapshot);
     wp_image_description_v1_destroy(preference);
     wp_image_description_v1_destroy(newSnapshot);
+}
+
+TEST_F(ColorManagementProtocolTest, PreferredEncodingTracksTheLargestVisibleOutputEvenIfUnbound)
+{
+    bindOutputAndFeedback();
+    compositor::Output right = outputModel;
+    right.name = "HDR";
+    right.position = {1920, 0};
+    right.colorDescription = kHdr;
+    ASSERT_TRUE(createOutputGlobal(server.get(), &right));
+    ASSERT_GE(roundtrip(), 0);
+    ASSERT_TRUE(model->node());
+    model->node()->setVisible(true);
+    auto move = [&](int x) {
+        model->node()->setGeometry({x, 0, 200, 100});
+        updateOutputMembership(outputGlobal, {model->lifetimeToken()});
+        EXPECT_GE(roundtrip(), 0);
+    };
+    auto preferredId = [&] {
+        Result result;
+        auto *record = wp_color_management_surface_feedback_v1_get_preferred_parametric(feedback);
+        observeImage(record, result);
+        EXPECT_GE(roundtrip(), 0);
+        wp_image_description_v1_destroy(record);
+        return result.id;
+    };
+    move(1500);
+    const auto sdr = preferredId();
+    ASSERT_NE(sdr, 0u);
+    move(1920);
+    const auto hdr = preferredId();
+    EXPECT_NE(hdr, sdr);
+    ASSERT_FALSE(preferredChanges.empty());
+    EXPECT_EQ(preferredChanges.back(), hdr);
+    move(1840); // 80 logical pixels on SDR, 120 on HDR
+    EXPECT_EQ(preferredId(), hdr);
+    const size_t before = preferredChanges.size();
+    move(1820); // equal overlap, deterministic SDR across the seam
+    EXPECT_EQ(preferredId(), sdr);
+    EXPECT_EQ(preferredChanges.size(), before + 1);
+    move(1500);
+    EXPECT_EQ(preferredChanges.size(), before + 1);
+}
+
+TEST_F(ColorManagementProtocolTest, MixedPeakHdrMirrorsDoNotSuggestSdr)
+{
+    outputModel.colorDescription = kHdr;
+    outputModel.colorDescription.masteringMax = 500;
+    updateOutputGlobal(outputGlobal, &outputModel);
+    compositor::Output mirror = outputModel;
+    mirror.colorDescription.masteringMax = 1000;
+    ASSERT_TRUE(createOutputGlobal(server.get(), &mirror));
+    bindOutputAndFeedback();
+    ASSERT_TRUE(model->node());
+    model->node()->setVisible(true);
+    model->node()->setGeometry({20,30,200,100});
+    updateOutputMembership(outputGlobal, {model->lifetimeToken()});
+    auto *local = wp_color_management_output_v1_get_image_description(colorOutput);
+    auto *hint = wp_color_management_surface_feedback_v1_get_preferred_parametric(feedback);
+    Result l,h;
+    observeImage(local,l); observeImage(hint,h);
+    ASSERT_GE(roundtrip(), 0);
+    ASSERT_NE(l.id, 0u);
+    EXPECT_EQ(l.id, h.id);
+    wp_image_description_v1_destroy(local);
+    wp_image_description_v1_destroy(hint);
+}
+
+TEST_F(ColorManagementProtocolTest, ContentLightLevelsRemainAssociatedWithEachImageRecord)
+{
+    surfaceColor = wp_color_manager_v1_get_surface(manager, surface);
+    auto make = [&](uint32_t fall) {
+        return description(WP_COLOR_MANAGER_V1_PRIMARIES_DISPLAY_P3,
+                           WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG, 800, fall);
+    };
+    auto *a = make(200), *b = make(250), *c = make(200);
+    Result first, second, same;
+    observeImage(a, first); observeImage(b, second); observeImage(c, same);
+    ASSERT_GE(roundtrip(), 0);
+    ASSERT_NE(first.id, 0u);
+    ASSERT_NE(second.id, 0u);
+    EXPECT_NE(first.id, second.id);
+    EXPECT_EQ(first.id, same.id);
+    wp_color_management_surface_v1_set_image_description(surfaceColor, b,
+            WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
+    wp_image_description_v1_destroy(a);
+    wp_image_description_v1_destroy(b);
+    wp_image_description_v1_destroy(c);
+    wl_surface_commit(surface);
+    ASSERT_GE(roundtrip(), 0);
+    EXPECT_EQ(model->colorDescription(),
+              (render::ColorDescription{render::ColorPrimaries::DisplayP3,
+                                        render::ColorTransfer::Hlg, 800, 250}));
+}
+
+TEST_F(ColorManagementProtocolTest, SynchronizedChildColorWaitsForParent)
+{
+    auto *child = wl_compositor_create_surface(clientCompositor);
+    auto *role = wl_subcompositor_get_subsurface(subcompositor, child, surface);
+    auto *color = wp_color_manager_v1_get_surface(manager, child);
+    auto *image = description(WP_COLOR_MANAGER_V1_PRIMARIES_DCI_P3,
+                              WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_BT1886);
+    Result imageResult;
+    observeImage(image, imageResult);
+    ASSERT_GE(roundtrip(), 0);
+    ASSERT_NE(imageResult.id, 0u);
+    ASSERT_EQ(compositor.surfaces().size(), 2u);
+    auto *childModel = compositor.surfaces()[1];
+    wp_color_management_surface_v1_set_image_description(color, image,
+            WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
+    wp_image_description_v1_destroy(image);
+    wl_surface_commit(child);
+    ASSERT_GE(roundtrip(), 0);
+    EXPECT_EQ(childModel->colorDescription(), kSdr);
+    wl_surface_commit(surface);
+    ASSERT_GE(roundtrip(), 0);
+    EXPECT_EQ(childModel->colorDescription(), (render::ColorDescription{
+            render::ColorPrimaries::DciP3, render::ColorTransfer::Bt1886}));
+    wp_color_management_surface_v1_destroy(color);
+    wl_subsurface_destroy(role);
+    wl_surface_destroy(child);
+}
+
+TEST_F(ColorManagementProtocolTest, OutputInfoSeparatesPqCodingRangeFromTargetPeak)
+{
+    outputModel.colorDescription = kHdr;
+    outputModel.colorDescription.masteringMax = 650;
+    updateOutputGlobal(outputGlobal, &outputModel);
+    bindOutputAndFeedback();
+    auto *image = wp_color_management_output_v1_get_image_description(colorOutput);
+    Result ready;
+    observeImage(image, ready);
+    ASSERT_GE(roundtrip(), 0);
+    ASSERT_NE(ready.id, 0u);
+    struct Info { bool done = false; uint32_t coding = 0, ref = 0, target = 0; } received;
+    auto *info = wp_image_description_v1_get_information(image);
+    static const wp_image_description_info_v1_listener infoListener {
+        .done = [](void *x, wp_image_description_info_v1 *i) {
+            static_cast<Info *>(x)->done = true;
+            wp_image_description_info_v1_destroy(i);
+        },
+        .icc_file = nullptr,
+        .primaries = [](void *, wp_image_description_info_v1 *, int32_t,int32_t,int32_t,int32_t,
+                        int32_t,int32_t,int32_t,int32_t) {},
+        .primaries_named = [](void *, wp_image_description_info_v1 *, uint32_t) {},
+        .tf_power = nullptr,
+        .tf_named = [](void *, wp_image_description_info_v1 *, uint32_t) {},
+        .luminances = [](void *x, wp_image_description_info_v1 *, uint32_t, uint32_t max, uint32_t ref) {
+            static_cast<Info *>(x)->coding = max;
+            static_cast<Info *>(x)->ref = ref;
+        },
+        .target_primaries = [](void *, wp_image_description_info_v1 *, int32_t,int32_t,int32_t,int32_t,
+                               int32_t,int32_t,int32_t,int32_t) {},
+        .target_luminance = [](void *x, wp_image_description_info_v1 *, uint32_t, uint32_t max) {
+            static_cast<Info *>(x)->target = max;
+        },
+        .target_max_cll = nullptr,
+        .target_max_fall = nullptr,
+    };
+    wp_image_description_info_v1_add_listener(info, &infoListener, &received);
+    ASSERT_GE(roundtrip(), 0);
+    EXPECT_TRUE(received.done);
+    EXPECT_EQ(received.coding, 10000u);
+    EXPECT_EQ(received.ref, 203u);
+    EXPECT_EQ(received.target, 650u);
+
+    // Changing only paper white must update the recommendation and its identity.
+    outputEvents.clear();
+    preferredChanges.clear();
+    outputModel.colorDescription.referenceWhite = 300;
+    updateOutputGlobal(outputGlobal, &outputModel);
+    ASSERT_GE(roundtrip(), 0);
+    EXPECT_EQ(outputEvents, (std::vector<std::string>{"color", "done"}));
+    ASSERT_EQ(preferredChanges.size(), 1u);
+    auto *preferred = wp_color_management_surface_feedback_v1_get_preferred(feedback);
+    Result changed;
+    observeImage(preferred, changed);
+    ASSERT_GE(roundtrip(), 0);
+    ASSERT_NE(changed.id, 0u);
+    EXPECT_NE(changed.id, ready.id);
+    EXPECT_EQ(preferredChanges.back(), changed.id);
+    Info updated;
+    auto *newInfo = wp_image_description_v1_get_information(preferred);
+    wp_image_description_info_v1_add_listener(newInfo, &infoListener, &updated);
+    ASSERT_GE(roundtrip(), 0);
+    EXPECT_TRUE(updated.done);
+    EXPECT_EQ(updated.coding, 10000u);
+    EXPECT_EQ(updated.ref, 300u);
+    EXPECT_EQ(updated.target, 650u);
+
+    const auto high = outputModel.colorDescription;
+    auto low = high;
+    low.referenceWhite = 140;
+    low.masteringMax = 1000;
+    const auto mirror = render::commonOutputEncoding(high, low);
+    EXPECT_EQ(mirror.masteringMax, 650u);
+    EXPECT_EQ(mirror.referenceWhite, 140u);
+    EXPECT_EQ(mirror, render::commonOutputEncoding(low, high));
+    wp_image_description_v1_destroy(preferred);
+    wp_image_description_v1_destroy(image);
+}
+
+TEST_F(ColorManagementProtocolTest, UnsupportedSdrHintsFailWithoutDisconnect)
+{
+    Result result;
+    auto *image = description(WP_COLOR_MANAGER_V1_PRIMARIES_SRGB,
+                              WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22, 70, 20);
+    observeImage(image, result);
+    ASSERT_GE(roundtrip(), 0);
+    EXPECT_TRUE(result.failed);
+    EXPECT_EQ(result.id, 0u);
+    wp_image_description_v1_destroy(image);
+}
+
+TEST_F(ColorManagementProtocolTest, RefusesImpossibleContentLightLevels)
+{
+    auto *image = description(WP_COLOR_MANAGER_V1_PRIMARIES_BT2020,
+                              WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ, 200, 250);
+    EXPECT_LT(roundtrip(), 0);
+    EXPECT_EQ(wl_display_get_protocol_error(client, nullptr, nullptr),
+              WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INVALID_LUMINANCE);
+    wl_proxy_destroy(reinterpret_cast<wl_proxy *>(image));
+}
+
+class FloatInputColorProtocolTest : public ColorManagementProtocolTest {
+    bool windowsScRgb() const override { return true; }
+};
+
+TEST_F(FloatInputColorProtocolTest, ScRgbOnlyWithExplicitFloatingInputSupport)
+{
+    ASSERT_NE(std::ranges::find(features, WP_COLOR_MANAGER_V1_FEATURE_WINDOWS_SCRGB), features.end());
+    surfaceColor = wp_color_manager_v1_get_surface(manager, surface);
+    auto *image = wp_color_manager_v1_create_windows_scrgb(manager);
+    Result result;
+    observeImage(image, result);
+    ASSERT_GE(roundtrip(), 0);
+    ASSERT_NE(result.id, 0u);
+    wp_color_management_surface_v1_set_image_description(surfaceColor, image,
+            WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
+    wp_image_description_v1_destroy(image);
+    wl_surface_commit(surface);
+    ASSERT_GE(roundtrip(), 0);
+    EXPECT_EQ(model->colorDescription(), (render::ColorDescription{
+            render::ColorPrimaries::Srgb, render::ColorTransfer::Scrgb}));
 }
 
 } // namespace

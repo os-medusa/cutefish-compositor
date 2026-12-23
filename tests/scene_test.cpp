@@ -440,3 +440,39 @@ TEST(SceneContentGlass, SpansItsVisibleLenses)
     node.setContentGlass({item});
     EXPECT_FALSE(node.readsContentGlass());
 }
+
+TEST(SceneColor, AnimatedSubtreeKeepsOnlyCoveredDestinationsManaged)
+{
+    class MappedNode : public Node {
+    public:
+        using Node::Node;
+        bool paintsSubtree() const override { return true; }
+        base::Rect absolutePaintBounds() const override { return {0, 0, 190, 90}; }
+    };
+    Scene scene;
+    scene.setSize({300,100});
+    auto *group = scene.root()->addChild(std::make_unique<MappedNode>("animation"));
+    auto *surface = static_cast<SurfaceNode *>(group->addChild(std::make_unique<SurfaceNode>("PQ")));
+    surface->setGeometry({135, 0, 50, 50});
+    surface->setColorDescription({render::ColorPrimaries::Bt2020, render::ColorTransfer::Pq});
+    EXPECT_TRUE(scene.hasColorManagedContent({0,0,100,100}));
+    EXPECT_TRUE(scene.hasColorManagedContent({100,0,100,100}));
+    EXPECT_FALSE(scene.hasColorManagedContent({200,0,100,100}));
+}
+
+TEST(SceneColor, ReparentedTaggedSurfaceMovesBetweenRootsWithoutStaleCounts)
+{
+    Scene first, second;
+    auto group = std::make_unique<Node>("group");
+    auto surface = std::make_unique<SurfaceNode>("tagged");
+    auto *content = surface.get();
+    content->setColorDescription({render::ColorPrimaries::Bt2020, render::ColorTransfer::Pq});
+    group->addChild(std::move(surface));
+    auto *child = first.root()->addChild(std::move(group));
+    EXPECT_TRUE(first.hasColorManagedContent());
+    second.root()->addChild(first.root()->removeChild(child));
+    EXPECT_FALSE(first.hasColorManagedContent());
+    EXPECT_TRUE(second.hasColorManagedContent());
+    content->setColorDescription({});
+    EXPECT_FALSE(second.hasColorManagedContent());
+}

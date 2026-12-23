@@ -77,10 +77,11 @@ protected:
             close(m_fd);
     }
 
-    bool capture(const std::function<void()> &paint)
+    bool capture(const std::function<void()> &paint, bool managed = false)
     {
-        const render::OutputRenderContext context {"test", base::Rect(0, 0, 64, 48), {64, 48}, 1, 0,
+        render::OutputRenderContext context {"test", base::Rect(0, 0, 64, 48), {64, 48}, 1, 0,
                                                    1, base::Rect(0, 0, 64, 48)};
+        context.hasHdrContent = managed;
         m_renderer->setOutputContext(context);
         if (!m_renderer->beginFrame(m_target.get()))
             return false;
@@ -217,5 +218,27 @@ TEST_F(CaptureDmaBuf, AcceptsAnExplicitLinearModifier)
     const auto at = readback();
     EXPECT_EQ(at(2, 2), std::string("\xff\x00\x00\xff", 4));
     EXPECT_EQ(at(32, 24), std::string("\x00\x00\xff\xff", 4));
+    releaseReadback();
+}
+
+TEST_F(CaptureDmaBuf, ManagedCaptureStoresSrgbRatherThanPqCodeValues)
+{
+    if (!m_renderer->supportsManagedSdrCapture())
+        GTEST_SKIP() << "FP16 managed composition unavailable";
+    std::shared_ptr<render::Texture> patch;
+    const bool rendered = capture([&] {
+        const uint8_t low[] = {76, 76, 76, 255}; // ~10 cd/m² ST 2084
+        patch = m_renderer->createTexture({1, 1}, low);
+        ASSERT_TRUE(patch);
+        m_renderer->setSourceColorDescription({render::ColorPrimaries::Bt2020, render::ColorTransfer::Pq});
+        m_renderer->drawTexture(patch.get(), {0, 0, 64, 48}, 1);
+        m_renderer->setSourceColorDescription({});
+    }, true);
+    ASSERT_TRUE(rendered);
+    const auto at = readback();
+    const auto sample = at(10, 10);
+    for (int i = 0; i < 3; ++i)
+        EXPECT_NEAR(static_cast<uint8_t>(sample[i]), 88, 4);
+    EXPECT_EQ(static_cast<uint8_t>(sample[3]), 255);
     releaseReadback();
 }

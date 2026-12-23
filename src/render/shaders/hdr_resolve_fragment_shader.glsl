@@ -2,7 +2,6 @@ varying vec2 vTexCoord;
 uniform highp sampler2D uTexture;
 uniform float uPqOutput;
 uniform float uPeak;
-uniform float uKnee;
 uniform vec3 uOutputGains;
 
 void main()
@@ -14,7 +13,7 @@ void main()
     }
     vec3 rgb = light.rgb / light.a;
     if (uPqOutput > 0.5) {
-        rgb = pqEncode(fitGamut(rollHighlights(rgb, uPeak, uKnee), bt2020Luma, uPeak));
+        rgb = pqEncode(fitGamut(rgb, bt2020Luma, uPeak));
         // Spatially stable, sub-code-value dither for the final RGB10 write.
         // Keep exact black and preserve the destination peak.
         float noise = fract(52.9829189 * fract(dot(floor(gl_FragCoord.xy),

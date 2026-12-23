@@ -323,3 +323,57 @@ TEST(CapturePixels, AScaledBufferCoversThePixelsItsEdgesTouch)
     EXPECT_EQ(image.pixel(30, 15), kRed);
     EXPECT_EQ(glGetError(), GL_NO_ERROR);
 }
+
+TEST(CapturePixels, PqSceneResolvesToSrgbWithoutChangingTheDisplay)
+{
+    auto renderer = render::EglRendererTestAccess::create();
+    ASSERT_NE(renderer, nullptr);
+    if (!renderer->supportsManagedSdrCapture())
+        GTEST_SKIP() << "FP16 managed composition not available";
+    const EGLint attrs[] = {EGL_WIDTH, 24, EGL_HEIGHT, 8, EGL_NONE};
+    auto surface = eglCreatePbufferSurface(renderer->eglDisplay(), renderer->eglConfig(), attrs);
+    ASSERT_NE(surface, EGL_NO_SURFACE);
+    const base::Size size(24, 8);
+    auto target = std::make_unique<render::EglRenderTarget>(renderer->eglDisplay(), surface,
+                                                            nullptr, size);
+    render::TargetRetirement retire {renderer.get(), target.get()};
+    const render::OutputRenderContext output {"display", {0, 0, 24, 8}, size, 1, 0, 35};
+    renderer->setOutputContext(output);
+    ASSERT_TRUE(renderer->beginFrame(target.get()));
+    renderer->clear({1, 0, 0, 1});
+
+    // Fitted ST 2084 signal levels: 76/255 is ~9.8 cd/m²; 192/255 ~1010.
+    // On the SDR capture the first is about 88/255 sRGB, not 76 (PQ)
+    // or 25 (linear). SDR content must retain its own transfer function.
+    const uint8_t low[] = {76, 76, 76, 255}, high[] = {192, 192, 192, 255};
+    auto dark = renderer->createTexture({1, 1}, low);
+    auto bright = renderer->createTexture({1, 1}, high);
+    ASSERT_TRUE(dark && bright);
+    auto context = output;
+    context.colorMode = render::OutputColorMode::HdrPq;
+    const auto paint = [&] {
+        EXPECT_EQ(renderer->outputContext().colorMode, render::OutputColorMode::Sdr);
+        EXPECT_TRUE(renderer->colorManaged());
+        renderer->setSourceColorDescription({render::ColorPrimaries::Bt2020, render::ColorTransfer::Pq});
+        renderer->drawTexture(dark.get(), {0, 0, 8, 8}, 1);
+        renderer->drawTexture(bright.get(), {8, 0, 8, 8}, 1);
+        renderer->setSourceColorDescription({});
+        renderer->fillRect({16, 0, 8, 8}, {0.5f, 0.5f, 0.5f, 1});
+    };
+    const auto captured = renderer->captureImage(context, size, paint);
+    ASSERT_EQ(captured.size(), size);
+    for (int shift : {0, 8, 16}) {
+        EXPECT_NEAR((captured.pixel(4, 4) >> shift) & 255, 88, 4);
+        EXPECT_GT((captured.pixel(12, 4) >> shift) & 255, 220u);
+        EXPECT_NEAR((captured.pixel(20, 4) >> shift) & 255, 128, 2);
+    }
+    auto pending = renderer->captureImageLater(context, size, paint);
+    ASSERT_TRUE(pending);
+    EXPECT_EQ(pending->take(), captured);
+    EXPECT_EQ(renderer->outputContext().colorMode, render::OutputColorMode::Sdr);
+    uint8_t display[4] {};
+    glReadPixels(2, 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, display);
+    EXPECT_EQ(display[0], 255);
+    EXPECT_EQ(display[1], 0);
+    renderer->cancelFrame();
+}

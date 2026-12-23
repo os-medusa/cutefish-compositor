@@ -134,6 +134,15 @@ struct DisplayMode {
     friend bool operator==(const DisplayMode &, const DisplayMode &) = default;
 };
 
+// User intent for one physical destination. The committed transport can be
+// temporarily SDR (for example while the output is asleep).
+struct OutputColorSettings {
+    bool hdr = false;
+    int referenceWhite = 203;
+    bool isValid() const { return referenceWhite >= 80 && referenceWhite <= 400; }
+    friend bool operator==(const OutputColorSettings &, const OutputColorSettings &) = default;
+};
+
 struct DisplaySnapshot {
     DisplayId sessionId;
     std::string persistentKey;
@@ -152,6 +161,7 @@ struct DisplaySnapshot {
     std::vector<DisplayMode> modes;
     std::optional<DisplayMode> currentMode;
     std::optional<DisplayMode> nativeMode;
+    OutputColorSettings color;
 
     bool isValid() const;
 };
@@ -198,6 +208,8 @@ struct DisplayRequest {
     DisplayMode mode;
     compositor::OutputScale scale;
     DisplayRotation rotation = DisplayRotation::Normal;
+    // Omitted by older IPC clients: inherit this destination, never its neighbour.
+    std::optional<OutputColorSettings> color;
 };
 
 struct DisplayConfiguration {

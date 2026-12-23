@@ -53,6 +53,7 @@ public:
                 && !m_manager->isPublishing();
     }
 
+    std::optional<DisplayConfiguration> currentRequest() const;
     std::string previewToken() const;
 
     int64_t previewDeadlineMs() const { return m_preview ? m_preview->deadlineMs : 0; }

@@ -25,6 +25,9 @@ public:
     std::optional<DisplayConfiguration> restore(const HardwareSnapshot &hardware,
                                                 uint64_t appliedRevision,
                                                 DisplayError *error = nullptr) const;
+    // Color belongs to the monitor, even when no layout for this combination exists.
+    // Only confirmed values with an exact persistent identity are inherited.
+    void restoreKnownColors(const HardwareSnapshot &hardware, DisplayConfiguration &configuration) const;
     std::vector<std::string> persistentKeys() const;
     static std::string topologyKey(const HardwareSnapshot &hardware);
 

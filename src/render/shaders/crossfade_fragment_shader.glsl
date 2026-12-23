@@ -15,21 +15,22 @@ uniform float uBlend;
 uniform float uAlpha;
 
 #ifdef CUTEFISH_MANAGED_COLOR
-uniform vec4 uLayerDescriptions;
+uniform vec4 uFromDescription;
+uniform vec4 uToDescription;
 uniform vec4 uLayerSizes;
 uniform float uReferenceWhite;
-uniform float uMapToSdr;
+uniform float uDestinationPeak;
 uniform float uEncodeSdr;
 
 vec4 sampleLayer(highp sampler2D tex, vec2 uv, vec4 bounds, float swizzle, float hasAlpha,
-                 vec2 size, vec2 description) {
+                 vec2 size, vec4 description) {
 #else
 vec4 sampleLayer(sampler2D tex, vec2 uv, vec4 bounds, float swizzle, float hasAlpha) {
 #endif
     if (uv.x < bounds.x || uv.y < bounds.y || uv.x > bounds.z || uv.y > bounds.w)
         return vec4(0.0);
 #ifdef CUTEFISH_MANAGED_COLOR
-    return decodeBilinear(tex, uv, size, swizzle, hasAlpha, description, uReferenceWhite, uMapToSdr);
+    return decodeBilinear(tex, uv, size, swizzle, hasAlpha, description, uReferenceWhite, uDestinationPeak);
 #else
     vec4 texel = texture2D(tex, uv);
     vec3 rgb = mix(texel.rgb, texel.bgr, swizzle);
@@ -41,9 +42,9 @@ vec4 sampleLayer(sampler2D tex, vec2 uv, vec4 bounds, float swizzle, float hasAl
 void shade() {
 #ifdef CUTEFISH_MANAGED_COLOR
     vec4 fromTexel = sampleLayer(uFromTexture, vTexCoord * uFromTransform.xy + uFromTransform.zw,
-                                 uFromBounds, uFlags.x, uFlags.y, uLayerSizes.xy, uLayerDescriptions.xy);
+                                 uFromBounds, uFlags.x, uFlags.y, uLayerSizes.xy, uFromDescription);
     vec4 toTexel = sampleLayer(uToTexture, vTexCoord * uToTransform.xy + uToTransform.zw,
-                               uToBounds, uFlags.z, uFlags.w, uLayerSizes.zw, uLayerDescriptions.zw);
+                               uToBounds, uFlags.z, uFlags.w, uLayerSizes.zw, uToDescription);
 #else
     vec4 fromTexel = sampleLayer(uFromTexture, vTexCoord * uFromTransform.xy + uFromTransform.zw,
                                  uFromBounds, uFlags.x, uFlags.y);

@@ -8,6 +8,7 @@
 
 #include "base/dbus.h"
 #include "base/file.h"
+#include "base/json.h"
 #include "core/main_loop.h"
 #include "display/display_configuration_controller.h"
 #include "display/display_manager.h"
@@ -122,6 +123,42 @@ TEST_F(DisplayctlToolTest, ADeclinedPreviewRestoresThePreviousConfiguration)
     EXPECT_FALSE(std::filesystem::exists(settings));
     ASSERT_TRUE(manager.applied());
     EXPECT_EQ(manager.applied()->logicalDisplays.front().scale.numerator(), 120u);
+}
+
+TEST_F(DisplayctlToolTest, FilteredColorJsonDoesNotReportLinkDepth)
+{
+    ASSERT_NO_FATAL_FAILURE(attachOutput());
+    test::ChildProcess child;
+    ASSERT_TRUE(
+        child.start(DISPLAYCTL_EXECUTABLE, { "--service", serviceName, "hdr", "internal", "--json" }));
+    ASSERT_TRUE(test::runUntil([&] { return !child.running(); }, std::chrono::seconds(10)));
+    ASSERT_EQ(child.exitCode, 0) << child.errors();
+    const auto doc = base::json::Value::parse(child.output());
+    ASSERT_TRUE(doc);
+    ASSERT_EQ((*doc)["outputs"].size(), 1u);
+    const auto output = (*doc)["outputs"].toArray().front();
+    EXPECT_EQ(output["id"].toString(), "internal");
+    EXPECT_TRUE(output["linkBitsPerChannel"].isNull());
+}
+
+TEST_F(DisplayctlToolTest, ColorPreviewCanBeDeclinedOrConfirmedOnTheSameConnection)
+{
+    ASSERT_NO_FATAL_FAILURE(attachOutput());
+    for (const char *answer : { "n", "y" }) {
+        test::ChildProcess child;
+        ASSERT_TRUE(child.start(DISPLAYCTL_PYTHON,
+            { DISPLAYCTL_PTY_HELPER, answer, DISPLAYCTL_EXECUTABLE, "--service", serviceName, "hdr",
+                "preview", "internal", "on", "260" }));
+        ASSERT_TRUE(test::runUntil([&] { return !child.running(); }, std::chrono::seconds(30)));
+        const bool keep = std::string_view(answer) == "y";
+        ASSERT_EQ(child.exitCode, keep ? 0 : 1) << child.errors();
+        EXPECT_TRUE(controller.previewToken().empty());
+        ASSERT_TRUE(manager.applied());
+        ASSERT_EQ(manager.applied()->physicalDisplays.size(), 1u);
+        EXPECT_EQ(manager.applied()->physicalDisplays.front().color.hdr, keep);
+        EXPECT_EQ(manager.applied()->physicalDisplays.front().color.referenceWhite, keep ? 260 : 203);
+        EXPECT_EQ(std::filesystem::exists(settings), keep);
+    }
 }
 
 } // namespace

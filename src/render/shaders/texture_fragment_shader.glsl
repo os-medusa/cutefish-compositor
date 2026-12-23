@@ -9,17 +9,17 @@ uniform float uSwizzle;
 uniform float uHasAlpha;
 
 #ifdef CUTEFISH_MANAGED_COLOR
-uniform vec2 uColorDescription;
+uniform vec4 uColorDescription;
 uniform vec2 uTextureSize;
 uniform float uReferenceWhite;
-uniform float uMapToSdr;
+uniform float uDestinationPeak;
 uniform float uEncodeSdr;
 #endif
 
 void shade() {
 #ifdef CUTEFISH_MANAGED_COLOR
     gl_FragColor = decodeBilinear(uTexture, vTexCoord, uTextureSize, uSwizzle, uHasAlpha,
-                                  uColorDescription, uReferenceWhite, uMapToSdr);
+                                  uColorDescription, uReferenceWhite, uDestinationPeak);
     if (uEncodeSdr > 0.5)
         gl_FragColor = encodeSdrLayer(gl_FragColor);
     gl_FragColor *= uAlpha;

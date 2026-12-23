@@ -8,6 +8,8 @@
 
 #include <xf86drmMode.h>
 
+#include <algorithm>
+
 namespace cutefish::backend {
 
 DrmPropertyMap DrmPropertyMap::fromObject(int fd, uint32_t objectId, uint32_t objectType)
@@ -93,7 +95,7 @@ std::optional<DrmHdrProperties> DrmHdrProperties::fromConnector(const DrmPropert
                 && !(property->flags & DRM_MODE_PROP_IMMUTABLE);
     };
     if (!writable(metadata, DRM_MODE_PROP_BLOB) || !writable(colorspace, DRM_MODE_PROP_ENUM)
-        || !writable(bpc, DRM_MODE_PROP_RANGE) || !bpc->range || bpc->range->first > 10
+        || !writable(bpc, DRM_MODE_PROP_RANGE) || !bpc->range
         || bpc->range->second < 10 || bpc->value < bpc->range->first
         || bpc->value > bpc->range->second)
         return std::nullopt;
@@ -105,6 +107,40 @@ std::optional<DrmHdrProperties> DrmHdrProperties::fromConnector(const DrmPropert
                              bt2020->second, bpc->value};
 }
 
+bool DrmHdrProperties::needsSdrReset(const DrmPropertyMap &properties)
+{
+    const auto metadata = properties.find("HDR_OUTPUT_METADATA");
+    if (metadata && metadata->value && (metadata->flags & DRM_MODE_PROP_BLOB)
+        && !(metadata->flags & DRM_MODE_PROP_IMMUTABLE))
+        return true;
+    const auto color = properties.find("Colorspace");
+    if (!color || !(color->flags & DRM_MODE_PROP_ENUM) || (color->flags & DRM_MODE_PROP_IMMUTABLE)
+        || !color->enums.contains("Default"))
+        return false;
+    // Inherited wide-gamut signaling would mislabel our untagged SDR framebuffer.
+    for (const auto *name : {"BT2020_RGB", "BT2020_YCC", "BT2020_CYCC"}) {
+        const auto entry = color->enums.find(name);
+        if (entry != color->enums.end() && color->value == entry->second)
+            return true;
+    }
+    return false;
+}
+
+void DrmHdrProperties::clearForSdr(AtomicRequest &request, uint32_t connector,
+                                   const DrmPropertyMap &properties)
+{
+    const auto metadata = properties.find("HDR_OUTPUT_METADATA");
+    if (metadata && (metadata->flags & DRM_MODE_PROP_BLOB)
+        && !(metadata->flags & DRM_MODE_PROP_IMMUTABLE))
+        request.add(connector, metadata->id, 0);
+    const auto color = properties.find("Colorspace");
+    if (color && (color->flags & DRM_MODE_PROP_ENUM) && !(color->flags & DRM_MODE_PROP_IMMUTABLE)) {
+        if (const auto it = color->enums.find("Default"); it != color->enums.end())
+            request.add(connector, color->id, it->second);
+    }
+    // No complete RGB HDR contract: we never altered this connector's bpc cap.
+}
+
 void DrmHdrProperties::addTo(AtomicRequest &request, uint32_t connector,
                              uint32_t metadataBlob) const
 {
@@ -112,7 +148,7 @@ void DrmHdrProperties::addTo(AtomicRequest &request, uint32_t connector,
     request.add(connector, colorspaceProperty, metadataBlob ? bt2020Colorspace : defaultColorspace);
     // max bpc is a cap. Atomic validation remains necessary for the selected
     // mode/link, and cannot tell userspace the actual transmitted bit depth.
-    request.add(connector, maxBpcProperty, metadataBlob ? 10 : previousMaxBpc);
+    request.add(connector, maxBpcProperty, metadataBlob ? std::max(uint64_t(10), previousMaxBpc) : previousMaxBpc);
 }
 
 hdr_output_metadata makeHdr10Metadata(uint16_t masteringPeakNits)

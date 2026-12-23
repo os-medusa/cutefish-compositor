@@ -71,7 +71,7 @@ public:
         DrmPropertyMap crtcProperties;
         DrmPropertyMap planeProperties;
         std::vector<DrmPlane> planes;
-        bool experimentalHdr = false;
+        bool allowHdr = false;
     };
 
     static std::vector<std::string> requiredConnectorProperties();
@@ -173,7 +173,8 @@ public:
                 ? std::optional(m_hdrProperties->previousMaxBpc) : std::nullopt;
     }
     float hdrPeakLuminance() const { return m_hdrPeakLuminance; }
-    float hdrReferenceWhite() const { return std::min(203.0f, m_hdrPeakLuminance); }
+    int requestedReferenceWhite() const { return m_referenceWhite; }
+    float hdrReferenceWhite() const { return std::min(float(m_referenceWhite), m_hdrPeakLuminance); }
     // After repeated unsuccessful HDR frames; request a return to SDR.
     base::Signal<> hdrRenderFailed;
 
@@ -183,6 +184,7 @@ public:
         bool enabled;
         bool blanked = false;
         bool hdr = false;
+        int referenceWhite = 203;
     };
 
     static bool configure(const std::vector<Configuration> &configuration, bool testOnly,
@@ -339,7 +341,7 @@ private:
     // Copies the CRTC's current framebuffer when the sizes match and clears it
     // black otherwise.
     bool fillModesetBuffer(render::EglRenderTarget *target, const base::Size &size, bool copyScanout,
-                           bool hdr = false);
+                           bool hdr = false, int referenceWhite = 203);
     std::vector<uint32_t> hdrFormats() const;
     void destroyHdrBlob();
     void noteHdrFailure();
@@ -368,6 +370,7 @@ private:
     unsigned m_hdrFailures = 0;
     bool m_hdrSink = false;
     bool m_clearInheritedHdr = false;
+    int m_referenceWhite = 203;
     float m_hdrPeakLuminance = 1000.0f;
     std::optional<DrmHdrProperties> m_hdrProperties;
 

@@ -93,7 +93,8 @@ public:
     virtual Content content() const { return Content::None; }
 
     // Tags are applied with surface state, independently of texture upload.
-    virtual bool hasNonDefaultColorDescription() const { return false; }
+    bool hasNonDefaultColorDescription() const { return m_colorTagged; }
+    bool subtreeHasColorTags() const { return m_colorTagCount != 0; }
 
     // Nothing inside can go on a hardware plane.
     virtual bool paintsSubtree() const { return false; }
@@ -145,6 +146,7 @@ public:
     virtual void releaseRenderResources();
 
 protected:
+    void setColorTagged(bool tagged);
     virtual void paint(render::Renderer &renderer, const base::Rect &absoluteGeometry) const;
     virtual void paintBackdrop(render::Renderer &renderer, const base::Rect &absoluteGeometry) const;
     virtual void paintOverChildrenBelow(render::Renderer &renderer, const base::Rect &absoluteGeometry) const;
@@ -157,6 +159,9 @@ private:
     // 0 when none does.
     size_t firstUnoccludedChild(const render::Renderer &renderer) const;
 
+    void adjustColorTags(std::ptrdiff_t delta);
+    std::ptrdiff_t m_colorTagCount = 0;
+    bool m_colorTagged = false;
     static uint64_t s_mutations;
     const uint64_t m_damageId;
     mutable uint64_t m_revision = 0;

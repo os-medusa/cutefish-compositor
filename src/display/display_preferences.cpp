@@ -51,6 +51,15 @@ int intValue(const Value &value, int fallback = 0)
     return int(number);
 }
 
+std::optional<OutputColorSettings> monitorColor(const Value &monitor)
+{
+    const auto &color = monitor["color"];
+    const int white = intValue(color["referenceWhite"]);
+    if (!color["hdr"].isBool() || white < 80 || white > 400)
+        return std::nullopt;
+    return OutputColorSettings{color["hdr"].toBool(), white};
+}
+
 // Keys sorted at every level, as display.json has always been written.
 Value sorted(const Value &value)
 {
@@ -175,6 +184,21 @@ std::vector<std::string> DisplayPreferences::persistentKeys() const
     return {keys.begin(), keys.end()};
 }
 
+void DisplayPreferences::restoreKnownColors(const HardwareSnapshot &hardware,
+                                           DisplayConfiguration &configuration) const
+{
+    const auto text = readBounded(m_path);
+    const auto root = text ? Value::parse(*text) : std::nullopt;
+    if (!root || intValue((*root)["version"]) != kSchemaVersion)
+        return;
+    for (auto &request : configuration.displays) {
+        if (request.color)
+            continue;
+        if (const auto *display = snapshotForId(hardware, request.display))
+            request.color = monitorColor((*root)["monitors"][display->persistentKey]);
+    }
+}
+
 std::string DisplayPreferences::topologyKey(const HardwareSnapshot &hardware)
 {
     std::vector<std::string> keys;
@@ -192,11 +216,15 @@ bool DisplayPreferences::save(const HardwareSnapshot &hardware,
         const auto *display = snapshotForId(hardware, request.display);
         if (!display)
             continue;
-        monitors.insert(display->persistentKey,
-                        Value::object({{"preferredPort", display->portKey},
-                                       {"mode", modeToJson(request.mode)},
-                                       {"scale120", int(request.scale.numerator())},
-                                       {"rotation", int(request.rotation)}}));
+        auto monitor = Value::object({{"preferredPort", display->portKey},
+                                      {"mode", modeToJson(request.mode)},
+                                      {"scale120", int(request.scale.numerator())},
+                                      {"rotation", int(request.rotation)}});
+        if (request.color) {
+            monitor.insert("color", Value::object({{"hdr", request.color->hdr},
+                                                   {"referenceWhite", request.color->referenceWhite}}));
+        }
+        monitors.insert(display->persistentKey, std::move(monitor));
         if (request.enabled)
             enabled.append(display->persistentKey);
     }
@@ -226,8 +254,12 @@ bool DisplayPreferences::save(const HardwareSnapshot &hardware,
             previous = std::move(*stored);
     }
     Value mergedMonitors = objectMember(previous, "monitors");
-    for (const auto &[key, value] : monitors.toObject())
-        mergedMonitors.insert(key, value);
+    for (const auto &[key, value] : monitors.toObject()) {
+        auto entry = value;
+        if (!entry.contains("color") && mergedMonitors[key]["color"].isObject())
+            entry.insert("color", mergedMonitors[key]["color"]);
+        mergedMonitors.insert(key, std::move(entry));
+    }
     Value topologies = objectMember(previous, "topologies");
     topologies.insert(topologyKey(hardware), profile);
     const Value root = Value::object({{"version", kSchemaVersion},
@@ -353,6 +385,9 @@ std::optional<DisplayConfiguration> DisplayPreferences::restore(const HardwareSn
             rotation = DisplayRotation::Normal;
         result.displays.push_back({display.sessionId, enabled.contains(display.persistentKey),
                                 *mode, *scale, rotation});
+        // An optional key in the existing schema. Invalid/future color data must
+        // never discard a working geometry or invent an HDR request.
+        result.displays.back().color = monitorColor(saved);
     }
     const auto *primary = snapshotForPersistentKey(hardware, profile["primary"].toString());
     if (primary)

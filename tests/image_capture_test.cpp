@@ -16,9 +16,11 @@
 #include <wayland-server-core.h>
 
 #include "compositor/compositor.h"
+#include "egl_test_util.h"
 #include "fake_renderer.h"
 #include "scene/node.h"
 #include "scene/scene.h"
+#include "scene/surface_node.h"
 #include "session/secure_container.h"
 #include "session/session_controller.h"
 #include "ui/bitmap.h"
@@ -56,6 +58,17 @@ public:
     bool readsLater = false;
     int taken = 0;
     bool copiesOutput = false;
+    bool managedCapture = false;
+    bool supportsManagedSdrCapture() override { return managedCapture; }
+    ui::Bitmap captureImage(const render::OutputRenderContext &context, const base::Size &,
+                            const std::function<void()> &paint) override
+    {
+        if (managedCapture) {
+            EXPECT_EQ(context.colorMode, render::OutputColorMode::Sdr);
+            EXPECT_TRUE(context.hasHdrContent);
+        }
+        return captureFrame(paint);
+    }
 
     bool copyOutputFrame(const base::Size &) override { return copiesOutput; }
 
@@ -633,6 +646,93 @@ TEST_F(ImageCaptureTest, ACopiedOutputFrameStandsInOnlyWhenItHoldsWhatTheSession
     renderer.copiesOutput = false;
     composited = Composited::WithoutCursor;
     EXPECT_EQ(capture(0), std::pair(1, 0));
+}
+
+TEST_F(ImageCaptureTest, ManagedCaptureDoesNotCopyDisplayPixels)
+{
+    auto context = renderer.outputContext();
+    context.colorMode = render::OutputColorMode::HdrPq;
+    renderer.setOutputContext(context);
+    renderer.copiesOutput = renderer.managedCapture = true;
+    makeFrame();
+    ext_image_copy_capture_frame_v1_capture(frame);
+    ASSERT_TRUE(roundtrip());
+    int paints = 0;
+    wayland::ImageCaptureManager::Painters painters;
+    painters.scene = [&](bool) { ++paints; };
+    painters.composited = [] { return wayland::ImageCaptureManager::Composited::WithoutCursor; };
+    manager->renderPending(renderer, painters);
+    manager->presented(17, 1000000123);
+    ASSERT_TRUE(roundtrip());
+    EXPECT_EQ(ready, 1);
+    EXPECT_EQ(paints, 1);
+    EXPECT_EQ(failed, -1);
+}
+
+// Real ext-image-copy wire frames, EGL half-float composition and the client
+// mapping in one path. The rest of the suite also covers an incapable backend.
+TEST_F(ImageCaptureTest, PqSurfaceReachesTheWaylandShmClientAsSrgb)
+{
+    auto egl = render::EglRendererTestAccess::create();
+    if (!egl || !egl->supportsManagedSdrCapture())
+        GTEST_SKIP() << "Surfaceless EGL with managed composition is unavailable";
+    const EGLint attributes[] = {EGL_WIDTH, 8, EGL_HEIGHT, 6, EGL_NONE};
+    auto surface = eglCreatePbufferSurface(egl->eglDisplay(), egl->eglConfig(), attributes);
+    ASSERT_NE(surface, EGL_NO_SURFACE);
+    auto target = std::make_unique<render::EglRenderTarget>(egl->eglDisplay(), surface, nullptr,
+                                                            base::Size(8, 6));
+    render::TargetRetirement retirement{egl.get(), target.get()};
+    auto context = renderer.outputContext();
+    scene::SurfaceNode layer;
+    layer.setGeometry({0, 0, 4, 6});
+    layer.setColorDescription({render::ColorPrimaries::Bt2020, render::ColorTransfer::Pq});
+    context.hasHdrContent = layer.hasNonDefaultColorDescription();
+    egl->setOutputContext(context);
+    ASSERT_TRUE(egl->beginFrame(target.get()));
+    // Not part of the authorized repaint; a backbuffer copy would be magenta.
+    egl->clear({1, 0, 1, 1});
+    const uint8_t pq[] = {76, 76, 76, 255};  // ~9.8 cd/m², expected ~88 sRGB.
+    layer.setTexture(egl->createTexture({1, 1}, pq));
+    ASSERT_NE(layer.texture(), nullptr);
+
+    makeFrame();
+    ext_image_copy_capture_frame_v1_capture(frame);
+    ASSERT_TRUE(roundtrip());
+    wayland::ImageCaptureManager::Painters painters;
+    painters.composited = [] { return wayland::ImageCaptureManager::Composited::WithoutCursor; };
+    painters.scene = [&](bool cursor) {
+        EXPECT_FALSE(cursor);
+        layer.render(*egl);
+        egl->fillRect({4, 0, 4, 6}, {0.5f, 0.5f, 0.5f, 1});
+    };
+    manager->renderPending(*egl, painters);
+    ASSERT_TRUE(roundtrip());
+    EXPECT_EQ(ready, 0);
+    manager->presented(context.frame, 42);
+    ASSERT_TRUE(roundtrip());
+    ASSERT_EQ(ready, 1);
+    ASSERT_EQ(failed, -1);
+    EXPECT_EQ(timestamp, 42u);
+    const auto *bytes = static_cast<const uint8_t *>(pixels);
+    for (int channel = 0; channel < 3; ++channel) {
+        EXPECT_NEAR(bytes[16 + 3 * 64 + 2 * 4 + channel], 88, 4);
+        EXPECT_NEAR(bytes[16 + 3 * 64 + 6 * 4 + channel], 128, 2);
+    }
+    EXPECT_EQ(bytes[16 + 3 * 64 + 2 * 4 + 3], 255);
+    EXPECT_EQ(bytes[16 + 3 * 64 + 8 * 4], 0xab); // stride padding untouched
+    egl->cancelFrame();
+}
+
+TEST_F(ImageCaptureTest, ManagedCaptureRequiresAnSdrResolve)
+{
+    auto context = renderer.outputContext();
+    context.hasHdrContent = true;
+    renderer.setOutputContext(context);
+    makeFrame();
+    submit();
+    ASSERT_TRUE(roundtrip());
+    EXPECT_EQ(ready, 0);
+    EXPECT_EQ(failed, EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED);
 }
 
 TEST_F(ImageCaptureTest, DmaBufTargetsAreAdvertisedFromTheRendererProbe)

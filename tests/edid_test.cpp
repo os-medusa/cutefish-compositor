@@ -149,3 +149,12 @@ TEST(Edid, ReadsColorimetryAndMetadataAcrossValidatedCtaExtensions)
     const auto hdr = parseEdid(withCta(cta(hex("e3058000")) + cta(hex("e3060401")), 2)).hdr;
     EXPECT_TRUE(hdr.supportsHdr10());
 }
+
+TEST(Edid, ReportsHlgAndBt2020YccAsSinkCapabilitiesNotAsRgbPqEligibility)
+{
+    const auto hdr = parseEdid(withCta(cta(hex("e3054000e3060801")))).hdr;
+    EXPECT_TRUE(hdr.hlg);
+    EXPECT_TRUE(hdr.bt2020Ycc);
+    EXPECT_FALSE(hdr.pq);
+    EXPECT_FALSE(hdr.supportsHdr10());
+}

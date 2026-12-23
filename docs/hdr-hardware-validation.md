@@ -18,13 +18,12 @@ monitor's OSD is not a substitute for proving the full display path.
   settings. Record the GPU and driver, kernel, display model, cable/input,
   resolution and refresh rate. Start with one active connector. Keep an SDR
   display available to plug in for the mixed-output / fallback check.
-- With the compositor started normally, verify the layout and SDR UI.
-  Then start the *test compositor process* with
-  `CUTEFISH_EXPERIMENTAL_HDR=1`; the switch must not alter the ordinary
-  session by itself. Identify the **physical** output ID with
-  `cutefish-displayctl list`. Apply HDR only to that connector:
-  `cutefish-displayctl hdr <physical-id> on`. Do not apply an unrelated
-  mode, rotation or scaling change in the same first experiment.
+- With no confirmed HDR preference, verify SDR first. Start the test
+  native session normally; use the physical ID reported by the display CLI
+  and run `cutefish-displayctl hdr preview <physical-id> on 203`. Confirm
+  only a usable picture; exercise expiry before keeping the first mode.
+  Use CUTEFISH_EXPERIMENTAL_HDR=0 on the compositor itself for an SDR-only
+  rescue session. Prepare a second console first.
 - Capture before/after state using the display CLI and, where available, a
   read-only DRM property dump. Note the monitor's detected EOTF / input
   format, active scanout format, and actual link bpc or equivalent driver
@@ -104,20 +103,20 @@ whites or visibly lifted blacks.
 
 | Step | Expected result |
 | --- | --- |
-| Start with opt-in unset, then set it without enabling any connector | Prior SDR behavior; no spurious HDR signal or status. Legacy clients work. |
+| Start with no saved preference, then start with the diagnostic disable switch | Prior SDR behavior; no spurious HDR signal or status. Legacy clients work. |
 | Enable HDR on one capable output at a conservative mode | Compositor reports it active only after successful commit. Record the actual bit depth and monitor input mode independently. Display the neutral PQ patches and ramp. |
 | Try a link/mode known to allow only 8 bpc, then return to a workable 10 bpc mode | An 8-bit framebuffer must not be accepted for HDR. If an independently verified link remains at 8 bpc even though the compositor committed PQ signaling and a 10-bit framebuffer, physical HDR10 acceptance fails; the commit does not prove link depth. Verify a known-good mode separately. |
 | Put SDR UI and the PQ window side by side, then connect an SDR monitor | On the HDR display, ordinary SDR UI stays legible. If HDR is limited to a single active output, entering a mixed topology must safely fall back to SDR or refuse HDR activation there with a clear reason. The SDR monitor must never enter HDR. If simultaneous HDR/SDR is supported, drag the PQ window between outputs and check color conversion on both, including when it straddles the boundary. |
 | Change resolution or refresh while HDR is active; test an unsupported transition | Successful transitions show consistent mode and color status. Failed ones must preserve or restore the prior usable picture, metadata, bit depth and applied configuration. Exercise preview expiry, explicit revert and preview-owner disconnect if supported. |
 | Turn the HDR output off and on through DPMS, then unplug/replug | No stuck black frame or stale HDR metadata. Recheck effective HDR status and test patches after the display wakes/reappears. |
-| Toggle HDR off, then restart without opt-in | The SDR signal, previous UI and valid layout return. Make sure configuration or hotplug handling cannot silently reactivate HDR in the ordinary session. |
+| Confirm SDR, then restart the normal session | The SDR signal, previous UI and valid layout return. Check that the confirmed off setting stays off and a confirmed on setting is only retried after capability validation. |
 | Try screenshot and screen recording on both outputs | Where only SDR capture is supported, normal SDR files must be watchable in a normal viewer, without PQ values incorrectly labeled as SDR; if HDR-output capture is unsupported, expect a clear failure/no frame rather than a corrupted image. Test the mixed-output case and cursor capture where applicable. |
 | Try mirrored outputs or VRR if offered | Confirm only advertised combinations; test explicit refusal or safe SDR fallback where those combinations are unsupported. Do not count a disabled feature as verified. |
 
 For recovery, do not confirm a preview with a blank, unstable, or incorrectly
 identified picture. If the display does not return by the preview deadline,
 use the verified separate console to end the test compositor, then restart
-the known-good SDR session without the experimental opt-in. Restore the
+the known-good SDR session with CUTEFISH_EXPERIMENTAL_HDR=0. Restore the
 saved test configuration if necessary. A software rollback cannot guarantee
 recovery from a kernel/driver hang or a disconnected monitor. Record the
 failing operation, applied versus requested state and recovery used, along

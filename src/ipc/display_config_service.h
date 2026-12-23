@@ -44,6 +44,9 @@ public:
 
     void setNightLightHandler(NightLightHandler handler) { m_nightLight = std::move(handler); }
 
+    // Effective color can change without a layout revision (for example at DPMS wake).
+    void notifyOutputColorChanged(std::string id = {});
+
     using ReadHdr = std::function<HdrOutputState(const DisplayId &)>;
     using WriteHdr = std::function<HdrRequestResult(const DisplayId &, bool)>;
 

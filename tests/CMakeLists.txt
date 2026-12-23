@@ -29,7 +29,7 @@ target_compile_definitions(core_test PRIVATE
     CUTEFISH_SCREEN_RECORDER="${CMAKE_INSTALL_FULL_LIBEXECDIR}/cutefish-screenrecorder"
     CUTEFISH_BINDIR="${CMAKE_INSTALL_FULL_BINDIR}")
 
-cutefish_add_test(image_capture_test cutefish-compositor-core cutefish-session PkgConfig::WaylandClient)
+cutefish_add_test(image_capture_test cutefish-compositor-core cutefish-session cutefish-render PkgConfig::WaylandClient PkgConfig::Egl PkgConfig::GlesV2)
 cutefish_add_test(serial_tracker_test cutefish-wayland)
 cutefish_add_test(client_tracker_test cutefish-wayland)
 cutefish_add_test(wayland_server_test cutefish-wayland PkgConfig::WaylandClient)
@@ -306,6 +306,8 @@ endif()
 cutefish_add_test(display_runtime_test cutefish-display-runtime cutefish-session)
 
 cutefish_add_test(capture_pixel_test cutefish-render)
+cutefish_add_test(hdr_color_pipeline_test cutefish-render)
+set_tests_properties(hdr_color_pipeline_test PROPERTIES ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;EGL_PLATFORM=surfaceless")
 cutefish_add_test(render_internals_test cutefish-render PkgConfig::Gbm PkgConfig::Libdrm)
 set_tests_properties(render_internals_test PROPERTIES ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;EGL_PLATFORM=surfaceless")
 cutefish_add_test(texture_grid_test cutefish-render)
@@ -317,7 +319,8 @@ cutefish_add_test(overview_pixel_test cutefish-scene cutefish-render)
 set_tests_properties(overview_pixel_test PROPERTIES ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;EGL_PLATFORM=surfaceless")
 cutefish_add_test(wallpaper_pixel_test cutefish-scene cutefish-render)
 set_tests_properties(wallpaper_pixel_test PROPERTIES ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;EGL_PLATFORM=surfaceless")
-set_tests_properties(image_capture_test PROPERTIES TIMEOUT 15)
+set_tests_properties(image_capture_test PROPERTIES TIMEOUT 30
+    ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;EGL_PLATFORM=surfaceless")
 
 
 cutefish_add_test(damage_test cutefish-compositor-core)

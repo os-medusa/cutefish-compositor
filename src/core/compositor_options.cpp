@@ -118,7 +118,7 @@ std::optional<CompositorOptions> CompositorOptions::parse(int argc, char **argv)
     options.greetd = parser.isSet("greetd");
     options.login = parser.isSet("login") || options.greetd;
     const char *hdr = std::getenv("CUTEFISH_EXPERIMENTAL_HDR");
-    options.experimentalHdr = hdr && std::string_view(hdr) == "1"
+    options.experimentalHdr = (!hdr || std::string_view(hdr) == "1")
             && !options.noDrm && !options.login;
     options.clipboardClients = parser.values("clipboard-client");
     options.captureClients = parser.values("capture-client");

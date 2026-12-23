@@ -386,8 +386,9 @@ void updateOutputGlobal(wl_global *global, const compositor::Output *output)
     if (state->color->description != output->colorDescription) {
         state->color->description = output->colorDescription;
         state->color->changed();
-        notifyPreferredOutputColor(state->display);
     }
+    // Positions and logical sizes can change the preferred encoding as well.
+    notifyPreferredOutputColor(state->display);
     state->capture->output = *output;
     state->capture->changed();
     for (auto *binding : state->bindings)
@@ -403,6 +404,7 @@ void updateOutputMembership(wl_global *global)
         return;
     for (auto *binding : state->bindings)
         updateMembership(binding);
+    notifyPreferredOutputColor(state->display, true);
 }
 
 void updateOutputMembership(wl_global *global,
@@ -444,6 +446,7 @@ void updateOutputMembership(wl_global *global,
             }
         }
     }
+    notifyPreferredOutputColor(state->display, true);
 }
 
 void removeOutputGlobal(wl_global *global)
@@ -483,20 +486,42 @@ std::shared_ptr<ColorOutputState> colorOutputFromResource(wl_resource *resource)
     return binding ? binding->output->color : nullptr;
 }
 
-render::ColorDescription preferredOutputColor(wl_display *display)
+base::Rect visibleSurfaceBounds(const compositor::Surface *surface)
 {
-    // A single encoding is preferable only when all active outputs agree.
-    // This includes the native experimental single-output HDR path and
-    // chooses SDR on mixed or headless layouts.
-    std::optional<render::ColorDescription> preferred;
+    const auto *node = surface ? surface->node() : nullptr;
+    return node && node->isEffectivelyVisible() ? node->absoluteGeometry() : base::Rect{};
+}
+
+render::ColorDescription preferredOutputColor(wl_display *display, const base::Rect &rect)
+{
+    // Use logical scene coordinates, even for wl_outputs the client has not
+    // bound. Largest area wins. On mirrors or an exact seam, advertise the
+    // common encoding at the lower peak when possible, SDR otherwise.
+    std::optional<render::ColorDescription> common;
+    render::ColorDescription best{};
+    int64_t bestArea = 0;
     for (const auto *output : liveOutputs()) {
         if (output->display != display || !output->active)
             continue;
-        if (preferred && *preferred != output->color->description)
-            return {};
-        preferred = output->color->description;
+        const auto &color = output->color->description;
+        if (!common)
+            common = color;
+        else
+            common = render::commonOutputEncoding(*common, color);
+        const auto overlap = rect.intersected(
+                base::Rect(output->metrics.position, output->metrics.logicalSize()));
+        if (overlap.isEmpty())
+            continue;
+        const int64_t area = int64_t(overlap.width()) * overlap.height();
+        if (area > bestArea) {
+            best = color;
+            bestArea = area;
+        } else if (area == bestArea) {
+            best = render::commonOutputEncoding(best, color);
+        }
     }
-    return preferred.value_or(render::ColorDescription {});
+    // Preserve the old bootstrap behaviour before the first mapped buffer.
+    return bestArea ? best : common.value_or(render::ColorDescription{});
 }
 
 std::shared_ptr<compositor::CaptureSource> outputCaptureSource(wl_resource *resource)

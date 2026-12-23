@@ -95,7 +95,7 @@ private:
     friend class DmaBufSurfaceFeedback;
     friend class DmaBufSurfaceFeedbackRef;
 
-    void sendFeedback(const DmaBufFeedback* feedback, wl_resource* resource) const;
+    void sendFeedback(const DmaBufFeedback* feedback, wl_resource* resource, bool managed = false) const;
     void sendTranche(const DmaBufFeedbackTranche* tranche, wl_resource* resource) const;
     void sendSurfaceFeedback(DmaBufSurfaceFeedback* surfaceFeedback) const;
     void removeSurfaceFeedback(compositor::Surface* surface);
@@ -108,6 +108,7 @@ private:
     ScopedFd m_formatTableFd;
     size_t m_formatTableSize = 0;
     std::unique_ptr<DmaBufFeedback> m_defaultFeedback;
+    std::unique_ptr<DmaBufFeedbackTranche> m_managedTranche;
     // The KMS device; the main device may be a separate render node.
     dev_t m_scanoutDevice = 0;
     std::function<ScanoutFormats()> m_scanoutFormats;

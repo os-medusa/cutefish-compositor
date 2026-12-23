@@ -12,6 +12,8 @@ namespace cutefish::display {
 
 struct EdidHdrCapabilities {
     bool pq = false;
+    bool hlg = false;  // EDID capability, not a promise of an HLG output transform.
+    bool bt2020Ycc = false;
     bool staticMetadataType1 = false;
     bool bt2020Rgb = false;
     bool pqWithStaticMetadataType1 = false;

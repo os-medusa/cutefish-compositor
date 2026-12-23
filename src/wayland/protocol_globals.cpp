@@ -86,10 +86,10 @@ void ProtocolGlobals::ColorGlobalDeleter::operator()(wl_global *global) const
     wl_global_destroy(global);
 }
 
-bool ProtocolGlobals::registerColorManagement()
+bool ProtocolGlobals::registerColorManagement(bool windowsScRgb)
 {
     if (!m_colorManagementGlobal && colorManagementProtocolAvailable())
-        m_colorManagementGlobal.reset(createColorManagerGlobal(m_deps.server->display()));
+        m_colorManagementGlobal.reset(createColorManagerGlobal(m_deps.server->display(), windowsScRgb));
     return m_colorManagementGlobal != nullptr;
 }
 

@@ -753,6 +753,12 @@ void Surface::applyCachedState()
         m_node->notifyDamage(damageRegion());
     if (m_compositor && m_node && m_node->isEffectivelyVisible())
         m_compositor->scheduleRepaint();
+    if (colorsChanged) {
+        for (SurfaceObserver *observer : std::vector<SurfaceObserver *>(m_observers)) {
+            if (hasSurfaceObserver(observer))
+                observer->onSurfaceColorDescriptionChanged(this);
+        }
+    }
 }
 
 void Surface::addSurfaceObserver(SurfaceObserver *observer)

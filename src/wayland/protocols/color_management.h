@@ -5,12 +5,15 @@
 
 #include <memory>
 
+#include "base/geometry.h"
 #include "base/signal.h"
 #include "render/color_description.h"
 
 struct wl_display;
 struct wl_global;
 struct wl_resource;
+
+namespace cutefish::compositor { class Surface; }
 
 namespace cutefish::wayland {
 
@@ -22,10 +25,11 @@ struct ColorOutputState {
 };
 
 std::shared_ptr<ColorOutputState> colorOutputFromResource(wl_resource* resource);
-render::ColorDescription preferredOutputColor(wl_display* display);
-void notifyPreferredOutputColor(wl_display* display);
+base::Rect visibleSurfaceBounds(const compositor::Surface* surface);
+render::ColorDescription preferredOutputColor(wl_display* display, const base::Rect& bounds = {});
+void notifyPreferredOutputColor(wl_display* display, bool geometryOnly = false);
 
 bool colorManagementProtocolAvailable();
-wl_global* createColorManagerGlobal(wl_display* display);
+wl_global* createColorManagerGlobal(wl_display* display, bool windowsScRgb = false);
 
 } // namespace cutefish::wayland

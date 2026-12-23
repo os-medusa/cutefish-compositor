@@ -46,17 +46,25 @@ bool Scene::requiresFullRepaint(const base::Rect &viewport) const
 
 bool Scene::hasColorManagedContent(const base::Rect &viewport) const
 {
-    const auto visit = [&](const auto &self, const Node &node) -> bool {
+    const auto visit = [&](const auto &self, const Node &node, bool transformed) -> bool {
+        // Untagged desktops take this O(1) check even while pixels, the pointer,
+        // or shell animations change every frame. No damage or timer is added.
+        if (!node.subtreeHasColorTags())
+            return false;
+        // A minimize/resize animation may draw a child outside its original
+        // surface geometry. Its enclosing paint bounds cover both destinations.
+        if (!transformed && !viewport.isEmpty() && node.paintsSubtree())
+            transformed = node.absolutePaintBounds().intersects(viewport);
         if (node.hasNonDefaultColorDescription()
-            && (viewport.isEmpty() || node.absoluteGeometry().intersects(viewport)))
+            && (transformed || viewport.isEmpty() || node.absoluteGeometry().intersects(viewport)))
             return true;
         for (const Node *child : node.children()) {
-            if (self(self, *child))
+            if (self(self, *child, transformed))
                 return true;
         }
         return false;
     };
-    return visit(visit, *m_root);
+    return visit(visit, *m_root, false);
 }
 
 bool Scene::hasDamage(const render::OutputRenderContext &context) const

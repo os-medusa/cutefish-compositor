@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <gtest/gtest.h>
+#include "base/json.h"
 
 #include <chrono>
 #include <cmath>
@@ -274,4 +275,28 @@ TEST_F(DisplayConfigServiceTest, HdrStateDoesNotClaimARequestIsActive)
     EXPECT_TRUE(call("SetHdrEnabled", std::string(), true).isError());
     EXPECT_TRUE(call("SetHdrEnabled", std::string("not-a-display"), true).isError());
     EXPECT_EQ(writes, 2);
+}
+
+TEST_F(DisplayConfigServiceTest, ColorDiagnosticsNeverInventPhysicalLinkDepth)
+{
+    HdrService hdr;
+    ASSERT_TRUE(hdr.installDisplay());
+    display::HdrOutputState state {true, true, false, display::HdrStatus::Requested, "waiting"};
+    state.peakLuminance = 1000; // Renderer target, not a measurement of the display.
+    hdr.service.setHdrHandlers([&](const auto &) { return state; }, {});
+    ASSERT_TRUE(hdr.service.registerService(kService));
+    const auto doc = base::json::Value::parse(call("GetOutputColorState").value<std::string>().value_or(""));
+    ASSERT_TRUE(doc);
+    ASSERT_EQ((*doc)["outputs"].size(), 1u);
+    const auto row = (*doc)["outputs"].toArray().front();
+    EXPECT_TRUE(row["requested"].toBool());
+    EXPECT_FALSE(row["active"].toBool());
+    EXPECT_TRUE(row["linkBitsPerChannel"].isNull());
+    EXPECT_TRUE(row["scanoutBitsPerChannel"].isNull());
+    EXPECT_TRUE(row["effectiveReferenceWhite"].isNull());
+    EXPECT_EQ(row["targetPeakLuminance"].toInt(), 1000);
+    EXPECT_TRUE(call("PreviewOutputColor", std::string("stale"), uint64_t(1), uint64_t(0),
+                     hdr.id.value(), true, int32_t(203)).isError());
+    EXPECT_TRUE(call("PreviewOutputColor", std::string("instance"), uint64_t(1), uint64_t(0),
+                     hdr.id.value(), true, int32_t(401)).isError());
 }

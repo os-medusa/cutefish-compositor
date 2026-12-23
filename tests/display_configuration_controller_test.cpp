@@ -359,3 +359,47 @@ TEST(DisplayConfigurationController, MirrorRollbackKeepsTheSourceAsPrimary)
     EXPECT_EQ(delegate.lastConfiguration()->primary, id("internal"));
     EXPECT_EQ(manager.applied()->logicalDisplays.size(), 1);
 }
+
+TEST(DisplayConfigurationController, ColorPreviewRollsBackBothDestinationsAndLegacyLayoutInheritsColor)
+{
+    Fixture fixture;
+    auto requestBoth = request(fixture.snapshot);
+    requestBoth.displays[0].color = display::OutputColorSettings{false, 105};
+    requestBoth.displays[1].color = display::OutputColorSettings{true, 240};
+    fixture.controller->apply(requestBoth, "settings", 1000);
+    auto state = fixture.controller->currentRequest();
+    ASSERT_TRUE(state);
+    ASSERT_EQ(state->displays.size(), 2u);
+    EXPECT_EQ(state->displays[0].color, requestBoth.displays[0].color);
+    EXPECT_EQ(state->displays[1].color, requestBoth.displays[1].color);
+    fixture.controller->ownerDisconnected("settings");
+    state = fixture.controller->currentRequest();
+    ASSERT_TRUE(state && state->displays[0].color && state->displays[1].color);
+    EXPECT_EQ(*state->displays[0].color, display::OutputColorSettings{});
+    EXPECT_EQ(*state->displays[1].color, display::OutputColorSettings{});
+    EXPECT_TRUE(fixture.controller->previewToken().empty());
+
+    requestBoth.base.appliedRevision = fixture.manager.applied()->revision;
+    fixture.controller->apply(requestBoth, "settings", 1000);
+    fixture.controller->confirm(fixture.controller->previewToken(), "settings");
+    auto oldClient = request(fixture.snapshot); // Old wire format, no color fields.
+    oldClient.base.appliedRevision = fixture.manager.applied()->revision;
+    fixture.controller->apply(oldClient, "legacy", 1000);
+    state = fixture.controller->currentRequest();
+    ASSERT_TRUE(state);
+    EXPECT_EQ(state->displays[0].color, requestBoth.displays[0].color);
+    EXPECT_EQ(state->displays[1].color, requestBoth.displays[1].color);
+}
+
+TEST(DisplayConfigurationController, RejectsOutOfRangeWhiteBeforeNativeWork)
+{
+    Fixture fixture;
+    for (int white : {0, 79, 401, 10000}) {
+        auto req = request(fixture.snapshot);
+        req.displays[0].color = display::OutputColorSettings{true, white};
+        fixture.controller->apply(req, "settings", 1000);
+        EXPECT_EQ(fixture.delegate.configureCount(), 0);
+        EXPECT_EQ(fixture.manager.applied()->revision, 7u);
+        EXPECT_TRUE(fixture.controller->previewToken().empty());
+    }
+}

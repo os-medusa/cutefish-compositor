@@ -1392,3 +1392,22 @@ TEST_F(DisplayRuntimeTest, MirroredSecureBarrierWaitsForEveryPhysicalDestination
     session.notifyOutputPresented(second.displayId);
     EXPECT_EQ(session.state(), session::SessionState::Locked);
 }
+
+TEST_F(DisplayRuntimeTest, UnsupportedHdrCannotPreviewOnVirtualScreenButRecoveryKeepsModes)
+{
+    auto req = request();
+    req.displays.front().color = display::OutputColorSettings{true, 160};
+    const auto unchanged = manager.applied()->revision;
+    EXPECT_FALSE(apply(req).succeeded); // Explicit UI request: never report fake success.
+    EXPECT_EQ(manager.applied()->revision, unchanged);
+    req.allowModeFallback = true; // Only a topology restore may take this path.
+    auto tested = runtime->configure(req, display::NativeDisplayDelegate::ConfigureMode::TestOnly);
+    ASSERT_TRUE(tested.succeeded);
+    ASSERT_TRUE(tested.degraded && tested.selected);
+    ASSERT_TRUE(tested.selected->displays[0].color);
+    EXPECT_FALSE(tested.selected->displays[0].color->hdr);
+    EXPECT_EQ(tested.selected->displays[0].color->referenceWhite, 160);
+    for (size_t i = 0; i < req.displays.size(); ++i)
+        EXPECT_EQ(tested.selected->displays[i].mode, req.displays[i].mode);
+    EXPECT_EQ(manager.applied()->revision, unchanged);
+}

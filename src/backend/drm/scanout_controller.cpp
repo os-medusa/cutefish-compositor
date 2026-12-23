@@ -24,6 +24,7 @@
 #include "backend/drm/drm_framebuffer.h"
 #include "backend/drm/plane_assignment.h"
 #include "core/logging.h"
+#include "render/dmabuf_color_formats.h"
 #include "scene/surface_node.h"
 
 namespace cutefish::backend {
@@ -182,15 +183,8 @@ std::vector<PlaneContent> ScanoutController::validate(const scene::OverlayPlan &
         if (!candidate.buffer || !candidate.opaque)
             return false;
         // YUV and higher-depth formats need an explicit color-conversion contract.
-        switch (candidate.buffer->scanoutAttributes().format) {
-        case DRM_FORMAT_XRGB8888:
-        case DRM_FORMAT_ARGB8888:
-        case DRM_FORMAT_XBGR8888:
-        case DRM_FORMAT_ABGR8888:
-            break;
-        default:
+        if (!render::isUnconvertedSdrScanoutFormat(candidate.buffer->scanoutAttributes().format))
             return false;
-        }
         PlaneContent content;
         uint32_t format = 0;
         uint64_t modifier = 0;
@@ -319,6 +313,9 @@ AtomicRequest ScanoutController::buildRequest(const std::vector<PlaneContent> &p
         if (hdrMetadata) {
             if (const auto properties = DrmHdrProperties::fromConnector(m_config.connectorProperties))
                 properties->addTo(request, m_config.connectorId, off ? 0 : *hdrMetadata);
+            else if (!*hdrMetadata || off)
+                DrmHdrProperties::clearForSdr(request, m_config.connectorId,
+                                               m_config.connectorProperties);
         }
     }
     const bool hdr = hdrMetadata.value_or(0) != 0;
@@ -380,6 +377,12 @@ bool ScanoutController::commit(const std::vector<PlaneContent> &planes, bool mod
 
     const auto attempt = [&] {
         AtomicRequest request = buildRequest(planes, modeset, modeBlobId, false, secure, hdrMetadata);
+        // Re-acquiring a VT can reuse a held framebuffer and bypass configure().
+        // Revalidate HDR signaling against the current mode/link before the real
+        // modeset. Do not issue a second ioctl on normal page flips.
+        if (modeset && hdrMetadata && !m_device->atomicCommit(
+                    request, DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_TEST_ONLY, nullptr))
+            return false;
         // OUT_FENCE_PTR writes the fd straight into this variable during the
         // commit, so it has to outlive the ioctl.
         int outFenceFd = -1;
@@ -434,6 +437,9 @@ bool ScanoutController::disable(std::optional<uint32_t> hdrMetadata)
     }
 
     const AtomicRequest request = buildRequest(planes, true, 0, true, false, hdrMetadata);
+    if (hdrMetadata && !m_device->atomicCommit(
+                request, DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_TEST_ONLY, nullptr))
+        return false;
     if (!m_device->atomicCommit(request, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr))
         return false;
     m_activePlanes.clear();

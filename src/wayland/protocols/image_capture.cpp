@@ -32,6 +32,7 @@ namespace {
 
 struct Session;
 struct Frame;
+
 } // namespace
 
 struct ImageCaptureManager::State {
@@ -764,16 +765,16 @@ void ImageCaptureManager::renderPending(render::Renderer &renderer, const Painte
             frame->fail(EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED);
             continue;
         }
-        // The legacy frame-copy path can reuse the output's pixels. Until
-        // capture has a verified SDR resolve (including DMA-BUF clients), do
-        // not return PQ or linear pixels in an untagged SDR buffer. The lock
-        // and per-client authorization checks above still take precedence.
-        if (outputContext.colorMode == render::OutputColorMode::HdrPq
-            || outputContext.hasHdrContent) {
+        const bool window = source->kind == compositor::CaptureSource::Kind::Window;
+        const bool managed = outputContext.colorMode != render::OutputColorMode::Sdr
+                || outputContext.hasHdrContent
+                || (window && source->node && source->node->subtreeHasColorTags());
+        // Capture buffers have no HDR signalling. Only a renderer with a real
+        // SDR composition/resolve may deliver these, never a copied scanout.
+        if (managed && !renderer.supportsManagedSdrCapture()) {
             frame->fail(EXT_IMAGE_COPY_CAPTURE_FRAME_V1_FAILURE_REASON_STOPPED);
             continue;
         }
-        const bool window = source->kind == compositor::CaptureSource::Kind::Window;
         const base::Size size = window || !frame->internal ? source->pixelSize()
                                                            : outputContext.nativeTargetSize;
         auto buffer = frame->buffer.lock();
@@ -797,6 +798,10 @@ void ImageCaptureManager::renderPending(render::Renderer &renderer, const Painte
             continue;
 
         render::OutputRenderContext context = outputContext;
+        if (managed) {
+            context.colorMode = render::OutputColorMode::Sdr;
+            context.hasHdrContent = true;
+        }
         base::Rect viewport = outputContext.logicalViewport;
         base::Rect content = outputContext.nativeContentRect.isEmpty()
                 ? base::Rect(base::Point(), size)
@@ -845,8 +850,8 @@ void ImageCaptureManager::renderPending(render::Renderer &renderer, const Painte
             } else if (painters.scene) {
                 const Composited composited =
                         painters.composited ? painters.composited() : Composited::Unusable;
-                const bool reusable = composited == Composited::WithoutCursor
-                        || (composited == Composited::WithCursor && session->cursors);
+                const bool reusable = !managed && (composited == Composited::WithoutCursor
+                        || (composited == Composited::WithCursor && session->cursors));
                 if (!reusable || !renderer.copyOutputFrame(size)) {
                     painters.scene(session->cursors);
                 } else if (session->cursors && composited == Composited::WithoutCursor
@@ -868,9 +873,15 @@ void ImageCaptureManager::renderPending(render::Renderer &renderer, const Painte
                 // Output sessions of the same output share one paint.
                 auto &cached = captures[session->cursors ? 1 : 0];
                 if (!cached.later && cached.image.isNull()) {
-                    cached.later = renderer.captureFrameLater(paint);
-                    if (!cached.later)
-                        cached.image = renderer.captureFrame(paint);
+                    if (managed) {
+                        cached.later = renderer.captureImageLater(context, size, paint);
+                        if (!cached.later)
+                            cached.image = renderer.captureImage(context, size, paint);
+                    } else {
+                        cached.later = renderer.captureFrameLater(paint);
+                        if (!cached.later)
+                            cached.image = renderer.captureFrame(paint);
+                    }
                 }
                 capture = cached;
             }

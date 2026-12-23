@@ -8,15 +8,15 @@ uniform float uAlpha;
 uniform float uHasAlpha;
 
 #ifdef CUTEFISH_MANAGED_COLOR
-uniform vec2 uColorDescription;
+uniform vec4 uColorDescription;
 uniform vec2 uTextureSize;
 uniform float uReferenceWhite;
-uniform float uMapToSdr;
+uniform float uDestinationPeak;
 uniform float uEncodeSdr;
 
 vec4 sampleLinear(vec2 uv) {
     return decodeLayer(texture2D(uTexture, uv), 0.0, uHasAlpha, uColorDescription,
-                       uReferenceWhite, uMapToSdr);
+                       uReferenceWhite, uDestinationPeak);
 }
 #endif
 

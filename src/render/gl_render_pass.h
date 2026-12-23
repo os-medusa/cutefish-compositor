@@ -91,6 +91,8 @@ public:
 
     // The logical viewport and scale come from `context`, so a window can be
     // painted on its own.
+    std::unique_ptr<Texture> snapshot(Renderer &renderer, const OutputRenderContext &context,
+                                      const base::Size &size, const std::function<void()> &paint);
     ui::Bitmap captureImage(Renderer &renderer, const OutputRenderContext &context, const base::Size &size,
                         const std::function<void()> &paint);
     // Collected by take(); null without GLES 3.

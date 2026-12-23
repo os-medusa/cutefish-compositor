@@ -43,10 +43,11 @@ namespace {
 
 constexpr uint32_t kScanoutFormat = DRM_FORMAT_XRGB8888;
 
-bool experimentalHdr()
+bool allowManagedColor()
 {
+    // This only permits probing. A connector is never switched to HDR by this flag.
     const char *value = std::getenv("CUTEFISH_EXPERIMENTAL_HDR");
-    return value && std::string_view(value) == "1";
+    return !value || std::string_view(value) == "1";
 }
 
 std::string readDriverName(int fd)
@@ -505,7 +506,7 @@ bool DrmBackend::queryOutputs(std::vector<std::unique_ptr<DrmOutput>> &outputs)
                 config.physicalSizeMm = base::Size(int(connector.connector->mmWidth),
                                                    int(connector.connector->mmHeight));
                 config.subpixel = connector.connector->subpixel;
-                config.experimentalHdr = !m_renderBackend && experimentalHdr();
+                config.allowHdr = !m_renderBackend && allowManagedColor();
                 config.connectorProperties = DrmPropertyMap::fromObject(
                         m_fd, connector.connector->connector_id, DRM_MODE_OBJECT_CONNECTOR);
                 // Probing happens before the old routes retire. The value read
@@ -653,17 +654,31 @@ bool DrmBackend::reprobe()
     return true;
 }
 
-bool DrmBackend::initRenderer()
+bool DrmBackend::initRenderer(bool allowManaged)
 {
-    if (!m_renderBackend)
-        m_renderer = render::EglRenderer::create(m_gbm, m_format, experimentalHdr());
-    if (!renderer())
-        return false;
-    for (const auto &output : m_outputs) {
-        if (!output->init(renderer()))
+    const bool alternateFormats = !m_renderBackend && allowManaged && allowManagedColor();
+    const auto initialize = [&](bool alternates) {
+        if (!m_renderBackend)
+            m_renderer = render::EglRenderer::create(m_gbm, m_format, alternates);
+        if (!renderer())
             return false;
-    }
-    return true;
+        return std::all_of(m_outputs.begin(), m_outputs.end(), [&](const auto &output) {
+            return output->init(renderer());
+        });
+    };
+    if (initialize(alternateFormats))
+        return true;
+    if (!alternateFormats)
+        return false;
+
+    // A successful surfaceless/configless context probe does not prove that
+    // this driver can bind all our ordinary SDR window surfaces. No modeset
+    // has run yet. Destroy partial targets before their renderer, then retry
+    // exactly the baseline SDR path rather than preventing the session starting.
+    CF_WARNING(cfDrm) << "Managed renderer initialization failed; retrying the native SDR context";
+    m_outputs.clear();
+    m_renderer.reset();
+    return createOutputs() && initialize(false);
 }
 
 bool DrmBackend::tryNextConfigurationResources()

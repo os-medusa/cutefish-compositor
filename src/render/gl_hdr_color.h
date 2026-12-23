@@ -27,7 +27,8 @@ inline float workingReferenceWhite(const OutputRenderContext &context)
 // The destination is already bound. The texture contains bottom-up linear
 // light, so the scanout/readback transform preserves its orientation.
 inline bool resolveWorkingColor(const GlProgram &program, GLuint texture, const base::Size &size,
-                                const OutputRenderContext &context, const ColorTransform &gains = {})
+                                const OutputRenderContext &context, const ColorTransform &gains = {},
+                                const base::Rect *repaint = nullptr)
 {
     if (!program || !texture || size.isEmpty())
         return false;
@@ -35,15 +36,20 @@ inline bool resolveWorkingColor(const GlProgram &program, GLuint texture, const 
     static constexpr GLfloat coordinates[] = {0, 0, 1, 0, 0, 1, 1, 1};
     const bool pq = context.colorMode == OutputColorMode::HdrPq;
     const float peak = pq ? context.peakLuminance / 100.0f : 1.0f;
-    const float knee = std::min(peak, std::max(workingReferenceWhite(context), 0.75f * peak));
     glViewport(0, 0, size.width(), size.height());
-    glDisable(GL_SCISSOR_TEST);
+    if (repaint) {
+        // Scene/repair coordinates are top-left; GLES window coordinates are bottom-left.
+        const auto r = repaint->intersected(base::Rect(base::Point(), size));
+        glEnable(GL_SCISSOR_TEST);
+        glScissor(r.x(), size.height() - r.y() - r.height(), r.width(), r.height());
+    } else {
+        glDisable(GL_SCISSOR_TEST);
+    }
     glDisable(GL_BLEND);
     glUseProgram(program);
     glUniform1i(program.uniform("uTexture"), 0);
     glUniform1f(program.uniform("uPqOutput"), pq ? 1.0f : 0.0f);
     glUniform1f(program.uniform("uPeak"), peak);
-    glUniform1f(program.uniform("uKnee"), knee);
     glUniform3f(program.uniform("uOutputGains"), gains.red, gains.green, gains.blue);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, texture);
@@ -55,6 +61,8 @@ inline bool resolveWorkingColor(const GlProgram &program, GLuint texture, const 
     glDisableVertexAttribArray(GlProgram::kPositionAttribute);
     glDisableVertexAttribArray(GlProgram::kTexCoordAttribute);
     glBindTexture(GL_TEXTURE_2D, 0);
+    if (repaint)
+        glDisable(GL_SCISSOR_TEST);
     return glGetError() == GL_NO_ERROR;
 }
 

@@ -1,4 +1,4 @@
-// Experimental, session-only display HDR state.
+// Effective display transport and requested policy are intentionally separate.
 
 #pragma once
 
@@ -21,6 +21,10 @@ struct HdrOutputState {
     bool active = false;
     HdrStatus status = HdrStatus::Unsupported;
     std::string detail;
+    int referenceWhite = 203;
+    int peakLuminance = 0;
+    // Depth of the committed render framebuffer, NOT measured wire/link depth.
+    int scanoutBitsPerChannel = 0;
 };
 
 struct HdrRequestResult {

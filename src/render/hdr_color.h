@@ -35,6 +35,20 @@ inline constexpr Matrix kBt2020ToSrgb {{
     {-0.0181507634, -0.1005788980,  1.1187296614},
 }};
 
+// SMPTE EG 432-1 P3-D65; DCI-P3 uses the cinema white (.314,.351).
+// Matrices are inverse(M2020)*CAT*Msource. CAT is Bradford for DCI and
+// identity for Display P3. Matrix operations act on unassociated linear RGB.
+inline constexpr Matrix kDisplayP3ToBt2020 {{
+    { .7538330344, .1985973691, .0475695965},
+    { .0457438489, .9417772198, .0124789313},
+    {-.0012103404, .0176017173, .9836086231},
+}};
+inline constexpr Matrix kDciP3ToBt2020 {{
+    { .7117832306, .2436603170, .0445564524},
+    { .0416151636, .9498416297, .0085432067},
+    {-.0008447284, .0191095072, .9817352212},
+}};
+
 inline double dot(const Rgb &a, const Rgb &b)
 {
     return a[0] * b[0] + a[1] * b[1] + a[2] * b[2];
@@ -115,36 +129,101 @@ inline Rgb fitGamut(Rgb rgb, const Rgb &weights, double maximum)
     return rgb;
 }
 
-// Alpha is coverage, not a transfer-encoded colour. Unassociate before the
-// nonlinear transfer, and associate only after conversion. Absolute PQ
-// sources are mapped at ingress for SDR, so the SDR shell retains its white.
+// Inverse of BT.2100 HLG OETF, relative scene light; black-level lift is
+// applied before inversion, not as a per-channel offset after the OOTF.
+inline double hlgInverse(double v)
+{
+    constexpr double a = .17883277, b = .28466892, c = .55991073;
+    constexpr double beta = 0.010710213523; // sqrt(3 * (0.005/1000)^(1/1.2))
+    const double e = (1.0 - beta) * std::clamp(v, 0.0, 1.0) + beta;
+    return e <= .5 ? e*e/3.0 : (std::exp((e-c)/a)+b)/12.0;
+}
+
+struct Shoulder {
+    double knee = -1, inverseSpan = 0;
+};
+
+// Map each tagged source into the destination's linear-light volume before
+// source-over. A normalized rational shoulder has unit slope at the knee,
+// and maps known source peak exactly to display peak. For unknown peak its
+// asymptote is the display maximum. Consequence: no double tone mapping at
+// screen resolve, and no dimming of a 1000 nit master on a 1000 nit output.
+// This is a desktop rendering intent, not a claim of BT.2390 conformance.
+inline Shoulder sourceShoulder(ColorDescription c, double destNits, double whiteNits)
+{
+    const bool absolute = c.transfer == ColorTransfer::Pq || c.transfer == ColorTransfer::Hlg
+                       || c.transfer == ColorTransfer::Scrgb;
+    if (!absolute) return {};
+    auto valid=[](uint32_t n){return n > 0 && n <= 10000;};
+    double source = valid(c.maxCll) ? c.maxCll : valid(c.masteringMax) ? c.masteringMax
+                    : c.transfer == ColorTransfer::Hlg ? 1000. : 0.;
+    if (source > 0 && source <= destNits) return {};
+    double ratio=.75;
+    if (valid(c.maxFall) && (source == 0 || c.maxFall <= source)) {
+        // Protect brighter average pictures a little further into the roll-off.
+        // A frame-average indication is never used as the highlight ceiling.
+        ratio=std::clamp(double(c.maxFall)/destNits,.65,.85);
+    }
+    const double peak = destNits / kNitsPerUnit;
+    const double knee = std::min(peak, std::max(ratio*peak,whiteNits/kNitsPerUnit));
+    if (knee >= peak) return {peak,0};
+    const double coeff = 1./(peak-knee) - (source>0 ? 1./(source/kNitsPerUnit-knee) : 0.);
+    return {knee,std::max(0.,coeff)};
+}
+
+inline Rgb mapSource(Rgb rgb, Shoulder curve, double peak)
+{
+    const double y=dot(rgb,kBt2020Luma);
+    if (curve.knee >= 0 && y > curve.knee) {
+        const double x=y-curve.knee;
+        const double mapped=std::min(peak,curve.knee + x/(1.+x*curve.inverseSpan));
+        for (auto &v:rgb) v*=mapped/y;
+    }
+    return rgb;
+}
+
 inline Rgba toWorking(const Rgba &encoded, ColorDescription description, OutputColorMode mode,
-                      double referenceWhiteNits)
+                      double referenceWhiteNits, double peakNits = 1000.)
 {
     const double alpha = std::clamp(encoded[3], 0.0, 1.0);
-    if (alpha == 0.0)
-        return {};
+    if (alpha == 0.0) return {};
+    const bool hdrOutput = mode == OutputColorMode::HdrPq;
+    const double white = (hdrOutput ? referenceWhiteNits : kSdrPeak) / kNitsPerUnit;
     Rgb rgb {};
-    const double white = (mode == OutputColorMode::HdrPq ? referenceWhiteNits : kSdrPeak) / kNitsPerUnit;
-    for (size_t i = 0; i < rgb.size(); ++i) {
-        const double x = std::clamp(encoded[i] / alpha, 0.0, 1.0);
+    for (size_t i=0; i<3; ++i) {
+        const double component=encoded[i]/alpha;
+        const double x=std::clamp(component,0.,1.);
         switch (description.transfer) {
-        case ColorTransfer::Srgb:
-            rgb[i] = srgbToLinear(x) * white;
-            break;
-        case ColorTransfer::Pq:
-            rgb[i] = pqToNits(x) / kNitsPerUnit;
-            break;
-        case ColorTransfer::Linear:
-            rgb[i] = x * white;
-            break;
+        case ColorTransfer::Srgb: rgb[i]=srgbToLinear(x)*white; break;
+        case ColorTransfer::Pq: rgb[i]=pqToNits(x)/kNitsPerUnit; break;
+        case ColorTransfer::Linear: rgb[i]=component*white; break;
+        case ColorTransfer::Scrgb: rgb[i]=component*.8; break;
+        case ColorTransfer::Hlg: rgb[i]=hlgInverse(x); break;
+        case ColorTransfer::Gamma22: rgb[i]=std::pow(x,2.2)*white; break;
+        case ColorTransfer::Gamma24: rgb[i]=std::pow(x,2.4)*white; break;
+        case ColorTransfer::Gamma26: rgb[i]=std::pow(x,2.6)*white; break;
+        case ColorTransfer::Bt1886: {
+            // Reference monitor LW=100 and LB=.01 cd/m², normalized to signal white.
+            const double b=std::pow(.0001,1./2.4);
+            rgb[i]=std::pow(b+(1-b)*x,2.4)*white; break;
+        }
         }
     }
-    if (description.primaries == ColorPrimaries::Srgb)
-        rgb = transform(kSrgbToBt2020, rgb);
-    if (mode == OutputColorMode::Sdr && description.transfer == ColorTransfer::Pq)
-        rgb = rollHighlights(rgb, kSdrPeak, 75.0);
-    return {rgb[0] * alpha, rgb[1] * alpha, rgb[2] * alpha, alpha};
+    switch(description.primaries) {
+    case ColorPrimaries::Srgb: rgb=transform(kSrgbToBt2020,rgb);break;
+    case ColorPrimaries::DisplayP3: rgb=transform(kDisplayP3ToBt2020,rgb);break;
+    case ColorPrimaries::DciP3: rgb=transform(kDciP3ToBt2020,rgb);break;
+    case ColorPrimaries::Bt2020: break;
+    }
+    if (description.transfer==ColorTransfer::Hlg) {
+        // BT.2100 reference display 1000 cd/m², gamma 1.2: OOTF depends on
+        // scene luminance (not independent per-channel powers).
+        const double systemGain=10.*std::pow(std::max(0.,dot(rgb,kBt2020Luma)),.2);
+        for (auto &v:rgb) v*=systemGain;
+    }
+    const double peak=hdrOutput ? peakNits : kSdrPeak;
+    rgb=mapSource(rgb,sourceShoulder(description,peak,hdrOutput?referenceWhiteNits:0.),peak/kNitsPerUnit);
+    return {rgb[0]*alpha,rgb[1]*alpha,rgb[2]*alpha,alpha};
 }
 
 inline Rgba sourceOver(const Rgba &source, const Rgba &destination)
@@ -155,15 +234,14 @@ inline Rgba sourceOver(const Rgba &source, const Rgba &destination)
     return output;
 }
 
-inline Rgba resolve(const Rgba &working, OutputColorMode mode, double peakNits, double referenceWhiteNits)
+inline Rgba resolve(const Rgba &working, OutputColorMode mode, double peakNits, double /*referenceWhiteNits*/)
 {
     const double alpha = std::clamp(working[3], 0.0, 1.0);
     if (alpha == 0.0)
         return {};
     Rgb rgb {working[0] / alpha, working[1] / alpha, working[2] / alpha};
     if (mode == OutputColorMode::HdrPq) {
-        const double kneeNits = std::min(peakNits, std::max(referenceWhiteNits, 0.75 * peakNits));
-        rgb = fitGamut(rollHighlights(rgb, peakNits, kneeNits), kBt2020Luma, peakNits / kNitsPerUnit);
+        rgb = fitGamut(rgb, kBt2020Luma, peakNits / kNitsPerUnit);
         for (double &x : rgb)
             x = nitsToPq(x * kNitsPerUnit);
     } else {

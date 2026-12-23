@@ -92,7 +92,7 @@ public:
 
     // Opt in only after the production renderer has initialized both HDR and
     // SDR color paths. False if protocol XML was not available at build time.
-    bool registerColorManagement();
+    bool registerColorManagement(bool windowsScRgb = false);
 
     // Releases the globals. Must run after the clients are gone and before the
     // display is destroyed.

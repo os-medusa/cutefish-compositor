@@ -20,17 +20,21 @@
 namespace cutefish::render {
 namespace {
 
-std::array<float, 2> layerDescription(const GlTexture &texture, ColorDescription source,
+std::array<float, 4> layerDescription(const GlTexture &texture, ColorDescription source,
                                       const OutputRenderContext &context)
 {
     if (texture.workingColor) {
         if (*texture.workingColor == OutputColorMode::HdrPq && context.colorMode == OutputColorMode::Sdr)
-            return {texture.workingWhite, 4.0f};
+            return {texture.workingWhite, -2.0f, -1.0f, 0.0f};
         if (*texture.workingColor == OutputColorMode::Sdr && context.colorMode == OutputColorMode::HdrPq)
-            return {texture.workingWhite, 5.0f};
-        return {texture.workingWhite, 3.0f}; // Absolute working light.
+            return {texture.workingWhite, -3.0f, -1.0f, 0.0f};
+        return {texture.workingWhite, -1.0f, -1.0f, 0.0f}; // Absolute working light.
     }
-    return {static_cast<float>(source.primaries), static_cast<float>(source.transfer)};
+    const bool hdrOutput=context.colorMode==OutputColorMode::HdrPq;
+    const auto curve=hdr::sourceShoulder(source,hdrOutput?context.peakLuminance:hdr::kSdrPeak,
+                                         hdrOutput?context.referenceWhite:0.);
+    return {static_cast<float>(source.primaries), static_cast<float>(source.transfer),
+            float(curve.knee), float(curve.inverseSpan)};
 }
 
 bool compatibleWorkingTexture(const GlTexture &texture, const OutputRenderContext &context)
@@ -41,7 +45,8 @@ bool compatibleWorkingTexture(const GlTexture &texture, const OutputRenderContex
     if (!texture.workingColor)
         return !requiresColorManagement(context);
     return requiresColorManagement(context) && *texture.workingColor == context.colorMode
-            && texture.workingWhite == workingReferenceWhite(context);
+            && texture.workingWhite == workingReferenceWhite(context)
+            && (context.colorMode == OutputColorMode::Sdr || texture.workingPeak == context.peakLuminance);
 }
 
 hdr::Rgba solidColor(const Color &color, const OutputRenderContext &context)
@@ -351,11 +356,13 @@ void EglRenderer::drawCrossFade(Texture *from, const base::RectF &fromTarget, Te
     if (convert) {
         const auto fromColor = layerDescription(*fromGl, sourceColorDescription(), outputContext());
         const auto toColor = layerDescription(*toGl, sourceColorDescription(), outputContext());
-        glUniform4f(uniforms.descriptions, fromColor[0], fromColor[1], toColor[0], toColor[1]);
+        glUniform4fv(uniforms.fromDescription, 1, fromColor.data());
+        glUniform4fv(uniforms.toDescription, 1, toColor.data());
         glUniform4f(uniforms.sizes, float(fromGl->size().width()), float(fromGl->size().height()),
                     float(toGl->size().width()), float(toGl->size().height()));
         glUniform1f(uniforms.white, workingReferenceWhite(outputContext()));
-        glUniform1f(uniforms.mapToSdr, outputContext().colorMode == OutputColorMode::Sdr ? 1.0f : 0.0f);
+        glUniform1f(uniforms.destinationPeak, outputContext().colorMode == OutputColorMode::Sdr
+                     ? 1.0f : outputContext().peakLuminance/100.0f);
         glUniform1f(uniforms.encodeSdr, managed ? 0.0f : 1.0f);
     }
 
@@ -619,10 +626,11 @@ void EglRenderer::drawTextureTriangles(GlTexture *glTexture, const float *vertic
     glUseProgram(program);
     if (convert) {
         const auto color = layerDescription(*glTexture, sourceColorDescription(), outputContext());
-        glUniform2f(uniforms.description, color[0], color[1]);
+        glUniform4fv(uniforms.description, 1, color.data());
         glUniform2f(uniforms.size, float(glTexture->size().width()), float(glTexture->size().height()));
         glUniform1f(uniforms.white, workingReferenceWhite(outputContext()));
-        glUniform1f(uniforms.mapToSdr, outputContext().colorMode == OutputColorMode::Sdr ? 1.0f : 0.0f);
+        glUniform1f(uniforms.destinationPeak, outputContext().colorMode == OutputColorMode::Sdr
+                     ? 1.0f : outputContext().peakLuminance/100.0f);
         glUniform1f(uniforms.encodeSdr, managed ? 0.0f : 1.0f);
     }
     applyRoundedClip(program);

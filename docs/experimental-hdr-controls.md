@@ -1,34 +1,12 @@
-# Experimental HDR output controls
+# Управление цветом и HDR10 в Cutefish
+В подходящем нативном сеансе Wayland управление цветом доступно без переменных окружения. Это не автоматическое включение HDR при обнаружении EDID: пользователь выбирает физический монитор в «Настройки → Дисплеи» и подтверждает предпросмотр, прежде чем его решение сохраняется. Подтверждённая настройка монитора может восстановиться после подключения/перезапуска. Для диагностики можно запустить сам композитор с CUTEFISH_EXPERIMENTAL_HDR=0 и получить прежний SDR-путь. Экран входа и виртуальные дисплеи не включают PQ-сигнал.
 
-Start the compositor with the environment variable CUTEFISH_EXPERIMENTAL_HDR=1.
-This enables the experimental color-management path if renderer and protocol checks pass;
-it does not switch any monitor to HDR. From that session (or a terminal with access to its
-session bus), run:
+    cutefish-displayctl hdr --json
+    cutefish-displayctl hdr preview PHYSICAL_DISPLAY_ID on 203
+    cutefish-displayctl hdr preview PHYSICAL_DISPLAY_ID off
 
-    cutefish-displayctl list
-    cutefish-displayctl hdr
-    cutefish-displayctl hdr PHYSICAL_DISPLAY_ID on
-    cutefish-displayctl hdr PHYSICAL_DISPLAY_ID off
+Пригодность транспортного пути и текущий режим — разные вещи. Для HDR10 требуются возможности EDID/CTA, проверенные свойства разъёма, пригодный primary plane, 10-битный framebuffer, EGL FP16 и принятие atomic TEST_ONLY и последующего настоящего commit в выбранном режиме. Указанный max bpc — ограничитель, а не измерение глубины физической линии. В JSON это разные поля. У неподходящего выхода сохраняется SDR; подавать PQ или повышать насыщенность вместо поддержки запрещено.
 
-Use a physical display ID from the first or second command. To enable the output transport,
-use one connected native HDR10-capable DRM monitor with an initialized, unlocked desktop and
-Night Light off. A nested session, virtual output, unsupported render or scanout device, and
-mirrored or multi-display setups do not get HDR transport. Connector and renderer capability
-checks do not guarantee that a specific mode and cable will work.
+Расширенный рабочий стол допускает разные режимы и пики у разных физических выходов. Программное зеркало требует независимых CRTC и цветовых конвейеров одной карты. Lock/DPMS/Night Light временно приостанавливают транспорт, если для сохранения рабочего изображения требуется SDR. Неподтверждённые режимы не сохраняются; возврат после проблем кадра не запускает бесконечные попытки. Старые hdr ID on|off — непосредственные запросы в текущем сеансе. Предпочитайте preview с подтверждением.
 
-The HDR status distinguishes support from the actual mode. An accepted request is not by
-itself confirmation. A status of active means Cutefish committed the DRM HDR transport; it
-does not verify the monitor's picture. Check the monitor's information panel. A status of
-reverted means the requested transport did not stay active; read the reason in the same row.
-If the screen is unreadable but DRM reports active, use another terminal with access to the
-session bus to run the off command, or restart the compositor without the experimental
-variable. Prepare a recovery terminal before testing a single physical output.
-
-Requests last only for the current running session and are not written to display
-preferences. A layout or power change, lock, or output reprobe returns this experimental
-transport to SDR when it can safely do so; it will not turn itself back on. Verified frame
-submission failures also trigger a return to SDR. Night Light updates made while HDR is
-active are held until SDR returns.
-
-GetHdrState and SetHdrEnabled on org.cutefish.DisplayConfig1 are additive; the existing
-GetState signature and SDR configuration calls are unchanged.
+Физическая приёмка по docs/hdr-hardware-validation.md обязательна. Успешный ioctl или программный тест не измеряет монитор и не гарантирует работу кабеля с конкретным сочетанием режима, DSC и VRR.

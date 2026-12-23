@@ -86,10 +86,12 @@ std::optional<EdidHdrCapabilities> readCta(std::string_view block)
             continue;
         if (byte(payload, 0) == kColorimetry) {
             result.bt2020Rgb |= (byte(payload, 1) & 0x80) != 0;
+            result.bt2020Ycc |= (byte(payload, 1) & 0x40) != 0; // Non-constant luminance.
         } else if (byte(payload, 0) == kHdrStaticMetadata) {
             const bool pq = (byte(payload, 1) & 0x04) != 0;
             const bool type1 = (byte(payload, 2) & 0x01) != 0;
             result.pq |= pq;
+            result.hlg |= (byte(payload, 1) & 0x08) != 0;
             result.staticMetadataType1 |= type1;
             // The two capabilities must come from the same metadata block.
             if (pq && type1 && !result.pqWithStaticMetadataType1) {
@@ -119,6 +121,8 @@ EdidHdrCapabilities readHdr(std::string_view edid)
             continue;
         result.bt2020Rgb |= cta->bt2020Rgb;
         result.pq |= cta->pq;
+        result.hlg |= cta->hlg;
+        result.bt2020Ycc |= cta->bt2020Ycc;
         result.staticMetadataType1 |= cta->staticMetadataType1;
         if (cta->pqWithStaticMetadataType1 && !result.pqWithStaticMetadataType1) {
             result.pqWithStaticMetadataType1 = true;

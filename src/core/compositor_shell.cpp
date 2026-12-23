@@ -1254,7 +1254,7 @@ bool CompositorShell::initDrm()
     initPowerProfile();
     if (!m_backend->createOutputs())
         return false;
-    if (!m_backend->initRenderer() || !m_backend->refreshDevices())
+    if (!m_backend->initRenderer(m_options.experimentalHdr) || !m_backend->refreshDevices())
         return false;
 
     if (m_options.experimentalHdr) {
@@ -1263,7 +1263,7 @@ bool CompositorShell::initDrm()
                 && m_globals->registerColorManagement();
         m_compositor.setPackedRgb10ShmEnabled(m_hdrColorManagementRegistered);
         if (!m_hdrColorManagementRegistered)
-            CF_WARNING(cfWayland) << "Experimental HDR unavailable; keeping displays in SDR";
+            CF_WARNING(cfWayland) << "Managed color unavailable; keeping displays in SDR";
     }
 
     // linux-dmabuf can only be advertised once the renderer exists: what it
@@ -1277,8 +1277,17 @@ bool CompositorShell::initDrm()
     } else {
         auto *feedback = m_dmabufGlobal->feedbackManager();
         feedback->setScanoutFormats([this]() -> wayland::ScanoutFormats {
-            if (auto *output = m_backend->primaryOutput())
-                return output->primaryPlaneFormats();
+            // Match the actual scanout planner; a tagged/PQ output and a
+            // multi-head scene require composition, not a scanout tranche.
+            const auto &applied = m_displayManager.applied();
+            if (!applied || applied->logicalDisplays.size() != 1 ||
+                applied->logicalDisplays.front().destinations.size() != 1)
+                return {};
+            const auto &name = applied->logicalDisplays.front().waylandName;
+            for (auto *output : m_backend->allOutputs())
+                if (output->publicName() == name && !output->hdrActive() && output->isEnabled()
+                    && !output->isBlanked() && !output->backend()->usesForeignRenderer())
+                    return output->primaryPlaneFormats();
             return {};
         });
         m_scanoutPolicy = std::make_unique<wayland::DmaBufScanoutPolicy>(feedback, &m_windowManager);
@@ -1472,6 +1481,11 @@ bool CompositorShell::initDisplay()
             [this](const auto &id, bool enabled) {
                 return m_displayRuntime->setHdrEnabled(id, enabled);
             });
+    m_displayRuntime->outputColorChanged = [this] {
+        m_displayService->notifyOutputColorChanged({});
+        if (m_dmabufGlobal)
+            m_dmabufGlobal->feedbackManager()->refreshScanoutTranches();
+    };
     m_displayService->setNightLightHandler(
             [this](double strength, std::chrono::milliseconds duration) {
                 m_nightLight->animateTo(strength, duration);

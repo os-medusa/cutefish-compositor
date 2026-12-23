@@ -16,6 +16,16 @@ const mat3 bt2020ToSrgb = mat3(
     -0.5876411388,  1.1328998971, -0.1005788980,
     -0.0728498633, -0.0083494226,  1.1187296614);
 
+// Column-major versions of the two CIE/Bradford matrices in hdr_color.h.
+const mat3 displayP3ToBt2020 = mat3(
+     .7538330344,.0457438489,-.0012103404,
+     .1985973691,.9417772198, .0176017173,
+     .0475695965,.0124789313, .9836086231);
+const mat3 dciP3ToBt2020 = mat3(
+     .7117832306,.0416151636,-.0008447284,
+     .2436603170,.9498416297, .0191095072,
+     .0445564524,.0085432067, .9817352212);
+
 vec3 srgbDecode(vec3 x)
 {
     return mix(x / 12.92, pow((x + 0.055) / 1.055, vec3(2.4)),
@@ -63,37 +73,60 @@ vec3 fitGamut(vec3 rgb, vec3 weights, float maximum)
     return clamp(vec3(neutral) + saturation * (rgb - neutral), 0.0, maximum);
 }
 
-// The description pair is primaries (sRGB, BT.2020) and transfer
-// (sRGB, PQ, relative linear, internal absolute working light).
-vec4 decodeLayer(vec4 texel, float swizzle, float hasAlpha, vec2 description, float white,
-                 float mapToSdr)
+// vec4(primaries, transfer, shoulder knee, rational inverse span).
+// Negative transfer indices are *internal* surface snapshots, not source TFs.
+vec4 decodeLayer(vec4 texel, float swizzle, float hasAlpha, vec4 desc, float white,
+                 float peak)
 {
     vec3 rgb = mix(texel.rgb, texel.bgr, swizzle);
     float alpha = mix(1.0, texel.a, hasAlpha);
-    if (description.y > 2.5) {
-        // Frozen animation snapshots can outlive a mode switch. Never
-        // reinterpret absolute light as an encoded sRGB or PQ source.
-        if (alpha <= 0.0)
-            return vec4(0.0);
-        if (description.y >= 3.5 && description.y < 4.5)
-            rgb = rollHighlights(rgb / (alpha * max(description.x, 0.01)), 1.0, 0.75) * alpha;
-        else if (description.y >= 4.5)
-            rgb *= white;
-        return vec4(rgb, alpha);
-    }
     if (alpha <= 0.0)
         return vec4(0.0);
-    rgb = clamp(rgb / alpha, 0.0, 1.0);
-    if (description.y < 0.5)
-        rgb = srgbDecode(rgb) * white;
-    else if (description.y < 1.5)
-        rgb = pqDecode(rgb);
-    else
-        rgb *= white;
-    if (description.x < 0.5)
-        rgb = srgbToBt2020 * rgb;
-    if (mapToSdr > 0.5 && description.y > 0.5 && description.y < 1.5)
-        rgb = rollHighlights(rgb, 1.0, 0.75);
+    if (desc.y < -0.5) {
+        if (desc.y < -2.5)
+            rgb *= white; // Frozen SDR snapshot on HDR destination.
+        else if (desc.y < -1.5)
+            rgb = rollHighlights(rgb / (alpha * max(desc.x, 0.01)), 1.0, 0.75) * alpha;
+        return vec4(rgb, alpha);
+    }
+    rgb /= alpha;
+    vec3 x=clamp(rgb,0.,1.);
+    if (desc.y < .5)
+        rgb=srgbDecode(x)*white;
+    else if (desc.y < 1.5)
+        rgb=pqDecode(x);
+    else if (desc.y < 2.5)
+        rgb*=white; // Signed relative-linear is not UNORM.
+    else if (desc.y < 3.5) {
+        const float beta=0.010710213523;
+        vec3 e=x*(1.-beta)+beta;
+        rgb=mix(e*e/3.,(exp((e-.55991073)/.17883277)+.28466892)/12.,step(vec3(.5),e));
+    } else if (desc.y < 4.5)
+        rgb=pow(x,vec3(2.2))*white;
+    else if (desc.y < 5.5)
+        rgb=pow(x,vec3(2.4))*white;
+    else if (desc.y < 6.5)
+        rgb=pow(x,vec3(2.6))*white;
+    else if (desc.y < 7.5) {
+        const float b=0.02154434690; // (0.01/100)^(1/2.4)
+        rgb=pow(vec3(b)+(1.-b)*x,vec3(2.4))*white;
+    } else
+        rgb*=.8; // Signed Windows-scRGB, 1.0 = 80 cd/m².
+    if (desc.x < .5)
+        rgb=srgbToBt2020*rgb;
+    else if (desc.x > 2.5)
+        rgb=dciP3ToBt2020*rgb;
+    else if (desc.x > 1.5)
+        rgb=displayP3ToBt2020*rgb;
+    if (desc.y > 2.5 && desc.y < 3.5)
+        rgb *= 10.*pow(max(0.,dot(rgb,bt2020Luma)),.2);
+    if (desc.z >= 0.) {
+        float lum=dot(rgb,bt2020Luma);
+        if (lum>desc.z) {
+            float excess=lum-desc.z;
+            rgb *= min(peak,desc.z+excess/(1.+excess*desc.w))/lum;
+        }
+    }
     return vec4(rgb * alpha, alpha);
 }
 
@@ -107,17 +140,17 @@ vec4 sampleCell(vec2 uv, vec2 size)
 }
 
 vec4 decodeBilinear(highp sampler2D tex, vec2 uv, vec2 size, float swizzle, float hasAlpha,
-                    vec2 description, float white, float mapToSdr)
+                    vec4 description, float white, float peak)
 {
-    if (description.y > 2.5)
-        return decodeLayer(texture2D(tex, uv), swizzle, hasAlpha, description, white, mapToSdr);
+    if (description.y < -0.5)
+        return decodeLayer(texture2D(tex, uv), swizzle, hasAlpha, description, white, peak);
     vec4 cell = sampleCell(uv, size);
     vec2 dx = vec2(1.0 / size.x, 0.0);
     vec2 dy = vec2(0.0, 1.0 / size.y);
-    vec4 a = decodeLayer(texture2D(tex, cell.xy), swizzle, hasAlpha, description, white, mapToSdr);
-    vec4 b = decodeLayer(texture2D(tex, cell.xy + dx), swizzle, hasAlpha, description, white, mapToSdr);
-    vec4 c = decodeLayer(texture2D(tex, cell.xy + dy), swizzle, hasAlpha, description, white, mapToSdr);
-    vec4 d = decodeLayer(texture2D(tex, cell.xy + dx + dy), swizzle, hasAlpha, description, white, mapToSdr);
+    vec4 a = decodeLayer(texture2D(tex, cell.xy), swizzle, hasAlpha, description, white, peak);
+    vec4 b = decodeLayer(texture2D(tex, cell.xy + dx), swizzle, hasAlpha, description, white, peak);
+    vec4 c = decodeLayer(texture2D(tex, cell.xy + dy), swizzle, hasAlpha, description, white, peak);
+    vec4 d = decodeLayer(texture2D(tex, cell.xy + dx + dy), swizzle, hasAlpha, description, white, peak);
     return mix(mix(a, b, cell.z), mix(c, d, cell.z), cell.w);
 }
 
