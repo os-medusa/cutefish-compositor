@@ -468,6 +468,35 @@ TEST(Damage, AFullRepaintStaysOnTheOutputsItDrawsOn)
     EXPECT_EQ(right.update(root, b), base::Region(b));
 }
 
+TEST(Damage, RotatedBlurDoesNotRepaintForOtherOutputDamage)
+{
+    scene::Node root;
+    auto *moving = root.addChild(std::make_unique<scene::Node>());
+    moving->setGeometry({5, 5, 20, 20});
+    auto *behind = root.addChild(std::make_unique<scene::Node>());
+    behind->setGeometry({120, 10, 40, 40});
+    auto *blur = static_cast<scene::SurfaceNode *>(
+            root.addChild(std::make_unique<scene::SurfaceNode>()));
+    blur->setGeometry({140, 20, 30, 30});
+    blur->setBackgroundBlur({0, 0, 30, 30}, 12);
+    const base::Rect viewport(100, 0, 100, 100);
+    scene::DamageTracker tracker;
+    ASSERT_EQ(tracker.update(root, viewport, 1, 1), base::Region(viewport));
+
+    moving->notifyDamage(base::Rect(2, 2, 2, 2));
+    EXPECT_FALSE(tracker.hasDamage(root, viewport, 1, 1));
+    EXPECT_TRUE(tracker.update(root, viewport, 1, 1).isEmpty());
+
+    behind->notifyDamage(base::Rect(21, 11, 2, 2));
+    EXPECT_TRUE(tracker.hasDamage(root, viewport, 1, 1));
+    EXPECT_EQ(tracker.update(root, viewport, 1, 1), base::Region(viewport));
+    EXPECT_FALSE(tracker.hasDamage(root, viewport, 1, 1));
+
+    // A transform or scale change still has to repaint otherwise static pixels.
+    EXPECT_EQ(tracker.update(root, viewport, 1, 2), base::Region(viewport));
+    EXPECT_EQ(tracker.update(root, viewport, 2, 2), base::Region(viewport));
+}
+
 TEST(Damage, RepaintCoversEveryBlurItReaches)
 {
     const render::OutputRenderContext context {"test", base::Rect(100, 0, 200, 100), base::Size(400, 200),

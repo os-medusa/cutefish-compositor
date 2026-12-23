@@ -51,6 +51,8 @@ public:
         m_cached.reset();
         m_history = std::move(frame.history);
         m_viewport = viewport;
+        m_scale = scale;
+        m_transform = transform;
         m_blurs = std::move(frame.blurs);
         return frame.damage;
     }
@@ -261,7 +263,8 @@ private:
         for (const auto &[id, previous] : m_history)
             if (!frame.history.contains(id))
                 damage += previous.bounds;
-        const bool full = m_history.empty() || viewport.size() != m_viewport.size() || filtered;
+        const bool full = m_history.empty() || viewport != m_viewport || scale != m_scale
+                || transform != m_transform;
         for (const Step &step : steps) {
             if (step.blur == SIZE_MAX) {
                 damage += step.damage;
@@ -287,9 +290,16 @@ private:
             blur.read = changed.adjusted(-read, -read, read, read).intersected(sampled).translated(origin);
             damage += redone;
         }
-        if (full)
-            damage = base::Rect(base::Point(), viewport.size());
-        damage = damage.translated(origin).intersected(viewport);
+        const base::Rect localViewport(base::Point(), viewport.size());
+        damage = damage.intersected(localViewport);
+        // A visible filter changes the cost of repairing this output, not
+        // whether damage on another output gives it something to repair.
+        if (full || (filtered && !damage.isEmpty())) {
+            damage = localViewport;
+            for (auto &blur : frame.blurs)
+                blur.stale = true;
+        }
+        damage = damage.translated(origin);
         return frame;
     }
 
@@ -320,6 +330,8 @@ private:
     size_t m_childEnd = SIZE_MAX;
     std::map<uint64_t, Entry> m_history;
     base::Rect m_viewport;
+    double m_scale = 1;
+    uint32_t m_transform = 0;
     std::vector<Blur> m_blurs;
     mutable std::optional<Cached> m_cached;
 };
