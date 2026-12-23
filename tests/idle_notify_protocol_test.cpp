@@ -308,6 +308,11 @@ TEST_F(IdleNotifyProtocolTest, SurfaceVisibilityAndResourceLifetimes)
     auto buffer = std::make_shared<Buffer>();
     model->attach(buffer, {});
     model->commit();
+    // wl_compositor creates a detached surface. As with a real toplevel role,
+    // place it in the scene before testing its visibility and stacking.
+    EXPECT_FALSE(inhibition.inhibited());
+    model->reparentNode(scene.root());
+    inhibition.sceneChanged();
     EXPECT_TRUE(inhibition.inhibited());
     class Cover : public scene::Node {
         bool occludesViewport(const base::Rect &viewport) const override

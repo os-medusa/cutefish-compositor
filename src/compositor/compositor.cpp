@@ -163,7 +163,8 @@ void Compositor::frameSubmittedForOutput(const base::Rect &viewport, uint64_t ge
     ViewportCoverage coverage(viewport);
     for (Surface *surface : m_surfaces) {
         const auto *node = surface->node();
-        if (!surface->committedFrameCallbackCount() || !node || !node->isEffectivelyVisible()
+        if (!surface->committedFrameCallbackCount() || !node || !node->parent()
+            || !node->isEffectivelyVisible()
             || !node->absoluteGeometry().intersects(viewport))
             continue;
         if (!coverage.covered(*node)
@@ -263,7 +264,8 @@ bool Compositor::awaitsFrame(const base::Rect &viewport) const
     ViewportCoverage coverage(viewport);
     return std::any_of(m_surfaces.begin(), m_surfaces.end(), [&](const Surface *surface) {
         const auto *node = surface->node();
-        return node && surface->awaitsFrame() && node->absoluteGeometry().intersects(viewport)
+        return node && node->parent() && surface->awaitsFrame()
+                && node->absoluteGeometry().intersects(viewport)
                 && (!coverage.covered(*node)
                     || (m_extraVisibility && m_extraVisibility(*node, VisibilityUse::FrameCallbacks)));
     });
@@ -280,7 +282,7 @@ void Compositor::setUnlitViews(std::vector<std::string> ids)
 bool Compositor::isShownOnAnyOutput(const Surface &surface) const
 {
     const auto *node = surface.node();
-    if (!surface.isMapped() || !node || !node->isEffectivelyVisible())
+    if (!surface.isMapped() || !node || !node->parent() || !node->isEffectivelyVisible())
         return false;
     const auto bounds = node->absoluteGeometry();
     for (const auto &output : m_outputViews) {
