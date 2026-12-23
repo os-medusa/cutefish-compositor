@@ -6,7 +6,6 @@
 #include "shell/menubar/menu_bar_window.h"
 
 #include <algorithm>
-#include <cctype>
 #include <chrono>
 #include <cmath>
 #include <ctime>
@@ -20,6 +19,7 @@
 #include "base/dbus.h"
 #include "base/i18n.h"
 #include "base/locale.h"
+#include "base/strings.h"
 #include "core/main_loop.h"
 #include "cutefish/powerprofiles/power_profiles.h"
 #include "input/keyboard_settings.h"
@@ -50,14 +50,6 @@ namespace cutefish::shell {
 using Panel = MenuBarPanels::Panel;
 
 static constexpr double kMenuGap = 6;
-
-static std::string layoutText(std::string layout)
-{
-    std::transform(layout.begin(), layout.end(), layout.begin(), [](unsigned char character) {
-        return char(std::toupper(character));
-    });
-    return layout;
-}
 
 namespace {
 
@@ -576,7 +568,7 @@ void MenuBarWindow::updateKeyboardLayout()
     const bool visible = m_keyboardSettings && m_keyboardSettings->layouts().size() > 1;
     m_keyboardLayout->setVisible(visible);
     if (visible)
-        m_keyboardLayout->setLabel(layoutText(m_keyboardSettings->layout()));
+        m_keyboardLayout->setLabel(base::strings::toUpper(m_keyboardSettings->layout()));
     layoutRow();
 }
 
@@ -709,6 +701,7 @@ void MenuBarWindow::updateChecked()
                 || (panel == Panel::ControlCenter && m_levelItem == Item::ControlCenter);
         itemFor(panel)->setChecked(level || (panels && panels->isOpen(panel)));
     }
+    m_keyboardLayout->setChecked(m_levelItem == Item::KeyboardLayout);
 }
 
 void MenuBarWindow::setLevelPopup(MenuBarLevelPopup *popup)
@@ -724,7 +717,12 @@ void MenuBarWindow::setLevelPopup(MenuBarLevelPopup *popup)
 
 std::optional<base::Rect> MenuBarWindow::levelAnchor(Item item) const
 {
-    const StatusIcon *icon = item == Item::Sound ? m_volume : m_control;
+    const StatusIcon *icon = nullptr;
+    switch (item) {
+    case Item::Sound:          icon = m_volume; break;
+    case Item::ControlCenter:  icon = m_control; break;
+    case Item::KeyboardLayout: icon = m_keyboardLayout; break;
+    }
     if (!icon || !icon->isVisible() || icon->geometry().width <= 0)
         return std::nullopt;
     const ui::PointF origin = icon->mapToWindow({0, 0});
@@ -799,7 +797,7 @@ void MenuBarWindow::toggleControlMenu(StatusIcon *icon, std::optional<MenuBar::C
     } else {
         const std::string active = m_keyboardSettings->layout();
         for (const std::string &layout : m_keyboardSettings->layouts()) {
-            const size_t item = menu.addItem(layoutText(layout), [settings = m_keyboardSettings, layout] {
+            const size_t item = menu.addItem(base::strings::toUpper(layout), [settings = m_keyboardSettings, layout] {
                 settings->setLayout(layout);
             });
             menu.setItemChecked(item, layout == active);

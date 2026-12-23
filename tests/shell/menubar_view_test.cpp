@@ -379,6 +379,12 @@ TEST_F(MenuBarViewTest, KeyboardLayoutMenuSelectsVariantsAndHidesForOneLayout)
     frame();
     ASSERT_TRUE(icon->isVisible());
     EXPECT_EQ("US", icon->label());
+    using Item = shell::MenuBarLevelItems::Item;
+    ASSERT_TRUE(bar->levelAnchor(Item::KeyboardLayout));
+    bar->showLevel(Item::KeyboardLayout);
+    EXPECT_TRUE(icon->isChecked());
+    bar->showLevel(std::nullopt);
+    EXPECT_FALSE(icon->isChecked());
 
     const ui::RectF bounds = onScreen(icon);
     click(bounds.x + bounds.width / 2, 16);
@@ -397,6 +403,7 @@ TEST_F(MenuBarViewTest, KeyboardLayoutMenuSelectsVariantsAndHidesForOneLayout)
     frame();
     EXPECT_FALSE(bar->controlMenu()->isOpen());
     EXPECT_FALSE(icon->isVisible());
+    EXPECT_FALSE(bar->levelAnchor(Item::KeyboardLayout));
 }
 
 TEST_F(MenuBarViewTest, ARightClickOnAControlOffersToRemoveIt)
