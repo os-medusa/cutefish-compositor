@@ -11,6 +11,7 @@
 #include "core/main_loop.h"
 #include "display/native_display_delegate.h"
 #include "render/color_transform.h"
+#include <chrono>
 #include <functional>
 #include <map>
 #include <memory>
@@ -162,7 +163,13 @@ private:
                                      const std::vector<compositor::Output *> &models,
                                      const std::string &instance, uint64_t generation,
                                      DisplayIdentity &identity);
+    void wakeDisplays();
+    void resetWakeRetry();
     base::Subscription activityConnection;
+    base::Timer wakeRetry {core::mainLoop()};
+    std::chrono::steady_clock::time_point wakeRetryNotBefore {};
+    unsigned wakeFailures = 0;
+    bool wakeInProgress = false;
     std::set<DisplayId> wakeOnInput;
     DisplayIdentity identity;
     std::vector<std::unique_ptr<compositor::Output>> ownedModels;

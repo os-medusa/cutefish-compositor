@@ -7,6 +7,7 @@
 #include "backend/drm/drm_mode_fallback_planner.h"
 #include "backend/drm/drm_output.h"
 #include "backend/drm/drm_selection.h"
+#include "base/auto_reset.h"
 #include "base/strings.h"
 #include "compositor/compositor.h"
 #include "compositor/output.h"
@@ -55,6 +56,11 @@ constexpr std::chrono::milliseconds kScreenTransitionTimeout(1000);
 
 // How long the startup cover waits for the desktop's wallpaper.
 constexpr std::chrono::milliseconds kStartupCoverTimeout(5000);
+// At most four automatic retries after a wake triggered by user activity.
+// Afterwards a new input can try again, but a continuous stream is still capped.
+constexpr unsigned kAutomaticWakeRetries = 4;
+constexpr auto kFirstWakeRetryDelay = std::chrono::milliseconds(100);
+constexpr auto kWakeRetryCooldown = std::chrono::seconds(2);
 
 } // namespace
 
@@ -79,14 +85,11 @@ DisplayRuntime::DisplayRuntime(DisplayManager &manager, backend::DrmBackend *nat
     , cursorRouter(router)
     , updatingOutput(updating)
 {
+    wakeRetry.setSingleShot(true);
+    wakeRetry.onTimeout = [this] { wakeDisplays(); };
     activityConnection = inputManager.userActivity.connect([this] {
-        if (wakeOnInput.empty())
-            return;
-        const auto result = setPower({wakeOnInput.begin(), wakeOnInput.end()},
-                                     NativeDisplayDelegate::PowerState::On);
-        if (!result.succeeded)
-            CF_WARNING(base::LogCategory::defaultCategory())
-                    << "Unable to wake displays:" << result.error.message;
+        if (!wakeRetry.isActive() && std::chrono::steady_clock::now() >= wakeRetryNotBefore)
+            wakeDisplays();
     });
     identity.seed(displayManager.hardware()->displays);
     transitionDeadline.setSingleShot(true);
@@ -107,9 +110,41 @@ DisplayRuntime::DisplayRuntime(DisplayManager &manager, backend::DrmBackend *nat
     publish();
 }
 
+void DisplayRuntime::resetWakeRetry()
+{
+    wakeRetry.stop();
+    wakeRetryNotBefore = {};
+    wakeFailures = 0;
+}
+
+void DisplayRuntime::wakeDisplays()
+{
+    if (wakeOnInput.empty() || wakeInProgress)
+        return;
+    const base::AutoReset<bool> waking(wakeInProgress, true);
+    const auto result = setPower({wakeOnInput.begin(), wakeOnInput.end()},
+                                 NativeDisplayDelegate::PowerState::On);
+    if (result.succeeded)
+        return;
+    CF_WARNING(base::LogCategory::defaultCategory())
+            << "Unable to wake displays:" << result.error.message;
+    if (wakeOnInput.empty()) {
+        resetWakeRetry();
+        return;
+    }
+    if (wakeFailures < kAutomaticWakeRetries) {
+        const auto delay = kFirstWakeRetryDelay * (1u << wakeFailures++);
+        wakeRetry.start(delay);
+    } else {
+        wakeFailures = 0;
+        wakeRetryNotBefore = std::chrono::steady_clock::now() + kWakeRetryCooldown;
+    }
+}
+
 DisplayRuntime::~DisplayRuntime()
 {
     activityConnection.reset();
+    wakeRetry.stop();
     if (backend) {
         const auto detach = [](const auto &outputs) {
             for (const auto &output : outputs) {
@@ -510,6 +545,8 @@ std::optional<HardwareSnapshot> DisplayRuntime::reprobe()
     std::erase_if(powerStates, [&](const auto &entry) { return !present.contains(entry.first); });
     std::erase_if(hdrNotes, [&](const auto &entry) { return !present.contains(entry.first); });
     std::erase_if(wakeOnInput, [&](const auto &id) { return !present.contains(id); });
+    if (wakeOnInput.empty())
+        resetWakeRetry();
     return hardware;
 }
 
@@ -1202,27 +1239,32 @@ ConfigurationResult DisplayRuntime::setPower(const std::vector<DisplayId> &displ
         if (displays.empty() || std::ranges::find(displays, physical.sessionId) != displays.end())
             next.insert_or_assign(physical.sessionId, state);
     }
-    bool hasActiveOutput = false;
-    bool allOff = true;
+    std::set<DisplayId> changedActive;
+    bool anyWasOn = false;
+    bool anyWillBeOn = false;
     for (const auto &logical : displayManager.applied()->logicalDisplays) {
         for (const auto &id : logical.destinations) {
-            hasActiveOutput = true;
-            allOff &= nextState(id) != NativeDisplayDelegate::PowerState::On;
+            const bool wasOn = !isPoweredOff(id);
+            const bool willBeOn = nextState(id) == NativeDisplayDelegate::PowerState::On;
+            anyWasOn |= wasOn;
+            anyWillBeOn |= willBeOn;
+            if (wasOn != willBeOn)
+                changedActive.insert(id);
         }
     }
-    // Install the shield and secure KMS policy before powering off the last display.
-    if (state != NativeDisplayDelegate::PowerState::On && hasActiveOutput && allOff
-        && lockRequested)
+    // Install the shield and secure KMS policy before turning off the last lit display.
+    if (anyWasOn && !anyWillBeOn && lockRequested)
         lockRequested();
-    if (backend) {
+    // Atomic KMS requests leave unspecified routes unchanged. Also preserve
+    // HDR, pending flips and buffers on outputs this command doesn't touch.
+    if (backend && !changedActive.empty()) {
         const auto hdrBefore = activeHdrOutputs();
         std::vector<backend::DrmOutput::Configuration> changes;
         for (size_t index = 0; index < backend->allOutputs().size(); ++index) {
             const DisplayId id(outputModels.at(index)->displayId);
+            if (!changedActive.contains(id))
+                continue;
             auto *output = backend->allOutputs()[index];
-            bool active = false;
-            for (const auto &logical : displayManager.applied()->logicalDisplays)
-                active |= logical.hasDestination(id);
             auto selected = output->mode();
             for (const auto &physical : displayManager.applied()->physicalDisplays) {
                 if (physical.sessionId != id || !physical.currentMode)
@@ -1239,7 +1281,7 @@ ConfigurationResult DisplayRuntime::setPower(const std::vector<DisplayId> &displ
                         break;
                     }
                 }
-                if (active && !found)
+                if (!found)
                     return {false,
                             false,
                             {DisplayErrorCode::UnsupportedMode,
@@ -1249,8 +1291,8 @@ ConfigurationResult DisplayRuntime::setPower(const std::vector<DisplayId> &displ
             }
             const bool off = nextState(id) != NativeDisplayDelegate::PowerState::On;
             // Virtual scanouts need a black framebuffer instead of a detached CRTC.
-            const bool blanked = active && off && output->requiresSoftwareBlanking();
-            changes.push_back({output, selected, active && (!off || blanked), blanked});
+            const bool blanked = off && output->requiresSoftwareBlanking();
+            changes.push_back({output, selected, !off || blanked, blanked});
         }
         backend::DrmCommitStatus status;
         std::string diagnostic;
@@ -1275,17 +1317,20 @@ ConfigurationResult DisplayRuntime::setPower(const std::vector<DisplayId> &displ
     for (const auto &physical : displayManager.applied()->physicalDisplays) {
         if (!displays.empty() && std::ranges::find(displays, physical.sessionId) == displays.end())
             continue;
-        if (state == NativeDisplayDelegate::PowerState::On)
+        // An explicit per-display request (notably the closed lid) supersedes
+        // any pending global idle wake, even when the target is already off.
+        if (state == NativeDisplayDelegate::PowerState::On || !displays.empty())
             wakeOnInput.erase(physical.sessionId);
-        // Explicit per-display power-off also serves the closed-lid policy.
-        else if (displays.empty() && !isPoweredOff(physical.sessionId))
+        else if (!isPoweredOff(physical.sessionId))
             wakeOnInput.insert(physical.sessionId);
     }
+    if (wakeOnInput.empty())
+        resetWakeRetry();
     powerStates = std::move(next);
+    if (changedActive.empty())
+        return {true, false, {}, displayManager.applied()};
     // With every display off nothing draws, so closing windows finish now.
-    if (std::all_of(displayManager.applied()->physicalDisplays.begin(),
-                    displayManager.applied()->physicalDisplays.end(),
-                    [this](const auto &physical) { return isPoweredOff(physical.sessionId); }))
+    if (!anyWillBeOn)
         scene.retireClosing();
     if (backend && secureScanout && securelyPresented) {
         for (size_t index = 0; index < backend->allOutputs().size(); ++index) {

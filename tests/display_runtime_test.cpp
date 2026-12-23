@@ -553,6 +553,54 @@ TEST_F(DisplayRuntimeTest, WakeDoesNotUndoAnExplicitlyPoweredOffLidDisplay)
     EXPECT_FALSE(runtime->isPoweredOff(secondId));
 }
 
+TEST_F(DisplayRuntimeTest, RepeatedPowerDoesNotRelockAnAlreadyDarkLayout)
+{
+    using Power = display::NativeDisplayDelegate::PowerState;
+    const auto firstId = manager.applied()->physicalDisplays.front().sessionId;
+    int requests = 0;
+    runtime->lockRequested = [&] { ++requests; };
+    ASSERT_TRUE(runtime->setPower({firstId}, Power::On).succeeded);
+    ASSERT_TRUE(runtime->setPower({}, Power::Off).succeeded);
+    ASSERT_TRUE(runtime->setPower({}, Power::Off).succeeded);
+    EXPECT_EQ(requests, 1);
+    EXPECT_TRUE(runtime->isPoweredOff(firstId));
+    input.onPointerMotion({}, base::PointF(1, 0));
+    EXPECT_FALSE(runtime->isPoweredOff(firstId));
+}
+
+TEST_F(DisplayRuntimeTest, LidOffSupersedesPendingGlobalWake)
+{
+    using Power = display::NativeDisplayDelegate::PowerState;
+    const auto lidId = manager.applied()->physicalDisplays.front().sessionId;
+    const auto externalId = manager.applied()->physicalDisplays.back().sessionId;
+    ASSERT_TRUE(runtime->setPower({}, Power::Off).succeeded);
+    ASSERT_TRUE(runtime->setPower({lidId}, Power::Off).succeeded);
+
+    input.onPointerMotion({}, base::PointF(1, 0));
+    EXPECT_TRUE(runtime->isPoweredOff(lidId));
+    EXPECT_FALSE(runtime->isPoweredOff(externalId));
+}
+
+TEST_F(DisplayRuntimeTest, WakeCoalescesInputUntilADeferredRetry)
+{
+    using Power = display::NativeDisplayDelegate::PowerState;
+    const auto applied = *manager.applied();
+    const auto id = applied.physicalDisplays.front().sessionId;
+    ASSERT_TRUE(runtime->setPower({}, Power::Off).succeeded);
+    manager.clearApplied(applied.topologyGeneration);
+    ASSERT_FALSE(manager.applied());
+    input.onPointerMotion({}, base::PointF(1, 0));
+    EXPECT_TRUE(runtime->isPoweredOff(id));
+
+    // Recover the layout, but do not let the flood of motion drive KMS.
+    ASSERT_TRUE(manager.installApplied(applied));
+    for (int i = 0; i < 50; ++i)
+        input.onPointerMotion({}, base::PointF(1, 0));
+    EXPECT_TRUE(runtime->isPoweredOff(id));
+    EXPECT_TRUE(test::runUntil([&] { return !runtime->isPoweredOff(id); },
+                               std::chrono::seconds(2)));
+}
+
 TEST_F(DisplayRuntimeTest, PublicationRejectsReentrantConfigurationWithoutReplacingState)
 {
     bool rejected = false;
