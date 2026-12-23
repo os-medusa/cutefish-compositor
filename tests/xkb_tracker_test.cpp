@@ -393,3 +393,21 @@ TEST(XkbTrackerTest, TheShiftedKeysymDoesNotDependOnWhatIsHeld)
     EXPECT_EQ(uint32_t(XKB_KEY_plus), tracker.baseKeysym(KEY_RIGHTBRACE));
     EXPECT_EQ(uint32_t(XKB_KEY_asterisk), tracker.shiftedKeysym(KEY_RIGHTBRACE));
 }
+
+TEST(XkbTrackerTest, CompositorShortcutLettersUseTheFirstLatinGroupWithoutChangingSpecialKeys)
+{
+    XkbTracker tracker;
+    ASSERT_TRUE(tracker.updateKeyboardLayouts({"ru", "de", "us"}));
+    const auto lookup = [&](uint32_t key) { return tracker.shortcutKeysym(key, tracker.baseKeysym(key)); };
+    for (const char *active : {"de", "ru"}) {
+        ASSERT_TRUE(tracker.setActiveLayout(active));
+        EXPECT_EQ(XKB_KEY_z, lookup(KEY_Y)); // German QWERTZ, not US QWERTY.
+        EXPECT_EQ(XKB_KEY_y, lookup(KEY_Z));
+        for (const uint32_t key : {KEY_VOLUMEUP, KEY_LEFTCTRL, KEY_RIGHTALT, KEY_ESC, KEY_F1, KEY_KP1})
+            EXPECT_EQ(tracker.baseKeysym(key), lookup(key));
+    }
+    ASSERT_TRUE(tracker.setActiveLayout("de"));
+    EXPECT_EQ(XKB_KEY_udiaeresis, lookup(KEY_LEFTBRACE));
+    ASSERT_TRUE(tracker.setActiveLayout("us"));
+    EXPECT_EQ(XKB_KEY_y, lookup(KEY_Y));
+}

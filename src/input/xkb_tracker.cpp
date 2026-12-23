@@ -177,7 +177,22 @@ XkbTracker::SharedKeymap XkbTracker::compileKeymapFromNames(const xkb_rule_names
         CF_WARNING(cfInput) << "Failed to compile the requested xkb keymap";
         return {};
     }
-    return std::make_shared<Keymap>(Keymap {std::move(handle), std::move(layouts)});
+    // Inspect the compiled symbols, not locale names or a fixed QWERTY
+    // position (e.g. French AZERTY and US Dvorak place letters differently).
+    std::vector<xkb_layout_index_t> latinGroups;
+    for (xkb_layout_index_t group = 0; group < xkb_keymap_num_layouts(handle.get()); ++group) {
+        for (uint32_t code = KEY_1; code <= KEY_SLASH; ++code) {
+            const xkb_keycode_t key = code + kEvdevToXkbOffset;
+            const xkb_keysym_t *syms = nullptr;
+            if (group < xkb_keymap_num_layouts_for_key(handle.get(), key)
+                && xkb_keymap_key_get_syms_by_level(handle.get(), key, group, 0, &syms) == 1
+                && xkb_keysym_to_lower(syms[0]) == XKB_KEY_a) {
+                latinGroups.push_back(group);
+                break;
+            }
+        }
+    }
+    return std::make_shared<Keymap>(Keymap {std::move(handle), std::move(layouts), std::move(latinGroups)});
 }
 
 XkbTracker::State XkbTracker::prepareState(const Keymap &keymap,
@@ -376,7 +391,14 @@ uint32_t XkbTracker::latinKeysym(uint32_t evdevCode) const
         m_typesLatin = a >= XKB_KEY_a && a <= XKB_KEY_z ? 1 : 0;
     }
     // A layout with Latin letters, accented or not, keeps its own symbols.
-    if (m_typesLatin || m_latinKeymapFailed)
+    if (m_typesLatin)
+        return base;
+    return usBaseKeysym(evdevCode, base);
+}
+
+uint32_t XkbTracker::usBaseKeysym(uint32_t evdevCode, uint32_t base) const
+{
+    if (m_latinKeymapFailed)
         return base;
     if (!m_latinKeymap) {
         xkb_rule_names names = {};
@@ -394,6 +416,32 @@ uint32_t XkbTracker::latinKeysym(uint32_t evdevCode) const
     if (xkb_keymap_key_get_syms_by_level(m_latinKeymap.get(), evdevCode + kEvdevToXkbOffset, 0, 0, &syms) < 1)
         return base;
     return xkb_keysym_to_lower(syms[0]);
+}
+
+uint32_t XkbTracker::shortcutKeysym(uint32_t evdevCode, uint32_t base) const
+{
+    const auto asciiAlnum = [](uint32_t sym) {
+        return (sym >= XKB_KEY_a && sym <= XKB_KEY_z) || (sym >= XKB_KEY_0 && sym <= XKB_KEY_9);
+    };
+    // Modifiers, dead keys, media keys, keypad keys and control characters
+    // must not gain another meaning, even on a remapped keyboard.
+    if (!m_state || asciiAlnum(base) || xkb_keysym_to_utf32(base) < 0x20
+        || (base >= XKB_KEY_KP_Space && base <= XKB_KEY_KP_Equal))
+        return base;
+    const auto &latin = m_keymap->latinGroups;
+    const auto active = xkb_state_serialize_layout(m_state.get(), XKB_STATE_LAYOUT_EFFECTIVE);
+    if (std::find(latin.begin(), latin.end(), active) != latin.end())
+        return base;
+    uint32_t fallback = base;
+    if (latin.empty()) {
+        fallback = usBaseKeysym(evdevCode, base);
+    } else {
+        const xkb_keysym_t *syms = nullptr;
+        if (xkb_keymap_key_get_syms_by_level(m_keymap->handle.get(), evdevCode + kEvdevToXkbOffset,
+                                             latin.front(), 0, &syms) == 1)
+            fallback = xkb_keysym_to_lower(syms[0]);
+    }
+    return asciiAlnum(fallback) ? fallback : base;
 }
 
 std::optional<KeyStroke> XkbTracker::keyStroke(uint32_t keysym) const

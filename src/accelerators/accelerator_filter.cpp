@@ -268,11 +268,12 @@ bool AcceleratorFilter::switchLayoutForKey(bool secure)
     return true;
 }
 
-void AcceleratorFilter::startRepeat(const Accelerator &accelerator)
+void AcceleratorFilter::startRepeat(const Accelerator &accelerator, uint32_t code)
 {
     if (!m_repeatSettings.enabled || !m_controller->isRepeatable(accelerator))
         return;
     m_repeatAccelerator = accelerator;
+    m_repeatCode = code;
     m_repeatTimer.start(m_repeatSettings.delay);
 }
 
@@ -343,7 +344,7 @@ bool AcceleratorFilter::onKey(input::Timestamp timestamp, uint32_t evdevCode, bo
     const Accelerator accelerator = acceleratorForKey(evdevCode, pressed);
 
     // A key going down ends the repeat, as it does for the seat's.
-    if (pressed || evdevCode == m_repeatAccelerator.evdevCode())
+    if (pressed || evdevCode == m_repeatCode)
         stopRepeat();
 
     // Recorded first, so the history sees the key whatever happens to it afterwards.
@@ -366,23 +367,28 @@ bool AcceleratorFilter::onKey(input::Timestamp timestamp, uint32_t evdevCode, bo
         return true;
     }
 
+    // Keep the original event for menus, history, text input and the secure
+    // path. Only compositor action lookup uses the alternative shortcut key.
+    const Accelerator shortcut = (accelerator.modifiers() & (MetaDown | ControlDown | AltDown))
+            ? m_controller->resolveShortcut(accelerator, m_xkb) : accelerator;
+
     // The client saw the cycle's modifiers go down, so it gets their release as well.
     if (m_windowCycle && m_windowCycle->isCycling()
-        && !m_controller->doesAcceleratorMatchAction(accelerator,
+        && !m_controller->doesAcceleratorMatchAction(shortcut,
                                                      AcceleratorAction::CycleForwardMru)
-        && !m_controller->doesAcceleratorMatchAction(accelerator,
+        && !m_controller->doesAcceleratorMatchAction(shortcut,
                                                      AcceleratorAction::CycleBackwardMru)) {
         if (!pressed && m_cycleModifiers && !(accelerator.modifiers() & m_cycleModifiers))
             m_windowCycle->completeCycling();
-        else if (m_windowCycle->onKey(accelerator.keysym(), pressed))
+        else if (m_windowCycle->onKey(shortcut.keysym(), pressed))
             return true;
     }
 
-    if (processAccelerator(accelerator)) {
+    if (processAccelerator(shortcut)) {
         if (m_windowCycle && m_windowCycle->isCycling())
             m_cycleModifiers = accelerator.modifiers() & ~ShiftDown;
         if (pressed)
-            startRepeat(accelerator);
+            startRepeat(shortcut, evdevCode);
         return true;
     }
     return m_next && m_next->onKey(timestamp, evdevCode, pressed);
@@ -391,7 +397,7 @@ bool AcceleratorFilter::onKey(input::Timestamp timestamp, uint32_t evdevCode, bo
 bool AcceleratorFilter::onSecureKey(input::Timestamp, uint32_t evdevCode, bool pressed)
 {
     const Accelerator accelerator = acceleratorForKey(evdevCode, pressed);
-    if (pressed || evdevCode == m_repeatAccelerator.evdevCode())
+    if (pressed || evdevCode == m_repeatCode)
         stopRepeat();
     // The lock screen gets the layout shortcut and the system keys, nothing else.
     if (switchLayoutForKey(true))
@@ -400,7 +406,7 @@ bool AcceleratorFilter::onSecureKey(input::Timestamp, uint32_t evdevCode, bool p
         return false;
     m_controller->process(accelerator);
     if (pressed)
-        startRepeat(accelerator);
+        startRepeat(accelerator, evdevCode);
     return true;
 }
 

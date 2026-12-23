@@ -67,6 +67,11 @@ public:
     // their own symbols.
     uint32_t latinKeysym(uint32_t evdevCode) const;
 
+    // For compositor shortcuts only: prefer the active group's symbols. An
+    // alternate script can borrow a letter or digit from the first configured
+    // Latin group, or from US when none is configured. Never changes XKB state.
+    uint32_t shortcutKeysym(uint32_t evdevCode, uint32_t base) const;
+
     // Uses Shift and the layout's AltGr at most, fewest modifiers first; nothing when no key types it.
     std::optional<KeyStroke> keyStroke(uint32_t keysym) const;
 
@@ -118,6 +123,7 @@ private:
         std::unique_ptr<xkb_keymap, KeymapDeleter> handle;
         // The layout IDs in group order; empty for the built-in default.
         std::vector<std::string> layouts;
+        std::vector<xkb_layout_index_t> latinGroups;
     };
     using SharedKeymap = std::shared_ptr<const Keymap>;
     using State = std::unique_ptr<xkb_state, StateDeleter>;
@@ -140,6 +146,7 @@ private:
     // Returns whether the effective group changed.
     bool setGroup(xkb_layout_index_t group);
     bool setLock(const char *name, bool enabled);
+    uint32_t usBaseKeysym(uint32_t evdevCode, uint32_t fallback) const;
 
     std::unique_ptr<xkb_context, ContextDeleter> m_context;
     SharedKeymap m_keymap;

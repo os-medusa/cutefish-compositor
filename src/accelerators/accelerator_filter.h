@@ -94,7 +94,7 @@ private:
     // compositor's. `secure` is the lock screen's path, which has no inhibitor.
     bool switchLayoutForKey(bool secure);
 
-    void startRepeat(const Accelerator &accelerator);
+    void startRepeat(const Accelerator &accelerator, uint32_t code);
     void stopRepeat();
     void onRepeat();
 
@@ -121,6 +121,7 @@ private:
     input::KeyRepeatSettings m_repeatSettings;
     base::Timer m_repeatTimer;
     Accelerator m_repeatAccelerator;
+    uint32_t m_repeatCode = 0;
 };
 
 } // namespace cutefish::accelerators
