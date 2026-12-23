@@ -303,9 +303,30 @@ TEST_F(IdleNotifyProtocolTest, SurfaceVisibilityAndResourceLifetimes)
     EXPECT_FALSE(inhibition.inhibited());
     ASSERT_EQ(compositor.surfaces().size(), 1u);
     auto *model = compositor.surfaces().front();
+    const base::Rect view(0, 0, 40, 40);
+    compositor.setOutputViews({{"output", view, {}}});
     auto buffer = std::make_shared<Buffer>();
     model->attach(buffer, {});
     model->commit();
+    EXPECT_TRUE(inhibition.inhibited());
+    class Cover : public scene::Node {
+        bool occludesViewport(const base::Rect &viewport) const override
+        {
+            return absoluteGeometry().contains(viewport);
+        }
+    };
+    auto *cover = scene.root()->addChild(std::make_unique<Cover>());
+    cover->setGeometry(view);
+    inhibition.sceneChanged();
+    EXPECT_FALSE(inhibition.inhibited());
+    cover->setVisible(false);
+    inhibition.sceneChanged();
+    EXPECT_TRUE(inhibition.inhibited());
+    compositor.setUnlitViews({"output"});
+    inhibition.sceneChanged();
+    EXPECT_FALSE(inhibition.inhibited());
+    compositor.setUnlitViews({});
+    inhibition.sceneChanged();
     EXPECT_TRUE(inhibition.inhibited());
     model->setHidden(true);
     inhibition.sceneChanged();

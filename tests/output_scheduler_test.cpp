@@ -15,6 +15,7 @@
 #include "render/output_scheduler.h"
 #include "scene/node.h"
 #include "scene/surface_node.h"
+#include "scene/window_animation.h"
 #include "shm_test_util.h"
 #include "wm/window.h"
 #include "wm/window_manager.h"
@@ -911,6 +912,60 @@ TEST_F(ScheduledSceneTest, AnOutputOwesAFrameOnlyToSurfacesItShows)
     s->commit();
     s->node()->setVisible(false);
     EXPECT_FALSE(compositor.awaitsFrame(bounds));
+}
+
+TEST_F(ScheduledSceneTest, CoveredCallbackWaitsForRevealButNotForAnUncoveredOutput)
+{
+    using namespace cutefish;
+    auto s = surface();
+    // Half of this surface can also be shown on the right display.
+    const base::Rect left(0, 0, 16, 16), right(16, 0, 16, 16);
+    compositor.setOutputViews({{"left", left, {}}, {"right", right, {}}});
+    s->setPosition({8, 0});
+    auto *window = static_cast<scene::WindowAnimation *>(
+            root.addChild(std::make_unique<scene::WindowAnimation>()));
+    window->setGeometry(left);
+    window->finish();
+    auto *cover = static_cast<scene::SurfaceNode *>(
+            window->addChild(std::make_unique<scene::SurfaceNode>()));
+    cover->setGeometry(left);
+    std::vector<uint8_t> pixels(16 * 16 * 4, 255);
+    cover->setTexture(renderer.createTexture(left.size(), pixels.data(), 64, render::PixelFormat::Rgba8888));
+    cover->setOpaque(true);
+    ASSERT_TRUE(window->occludesViewport(left));
+
+    int done = 0;
+    s->requestFrameCallback([&](auto t) { if (t) ++done; });
+    s->commit();
+    EXPECT_FALSE(compositor.awaitsFrame(left));
+    EXPECT_TRUE(compositor.awaitsFrame(right));
+    EXPECT_TRUE(s->isShownOnAnyOutput());
+    compositor.setUnlitViews({"right"});
+    EXPECT_FALSE(s->isShownOnAnyOutput());
+    compositor.frameSubmittedForOutput(left, 10);
+    compositor.frameDrawn(0, 10);
+    EXPECT_EQ(done, 0);
+    EXPECT_EQ(s->committedFrameCallbackCount(), 1u);
+
+    // A live window capture can sample behind the cover. It does not mean the
+    // app is visible to the user or entitled to keep the displays awake.
+    compositor.setExtraVisibility([](const scene::Node &, auto use) {
+        return use == compositor::Compositor::VisibilityUse::FrameCallbacks;
+    });
+    EXPECT_TRUE(compositor.awaitsFrame(left));
+    EXPECT_FALSE(s->isShownOnAnyOutput());
+    compositor.setExtraVisibility({});
+
+    // No second client commit: the cover becoming translucent releases the
+    // already pending callback, once, even for a surface spanning two outputs.
+    cover->setAlpha(.5f);
+    EXPECT_TRUE(compositor.awaitsFrame(left));
+    EXPECT_TRUE(s->isShownOnAnyOutput());
+    compositor.frameSubmittedForOutput(left, 11);
+    compositor.frameDrawn(0, 11);
+    compositor.frameSubmittedForOutput(right, 12);
+    compositor.frameDrawn(0, 12);
+    EXPECT_EQ(done, 1);
 }
 
 TEST_F(ScheduledSceneTest, OnlySurfacesThatMovedAreReportedForOutputUpdates)

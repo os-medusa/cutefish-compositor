@@ -978,6 +978,17 @@ bool CompositorShell::initWayland()
     }
 
     auto *imageCapture = m_globals->imageCapture();
+    m_compositor.setExtraVisibility([this, imageCapture](const scene::Node &node,
+                                                        compositor::Compositor::VisibilityUse use) {
+        // These effects draw windows separately from their normal scene position.
+        if (m_overviewNode->isActive() || m_deskSwitchNode->isActive() || m_windowMoveNode->isActive())
+            return true;
+        return use == compositor::Compositor::VisibilityUse::FrameCallbacks
+                && imageCapture->needsSurfaceFrames(node);
+    });
+    m_compositorSubscriptions.push_back(m_compositor.outputVisibilityChanged.connect([this] {
+        scheduleSceneSync();
+    }));
     imageCapture->setCaptureAllowed([this] {
         return m_sessionController.allowsCapture();
     });
@@ -1498,6 +1509,7 @@ bool CompositorShell::notifyReady()
 
 CompositorShell::~CompositorShell()
 {
+    m_compositor.setExtraVisibility({});
     m_decorationTheme.removeObserver(this);
     m_seat.removeObserver(this);
     // Input stops before the clients do: a pointer or keyboard must not be

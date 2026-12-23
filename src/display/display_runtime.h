@@ -153,6 +153,7 @@ private:
     void startStartupCover();
     void updateCursorTargets();
     void updateOutputColorModes();
+    void updateLitViews();
     backend::DrmOutput *nativeOutput(const DisplayId &id) const;
     std::vector<DisplayId> activeHdrOutputs() const;
     void rememberHdrReversions(const std::vector<DisplayId> &outputs, const char *reason);

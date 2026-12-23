@@ -379,6 +379,7 @@ public:
     size_t inFlightFrameCallbackCount() const { return m_inFlightFrameCallbacks.size(); }
 
     bool awaitsFrame() const;
+    bool isShownOnAnyOutput() const;
 
     // Returns whether that changed since the last call.
     bool updatePlacement();

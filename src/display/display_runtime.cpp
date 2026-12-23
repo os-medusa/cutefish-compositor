@@ -1327,6 +1327,7 @@ ConfigurationResult DisplayRuntime::setPower(const std::vector<DisplayId> &displ
     if (wakeOnInput.empty())
         resetWakeRetry();
     powerStates = std::move(next);
+    updateLitViews();
     if (changedActive.empty())
         return {true, false, {}, displayManager.applied()};
     // With every display off nothing draws, so closing windows finish now.
@@ -1351,6 +1352,19 @@ void DisplayRuntime::requireNativeRecovery()
     displayManager.clearApplied(displayManager.hardware()->topologyGeneration);
     if (backend)
         backend->invalidateOutputsLater();
+}
+
+void DisplayRuntime::updateLitViews()
+{
+    std::vector<std::string> unlit;
+    if (displayManager.applied()) {
+        for (const auto &logical : displayManager.applied()->logicalDisplays) {
+            if (std::all_of(logical.destinations.begin(), logical.destinations.end(),
+                            [this](const auto &id) { return isPoweredOff(id); }))
+                unlit.push_back(logical.id.value());
+        }
+    }
+    compositor.setUnlitViews(std::move(unlit));
 }
 
 void DisplayRuntime::updateOutputColorModes()
@@ -1409,6 +1423,7 @@ void DisplayRuntime::updateCursorTargets()
 
 void DisplayRuntime::publish()
 {
+    updateLitViews();
     updateOutputColorModes();
     if (!displayManager.applied()) {
         // Unpublished, not gone: the wl_output globals stay announced until a

@@ -9,6 +9,8 @@
 #define CUTEFISH_COMPOSITOR_COMPOSITOR_H_
 
 #include <cstdint>
+#include <functional>
+#include <utility>
 #include <memory>
 #include <string>
 #include <unordered_map>
@@ -100,6 +102,16 @@ public:
 
     bool awaitsFrame(const base::Rect &viewport) const;
 
+    enum class VisibilityUse { OnScreen, FrameCallbacks };
+    // Overview/transition previews and window capture can sample windows outside
+    // normal stacking. Capturing a window is not itself grounds to inhibit idle.
+    using ExtraVisibility = std::function<bool(const scene::Node &, VisibilityUse)>;
+    void setExtraVisibility(ExtraVisibility extra) { m_extraVisibility = std::move(extra); }
+    bool isShownOnAnyOutput(const Surface &surface) const;
+    // Wayland output membership and preferred scale do not change on DPMS.
+    void setUnlitViews(std::vector<std::string> ids);
+    base::Signal<> outputVisibilityChanged;
+
     // Null in tests that only exercise protocol behavior.
     scene::Node *surfaceContainer() const { return m_surfaceContainer; }
 
@@ -147,6 +159,9 @@ public:
 private:
     OutputScale m_outputScale;
     std::vector<OutputView> m_outputViews;
+    bool m_haveOutputViews = false;
+    std::vector<std::string> m_unlitViews;
+    ExtraVisibility m_extraVisibility;
     scene::Node *m_surfaceContainer = nullptr;
     scene::Node *m_inputMethodContainer = nullptr;
     render::DmaBufDevice *m_dmaBufDevice = nullptr;

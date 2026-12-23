@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <limits>
+#include <unordered_set>
 
 #include "compositor/dmabuf_buffer.h"
 #include "compositor/shm_pool.h"
@@ -36,6 +37,42 @@ bool containsNonNull(const base::Rect &outer, const base::Rect &inner)
     };
     return !null(outer) && !null(inner) && outer.contains(inner);
 }
+
+// Share the renderer's full-viewport occlusion proof, rather than deciding from
+// window rectangles (which know nothing about blur, shaped windows or transitions).
+// This is one read-only traversal per parent per query batch; no stale pointers or
+// obscuration decisions are retained across commits, stacking changes or outputs.
+class ViewportCoverage
+{
+public:
+    explicit ViewportCoverage(const base::Rect &viewport) : m_viewport(viewport) {}
+
+    bool covered(const scene::Node &node)
+    {
+        for (const scene::Node *part = &node; part->parent(); part = part->parent()) {
+            auto *parent = part->parent();
+            if (m_visited.insert(parent).second) {
+                bool blocked = false;
+                const auto &siblings = parent->children();
+                for (auto it = siblings.rbegin(); it != siblings.rend(); ++it) {
+                    const auto *sibling = *it;
+                    if (blocked)
+                        m_hidden.insert(sibling);
+                    else if (sibling->isVisible() && sibling->occludesViewport(m_viewport))
+                        blocked = true;
+                }
+            }
+            if (m_hidden.contains(part))
+                return true;
+        }
+        return false;
+    }
+
+private:
+    base::Rect m_viewport;
+    std::unordered_set<const scene::Node *> m_visited;
+    std::unordered_set<const scene::Node *> m_hidden;
+};
 
 } // namespace
 
@@ -107,15 +144,27 @@ void Compositor::updateTextures(render::Renderer &renderer)
 
 void Compositor::frameSubmitted(uint64_t generation)
 {
+    if (generation && m_haveOutputViews) {
+        for (const auto &output : m_outputViews) {
+            if (std::find(m_unlitViews.begin(), m_unlitViews.end(), output.id) == m_unlitViews.end())
+                frameSubmittedForOutput(output.bounds, generation);
+        }
+        return;
+    }
     for (Surface *surface : m_surfaces)
         surface->frameSubmitted(generation);
 }
 
 void Compositor::frameSubmittedForOutput(const base::Rect &viewport, uint64_t generation)
 {
+    ViewportCoverage coverage(viewport);
     for (Surface *surface : m_surfaces) {
         const auto *node = surface->node();
-        if (node && node->absoluteGeometry().intersects(viewport))
+        if (!surface->committedFrameCallbackCount() || !node || !node->isEffectivelyVisible()
+            || !node->absoluteGeometry().intersects(viewport))
+            continue;
+        if (!coverage.covered(*node)
+            || (m_extraVisibility && m_extraVisibility(*node, VisibilityUse::FrameCallbacks)))
             surface->frameSubmitted(generation);
     }
 }
@@ -173,10 +222,12 @@ void Compositor::setOutputScale(OutputScale scale)
 
 void Compositor::setOutputViews(std::vector<OutputView> outputs)
 {
+    m_haveOutputViews = true;
     if (m_outputViews == outputs)
         return;
     m_outputViews = std::move(outputs);
     outputViewsChanged();
+    outputVisibilityChanged();
     refreshOutputScales();
     scheduleRepaint();
 }
@@ -206,10 +257,38 @@ bool Compositor::awaitsFrame(const base::Rect &viewport) const
 {
     if (m_contentProducer && m_contentProducer->hasPendingContent(viewport))
         return true;
+    ViewportCoverage coverage(viewport);
     return std::any_of(m_surfaces.begin(), m_surfaces.end(), [&](const Surface *surface) {
         const auto *node = surface->node();
-        return node && node->absoluteGeometry().intersects(viewport) && surface->awaitsFrame();
+        return node && surface->awaitsFrame() && node->absoluteGeometry().intersects(viewport)
+                && (!coverage.covered(*node)
+                    || (m_extraVisibility && m_extraVisibility(*node, VisibilityUse::FrameCallbacks)));
     });
+}
+
+void Compositor::setUnlitViews(std::vector<std::string> ids)
+{
+    if (m_unlitViews == ids)
+        return;
+    m_unlitViews = std::move(ids);
+    outputVisibilityChanged();
+}
+
+bool Compositor::isShownOnAnyOutput(const Surface &surface) const
+{
+    const auto *node = surface.node();
+    if (!surface.isMapped() || !node || !node->isEffectivelyVisible())
+        return false;
+    const auto bounds = node->absoluteGeometry();
+    for (const auto &output : m_outputViews) {
+        if (!bounds.intersects(output.bounds)
+            || std::find(m_unlitViews.begin(), m_unlitViews.end(), output.id) != m_unlitViews.end())
+            continue;
+        if (!ViewportCoverage(output.bounds).covered(*node)
+            || (m_extraVisibility && m_extraVisibility(*node, VisibilityUse::OnScreen)))
+            return true;
+    }
+    return false;
 }
 
 uint32_t Compositor::preferredScaleFor(const Surface *surface) const

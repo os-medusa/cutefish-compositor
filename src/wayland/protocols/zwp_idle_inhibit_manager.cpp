@@ -51,8 +51,7 @@ public:
 private:
     void update()
     {
-        const bool active = m_surface && m_surface->isMapped() && !m_surface->isHidden()
-                && m_surface->node()->isEffectivelyVisible();
+        const bool active = m_surface && m_surface->isShownOnAnyOutput();
         if (active == m_active)
             return;
         m_active = active;

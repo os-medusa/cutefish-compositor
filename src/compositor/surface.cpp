@@ -1290,6 +1290,11 @@ bool Surface::awaitsFrame() const
     return !m_state.frameCallbacks.empty() || (presentation && presentation->isPending());
 }
 
+bool Surface::isShownOnAnyOutput() const
+{
+    return m_compositor && m_compositor->isShownOnAnyOutput(*this);
+}
+
 bool Surface::updatePlacement()
 {
     Placement current;
