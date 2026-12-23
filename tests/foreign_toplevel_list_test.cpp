@@ -24,6 +24,7 @@
 #include "input/seat.h"
 #include "scene/node.h"
 #include "scene/scene.h"
+#include "scene/window_animation.h"
 #include "shm_test_util.h"
 #include "wayland/protocols/foreign_toplevel_list.h"
 #include "wayland/protocols/image_capture.h"
@@ -412,6 +413,11 @@ TEST_F(ForeignToplevelListTest, WindowCaptureWaitsForVisibleAndChangedSourceCont
             {"eDP-1", kOutput, {2000, 1600}, 2, 0, 17, base::Rect(0, 0, 2000, 1600)});
 
     auto *window = makeWindow(base::Rect(100, 50, 300, 200));
+    // The first draw would otherwise start the opening animation. Test a
+    // genuinely stationary window without relying on wall-clock timing.
+    auto *animation = dynamic_cast<scene::WindowAnimation *>(window->node());
+    ASSERT_NE(animation, nullptr);
+    animation->finish();
     ASSERT_TRUE(roundtrip());
     ASSERT_EQ(handles.size(), 1u);
     ASSERT_NE(toplevelSources, nullptr);
