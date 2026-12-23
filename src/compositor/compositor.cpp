@@ -53,7 +53,7 @@ public:
             auto *parent = part->parent();
             const auto &siblings = parent->children();
             // The topmost (often only) child cannot be hidden by a sibling.
-            if (siblings.back() == part)
+            if (siblings.empty() || siblings.back() == part)
                 continue;
             if (m_visited.insert(parent).second) {
                 bool blocked = false;
