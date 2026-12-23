@@ -1283,7 +1283,7 @@ ConfigurationResult DisplayRuntime::configureExact(const DisplayConfiguration &c
                         "A native HDR10 output is required", {request.display}}, std::nullopt};
     if (backend) {
         std::vector<cutefish::backend::DrmOutput::Configuration> changes;
-        std::set<DisplayId> deferForStartup;
+        std::set<DisplayId> deferredHdr;
         bool layoutChanged = false;
         bool changed = false;
         for (size_t index = 0; index < backend->allOutputs().size(); ++index) {
@@ -1331,11 +1331,11 @@ ConfigurationResult DisplayRuntime::configureExact(const DisplayConfiguration &c
                 const bool restoringLayout = displayManager.applied() &&
                         displayManager.applied()->logicalDisplays.empty();
                 const bool held = color.hdr && (
-                        (suspendedColor.contains(id) && (secureScanout ||
+                        ((suspendedColor.contains(id) || configuration.restoringPreview) && (secureScanout ||
                          !colorTransform.isIdentity() || starting)) ||
                         (starting && restoringLayout && experimentalHdrEnabled && output->supportsHdr()));
-                if (held && starting && !suspendedColor.contains(id))
-                    deferForStartup.insert(id);
+                if (enabled && held)
+                    deferredHdr.insert(id);
                 const bool hdr = enabled && !blanked && color.hdr && !held;
                 if (hdr) {
                     const bool unsafeClone = std::ranges::any_of(configuration.mirrorGroups, [&](const auto &group) {
@@ -1401,8 +1401,8 @@ ConfigurationResult DisplayRuntime::configureExact(const DisplayConfiguration &c
                 if (!request.enabled || (request.color && !request.color->hdr))
                     suspendedColor.erase(request.display);
             }
-            suspendedColor.insert(deferForStartup.begin(), deferForStartup.end());
-            if (!deferForStartup.empty())
+            suspendedColor.insert(deferredHdr.begin(), deferredHdr.end());
+            if (!deferredHdr.empty() && isStartupCoverShowing())
                 startupColorPending = true;
             for (const auto &change : changes)
                 if (!change.output->hdrActive())

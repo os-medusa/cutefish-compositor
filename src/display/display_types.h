@@ -220,6 +220,7 @@ struct DisplayConfiguration {
     std::vector<std::vector<DisplayId>> mirrorGroups;
     // Internal recovery policy; never accepted from IPC or persisted.
     bool allowModeFallback = false;
+    bool restoringPreview = false;
 };
 
 struct LogicalDisplay {

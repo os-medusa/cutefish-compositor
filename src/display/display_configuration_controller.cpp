@@ -311,6 +311,7 @@ std::string DisplayConfigurationController::startRevert(DisplayErrorCode reason,
     }
     const uint64_t revision = m_manager->applied() ? m_manager->applied()->revision : 0;
     preview.rollbackRequest.base.appliedRevision = revision;
+    preview.rollbackRequest.restoringPreview = true;
     m_configurator.apply(
             *hardware, revision, preview.rollbackRequest,
             [this, operationToken, preview, reason, failedOperation,

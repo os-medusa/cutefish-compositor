@@ -435,6 +435,8 @@ void DisplayConfigService::addMethods()
         }
         const auto result = m_writeHdr ? m_writeHdr(id, enabled)
                                        : HdrRequestResult {false, hdrUnavailable()};
+        if (result.accepted)
+            m_manager->recordHdrPreference(id, enabled);
         call.reply(result.accepted, hdrToWire(id, result.state));
         if (result.accepted)
             notifyOutputColorChanged(id.value());
