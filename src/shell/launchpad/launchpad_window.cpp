@@ -39,8 +39,8 @@ LaunchpadWindow::LaunchpadWindow(Shell *shell, std::unique_ptr<Launchpad> launch
     LaunchpadModel &model = m_launchpad->applications();
     model.clearNewInstalled(m_launchpad->takeOpenedApplications());
     m_subscriptions.push_back(model.applicationLaunched.connect([this] { m_launchpad->hide(); }));
-    m_subscriptions.push_back(m_view->dismissRequested.connect([this] { m_launchpad->hide(); }));
     m_subscriptions.push_back(m_shell->outputsChanged.connect([this] { updateGeometry(); }));
+    m_subscriptions.push_back(m_shell->windowManager()->exclusiveZonesChanged.connect([this] { updateGeometry(); }));
     if (m_dock)
         m_subscriptions.push_back(m_dock->primaryGeometryChanged.connect([this] { updateGeometry(); }));
 
@@ -63,30 +63,37 @@ void LaunchpadWindow::updateGeometry()
     const Shell::Output *output = m_shell->output({});
     if (!output)
         return;
-    m_window->setOutput(output->name);
-    m_window->setGeometry(output->bounds);
-    m_wallpaper->setSurfaceSize(output->pixelSize);
-
-    LaunchpadMetrics::Margins margins;
+    base::Rect available = m_shell->workArea(*output);
     const base::Rect dock = m_dock && m_dock->primaryGeometry ? m_dock->primaryGeometry() : base::Rect();
-    if (!dock.isEmpty()) {
-        switch (m_dock->settings().direction()) {
-        case DockSettings::Left:
-            margins.left = dock.width();
-            break;
-        case DockSettings::Right:
-            margins.right = dock.width();
-            break;
-        case DockSettings::Bottom:
-            margins.bottom = dock.height();
-            break;
+    const auto side = m_dock ? m_dock->settings().direction() : DockSettings::Bottom;
+    // A floating/autohiding dock may occupy space without an exclusive zone.
+    // Trim to its inner edge, not by its size: a reserved zone may already cover it.
+    base::Rect room = available;
+    if (room.intersects(dock)) {
+        switch (side) {
+        case DockSettings::Bottom: room.setBottom(dock.top()); break;
+        case DockSettings::Left: room.setLeft(dock.right()); break;
+        case DockSettings::Right: room.setRight(dock.left()); break;
         }
     }
-    m_view->setMargins(margins);
+    if (room.isEmpty())
+        room = available;
+    const int gap = std::min({12, room.width() / 10, room.height() / 10});
+    room = room.adjusted(gap, gap, -gap, -gap);
+    const int w = std::max(1, std::min(800, room.width()));
+    const int h = std::max(1, std::min(500, room.height()));
+    const int x = side == DockSettings::Left ? room.left() : side == DockSettings::Right ? room.right() - w
+                                                                                         : room.x() + (room.width() - w) / 2;
+    const int y = side == DockSettings::Bottom ? room.bottom() - h : room.y() + (room.height() - h) / 2;
+    m_window->setOutput(output->name);
+    const bool resized = m_window->size() != base::Size(w, h);
+    m_window->setGeometry({x, y, w, h});
+    if (resized)
+        m_window->setBackgroundBlur({0, 0, w, h}, LaunchpadMetrics::kPanelRadius);
+    m_wallpaper->setSurfaceSize({std::max(1, int(std::ceil(w * output->scale))),
+                                 std::max(1, int(std::ceil(h * output->scale)))});
     m_view->preloadIcons();
-
-    base::Rect available = m_shell->workArea(*output);
-    available.translate(-output->bounds.x(), -output->bounds.y());
+    available.translate(-x, -y);
     m_view->setAvailableGeometry(ui::RectF {double(available.x()), double(available.y()),
                                             double(available.width()), double(available.height())});
 }

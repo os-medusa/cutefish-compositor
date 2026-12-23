@@ -15,60 +15,49 @@ static int jsRound(double value)
     return int(std::floor(value + 0.5));
 }
 
-static int clampRound(int low, int high, double value)
-{
-    return std::max(low, std::min(high, jsRound(value)));
-}
-
-LaunchpadMetrics LaunchpadMetrics::compute(const base::Size &surface, const Margins &margins)
+LaunchpadMetrics LaunchpadMetrics::compute(const base::Size &surface)
 {
     LaunchpadMetrics m;
     m.width = surface.width();
     m.height = surface.height();
-    m.margins = margins;
-    const double w = m.width;
-    const double h = m.height;
+    m.outerMarginH = std::min(18, m.width / 16);
+    m.outerMarginV = std::min(14, m.height / 18);
+    m.sectionSpacing = 8;
+    m.searchPixelSize = 13;
+    m.searchIconSize = 16;
+    m.indicatorDotSize = 7;
+    m.notFoundPixelSize = 16;
+    const int left = m.outerMarginH;
+    const int top = m.outerMarginV;
+    m.content = {left, top, std::max(0, m.width - 2 * left),
+                 std::max(0, m.height - 2 * top)};
 
-    m.outerMarginH = clampRound(16, 96, w * 0.035);
-    m.outerMarginV = clampRound(16, 64, h * 0.035);
-    m.sectionSpacing = clampRound(10, 48, h * 0.025);
-    m.searchPixelSize = clampRound(12, 22, h * 0.017);
-    m.searchFieldWidth = jsRound(std::max(240.0, std::min(w * 0.22, h * 0.42)));
-    m.searchFieldHeight = jsRound(m.searchPixelSize * 2.3);
-    m.searchIconSize = jsRound(m.searchFieldHeight * 0.44);
-    m.indicatorDotSize = clampRound(9, 14, h * 0.0115);
-    m.notFoundPixelSize = clampRound(20, 48, h * 0.035);
+    const int cw = m.content.width(), ch = m.content.height();
+    const int header = std::min(32, ch / 7);
+    m.searchFieldWidth = cw;
+    m.searchFieldHeight = std::min(38, ch / 5);
+    m.searchRow = {left, m.content.bottom() - m.searchFieldHeight, cw, m.searchFieldHeight};
+    const int sidebar = cw >= 624 ? std::clamp(cw / 4, 155, 190) : 0;
+    const int inset = sidebar ? sidebar + 16 : 0;
+    m.sidebar = {left, top, sidebar, std::max(0, m.searchRow.y() - top - 12)};
+    m.gridHeader = {left + inset, top, cw - inset, header};
+    m.indicatorRow = {m.gridHeader.x(), m.searchRow.y() - std::min(24, ch / 9),
+                      m.gridHeader.width(), std::min(20, ch / 12)};
+    m.gridArea = {m.gridHeader.x(), m.gridHeader.bottom(), m.gridHeader.width(),
+                  std::max(0, m.indicatorRow.y() - m.gridHeader.bottom())};
 
-    const int left = m.outerMarginH + margins.left;
-    const int top = m.outerMarginV + margins.top;
-    const int right = m.outerMarginH + margins.right;
-    const int bottom = m.outerMarginV + margins.bottom;
-    m.content = base::Rect(left, top, std::max(0, m.width - left - right),
-                           std::max(0, m.height - top - bottom));
-    m.searchRow = base::Rect(m.content.x(), m.content.y(), m.content.width(), m.searchFieldHeight);
-    m.indicatorRow = base::Rect(m.content.x(), m.content.y() + m.content.height() - m.indicatorDotSize,
-                                m.content.width(), m.indicatorDotSize);
-    const int gridTop = m.searchRow.y() + m.searchRow.height() + m.sectionSpacing;
-    const int gridBottom = m.indicatorRow.y() - m.sectionSpacing;
-    m.gridArea = base::Rect(m.content.x(), gridTop, m.content.width(), std::max(0, gridBottom - gridTop));
-
-    const int gw = m.gridArea.width();
-    const int gh = m.gridArea.height();
-    m.columns = gw < 720 ? 4 : gw < 1100 ? 5 : gw < 1500 ? 6 : gw < 2000 ? 7 : gw < 2800 ? 8 : 9;
-    m.rows = gh < 420 ? 2 : gh < 620 ? 3 : gh < 880 ? 4 : gh < 1440 ? 5 : 6;
-    m.pageCount = std::max(1, m.columns * m.rows);
-
-    m.cellWidth = std::max(64, int(std::floor(gw * kContentWidthRatio / m.columns)));
-    m.cellHeight = std::max(64, int(std::floor(double(gh) / m.rows)));
-    m.labelPixelSize = clampRound(11, 18, m.cellWidth * 0.073);
-    m.labelLineHeight = jsRound(m.labelPixelSize * 1.3);
-    m.iconSize = std::max(32, std::min({192, jsRound(m.cellWidth * 0.48),
-                                        int(std::floor((m.cellHeight - m.labelLineHeight) / 1.5))}));
-    m.cellSpacing = std::max(6, jsRound(m.iconSize * 0.1));
-    m.cellPaddingV = int(std::floor(
-            (m.cellHeight - m.iconSize - m.cellSpacing - m.labelLineHeight) / 2.0));
-    m.selectionWidth = jsRound(m.iconSize * 1.44);
-    m.selectionPadding = jsRound((m.selectionWidth - m.iconSize) / 2.0);
+    m.columns = std::clamp(m.gridArea.width() / 88, 1, 6);
+    m.rows = std::clamp(m.gridArea.height() / 84, 1, 4);
+    m.pageCount = m.columns * m.rows;
+    m.cellWidth = std::max(1, m.gridArea.width() / m.columns);
+    m.cellHeight = std::max(1, m.gridArea.height() / m.rows);
+    m.labelPixelSize = 12;
+    m.labelLineHeight = 16;
+    m.iconSize = std::max(1, std::min({46, m.cellWidth - 8, m.cellHeight - 28}));
+    m.cellSpacing = 5;
+    m.cellPaddingV = std::max(0, (m.cellHeight - m.iconSize - m.cellSpacing - 2 * m.labelLineHeight) / 2);
+    m.selectionWidth = std::max(1, m.cellWidth - 4);
+    m.selectionPadding = 4;
     return m;
 }
 

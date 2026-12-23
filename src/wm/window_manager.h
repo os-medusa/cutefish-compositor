@@ -346,6 +346,7 @@ public:
 private:
     bool hasApplicationWindow(int64_t process) const;
 
+    bool dismissLaunchpadOutside(const base::PointF &location);
     bool isInputMethodPress(const base::PointF &location) const;
 
     void insertIntoStackingOrder(Window *window);

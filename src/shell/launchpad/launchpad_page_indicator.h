@@ -22,6 +22,7 @@ public:
 
     bool acceptsPointer() const override { return m_count > 1; }
 
+    void useThemeInk() { m_themeInk = true; }
     void setDotSize(double size);
     void setDots(int count, int current, bool animate);
 
@@ -39,6 +40,7 @@ private:
     double spacing() const;
     void pick(ui::PointF position);
 
+    bool m_themeInk = false;
     double m_dotSize = 0;
     int m_count = 0;
     int m_current = -1;

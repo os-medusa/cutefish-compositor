@@ -13,12 +13,12 @@
 #include "ui/label.h"
 #include "ui/painter.h"
 #include "ui/path.h"
+#include "ui/theme.h"
 
 using cutefish::i18n::tr;
 
 namespace cutefish::shell {
 
-static const ui::Color kWhite {255, 255, 255, 255};
 static constexpr double kPillScale = 0.985;
 static constexpr double kRimWidth = 4.0 / 216;
 static constexpr double kRimOpacity = 0.3;
@@ -81,7 +81,6 @@ LaunchpadSearchField::LaunchpadSearchField()
     setName("launchpad-search");
     m_field = addChild<Field>(this);
     m_field->setFrameVisible(false);
-    m_field->setTextColor(kWhite);
     m_field->setSelectByMouse(true);
     m_field->onTextChanged = [this] {
         updatePlaceholder();
@@ -92,9 +91,7 @@ LaunchpadSearchField::LaunchpadSearchField()
     m_placeholder = addChild<ui::View>();
     m_placeholder->setOpacity(0.6);
     m_glyph = m_placeholder->addChild<ui::Icon>("search");
-    m_glyph->setColor(kWhite);
     m_label = m_placeholder->addChild<ui::Label>(tr("Search"));
-    m_label->setColor(kWhite);
 }
 
 LaunchpadSearchField::~LaunchpadSearchField() = default;
@@ -190,6 +187,10 @@ void LaunchpadSearchField::layoutPlaceholder()
 
 void LaunchpadSearchField::layout()
 {
+    const auto ink = ui::Theme::current().text;
+    m_field->setTextColor(ink);
+    m_label->setColor(ink);
+    m_glyph->setColor(ink);
     const ui::RectF bounds = localRect();
     const double margin = 12;
     m_field->setTextMargins(m_focused ? margin + m_metrics.searchIconSize + m_metrics.searchIconGap : margin,
@@ -211,14 +212,15 @@ void LaunchpadSearchField::paint(ui::Painter &painter)
     const double radius = pill.height / 2;
     ui::Path shape;
     shape.addRoundedRect(pill, radius, radius);
-    painter.fillPath(shape, kWhite.withAlpha(m_backgroundOpacity));
+    const ui::Color ink = ui::Theme::current().text;
+    painter.fillPath(shape, ink.withAlpha(m_backgroundOpacity * 0.46));
 
     const double inset = std::max(1.0, std::round(pill.height * kRimWidth * scale)) / scale;
     const ui::RectF inner = pill.adjusted(inset, inset, -inset, -inset);
     ui::Path core;
     core.addRoundedRect(inner, radius - inset, radius - inset);
-    const ui::Color edge = kWhite.withAlpha(kRimOpacity);
-    const ui::Color clear = kWhite.withAlpha(0);
+    const ui::Color edge = ink.withAlpha(kRimOpacity * 0.55);
+    const ui::Color clear = ink.withAlpha(0);
     const ui::LinearGradient gradient {{pill.x, pill.y},
                                        {pill.x, pill.bottom()},
                                        {{0, edge}, {0.3, clear}, {0.7, clear}, {1, edge}}};

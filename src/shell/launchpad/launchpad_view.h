@@ -22,6 +22,7 @@
 namespace cutefish::ui {
 class Label;
 class Menu;
+class ListView;
 } // namespace cutefish::ui
 
 namespace cutefish::shell {
@@ -43,7 +44,6 @@ public:
     LaunchpadView(Launchpad &launchpad, LaunchpadWallpaper &wallpaper, ApplicationBadges &badges);
     ~LaunchpadView() override;
 
-    void setMargins(const LaunchpadMetrics::Margins &margins);
     // In window coordinates.
     void setAvailableGeometry(std::optional<ui::RectF> geometry) { m_availableGeometry = geometry; }
     const LaunchpadMetrics &metrics() const { return m_metrics; }
@@ -89,8 +89,6 @@ public:
     void cellClicked(LaunchpadCell *cell, ui::MouseButton button, ui::PointF windowPosition);
     bool startCellDrag(LaunchpadCell *cell, ui::View *icon);
 
-    base::Signal<> dismissRequested;
-
 protected:
     bool acceptsFocus() const override;
     void layout() override;
@@ -132,7 +130,7 @@ private:
     void searchTextChanged();
     bool searchKey(uint32_t key);
     void handleWheel(const ui::ScrollEvent &event);
-    void openMenu(LaunchpadCell *cell, ui::PointF windowPosition);
+    void openMenu(std::string id, ui::PointF windowPosition, LaunchpadCell *source = nullptr);
     void endDrag();
     void requestMove(int to);
     void applyMove();
@@ -143,6 +141,11 @@ private:
     void setMergeTarget(const std::string &id);
     void setHovered(const std::string &id);
     void updateBackdrop();
+    void syncIndex();
+    struct IndexEntry {
+        std::string id, name, icon;
+        bool operator==(const IndexEntry &) const = default;
+    };
     void retranslate();
     void retire(std::unique_ptr<ui::View> view);
 
@@ -151,12 +154,14 @@ private:
     void backgroundReleased(ui::PointF position);
 
     Launchpad &m_launchpad;
-    LaunchpadWallpaper &m_wallpaper;
     ApplicationBadges &m_badges;
-    LaunchpadMetrics::Margins m_margins;
     LaunchpadMetrics m_metrics;
     bool m_shown = false;
 
+    ui::ListView *m_index = nullptr;
+    ui::Label *m_indexTitle = nullptr;
+    ui::Label *m_gridTitle = nullptr;
+    std::vector<IndexEntry> m_indexEntries;
     Pages *m_pagesView = nullptr;
     std::vector<Page *> m_pages;
     std::map<std::string, LaunchpadCell *> m_cells;

@@ -26,6 +26,14 @@ msgid "Enter Password"
 msgstr ""
 
 #: src/auth/auth_view.cpp
+msgid "Enter Response"
+msgstr ""
+
+#: src/auth/auth_view.cpp
+msgid "Continue"
+msgstr ""
+
+#: src/auth/auth_view.cpp
 msgid "Password Required"
 msgstr ""
 
@@ -807,4 +815,16 @@ msgstr ""
 
 #: data/cutefish-overview.desktop
 msgid "overview;windows;desktops;desks;switch;"
+msgstr ""
+
+#: src/shell/launchpad/launchpad_view.cpp
+msgid "Alphabetical"
+msgstr ""
+
+#: src/shell/launchpad/launchpad_view.cpp
+msgid "My apps"
+msgstr ""
+
+#: src/shell/launchpad/launchpad_view.cpp
+msgid "Search results"
 msgstr ""

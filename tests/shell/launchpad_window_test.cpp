@@ -4,9 +4,11 @@
 
 #include <chrono>
 #include <cmath>
+#include <cstdlib>
 #include <functional>
 
 #include <linux/input-event-codes.h>
+#include <xkbcommon/xkbcommon-keysyms.h>
 
 #include <gtest/gtest.h>
 
@@ -24,6 +26,7 @@
 #include "shell/common/app_launcher.h"
 #include "shell/common/count_badge.h"
 #include "shell/common/task_manager.h"
+#include "shell/dock/dock.h"
 #include "shell/launchpad/launchpad.h"
 #include "shell/launchpad/launchpad_cell.h"
 #include "shell/launchpad/launchpad_folder_view.h"
@@ -39,9 +42,13 @@
 #include "shell_test_util.h"
 #include "temporary_directory.h"
 #include "ui/bitmap.h"
+#include "ui/image.h"
 #include "ui/embedded_window.h"
 #include "ui/menu.h"
+#include "ui/list_view.h"
+#include "ui/test_driver.h"
 #include "ui/text_field.h"
+#include "ui/theme.h"
 #include "wm/window.h"
 #include "wm/window_manager.h"
 
@@ -95,7 +102,7 @@ protected:
         shell = std::make_unique<shell::Shell>(environment);
         auto apps = std::make_unique<test::FakeApplications>();
         applications = apps.get();
-        // More than one page at 1440x960 (6 columns, 4 rows).
+        // More than one page of a regular-sized launcher card.
         for (int i = 0; i < 30; ++i) {
             char id[16];
             snprintf(id, sizeof(id), "app%02d", i);
@@ -114,7 +121,7 @@ protected:
     }
 
     // `count` is how many icons the grid shows once it has loaded.
-    void open(int count = 31)
+    void open(int count = 31, shell::Dock *dock = nullptr)
     {
         auto launchpad = std::make_unique<shell::Launchpad>(nullptr, shell->tasks(), shell->launcher(), nullptr,
                                                             directory.filePath("shell.conf"));
@@ -124,7 +131,7 @@ protected:
         background.color = ui::Color::rgb(0x336699);
         wallpaper->setBackground(background);
         launchpadWindow = shell->addComponent(std::make_unique<shell::LaunchpadWindow>(
-                shell.get(), std::move(launchpad), nullptr, wallpaper));
+                shell.get(), std::move(launchpad), dock, wallpaper));
         ASSERT_TRUE(test::runUntil([this, count] { return model().count() == count; }));
         ASSERT_TRUE(test::runUntil([this] { return launchpadWindow->wallpaper().isLoaded(); }));
     }
@@ -151,9 +158,17 @@ protected:
         clock += 10;
     }
 
+    base::PointF normalizedTouch(double x, double y) const
+    {
+        const auto origin = launchpadWindow->window()->geometry().topLeft();
+        return {(origin.x() + x) / kOutput.width(), (origin.y() + y) / kOutput.height()};
+    }
+
+    // Tests specify positions in the menu; the compositor consumes desktop coordinates.
     void move(double x, double y)
     {
-        input.onPointerMotionAbsolute(at(clock), {x, y});
+        const auto origin = launchpadWindow->window()->geometry().topLeft();
+        input.onPointerMotionAbsolute(at(clock), {origin.x() + x, origin.y() + y});
         clock += 10;
     }
 
@@ -195,34 +210,23 @@ protected:
 
 } // namespace
 
-TEST(LaunchpadMetricsTest, FollowsTheQtLauncherAt1080p)
+TEST(LaunchpadMetricsTest, WindowedGridAndSearchFitInLargeAndNarrowCards)
 {
-    shell::LaunchpadMetrics::Margins margins;
-    margins.bottom = 86;
-    const auto m = shell::LaunchpadMetrics::compute({1920, 1080}, margins);
-    EXPECT_EQ(67, m.outerMarginH);
-    EXPECT_EQ(38, m.outerMarginV);
-    EXPECT_EQ(27, m.sectionSpacing);
-    EXPECT_EQ(18, m.searchPixelSize);
-    EXPECT_EQ(422, m.searchFieldWidth);
-    EXPECT_EQ(41, m.searchFieldHeight);
-    EXPECT_EQ(18, m.searchIconSize);
-    EXPECT_EQ(12, m.indicatorDotSize);
-    EXPECT_EQ(38, m.notFoundPixelSize);
-    EXPECT_EQ(base::Rect(67, 46, 1786, 910), m.content);
-    EXPECT_EQ(1786, m.gridArea.width());
-    EXPECT_EQ(803, m.gridArea.height());
-    EXPECT_EQ(7, m.columns);
-    EXPECT_EQ(4, m.rows);
-    EXPECT_EQ(219, m.cellWidth);
-    EXPECT_EQ(200, m.cellHeight);
-    EXPECT_EQ(16, m.labelPixelSize);
-    EXPECT_EQ(21, m.labelLineHeight);
-    EXPECT_EQ(105, m.iconSize);
-    EXPECT_EQ(11, m.cellSpacing);
-    EXPECT_EQ(31, m.cellPaddingV);
-    EXPECT_EQ(151, m.selectionWidth);
-    EXPECT_EQ(23, m.selectionPadding);
+    for (const auto size : {base::Size(800, 500), base::Size(600, 400), base::Size(390, 360)}) {
+        SCOPED_TRACE(size.width());
+        const auto m = shell::LaunchpadMetrics::compute(size);
+        const base::Rect client(size);
+        EXPECT_TRUE(client.contains(m.content));
+        EXPECT_TRUE(client.contains(m.searchRow));
+        EXPECT_TRUE(m.content.contains(m.gridArea));
+        EXPECT_GE(m.searchRow.y(), m.gridArea.bottom());
+        EXPECT_GE(m.columns, 1);
+        EXPECT_GE(m.rows, 1);
+        EXPECT_GE(m.iconSize, 24);
+        EXPECT_TRUE(m.gridArea.contains(m.cellRect(0)));
+        EXPECT_TRUE(m.gridArea.contains(m.cellRect(m.pageCount - 1)));
+        EXPECT_EQ(m.columns * m.rows, m.pageCount);
+    }
 }
 
 TEST(LaunchpadMetricsTest, ArrowsMoveWithinThePageAndTurnItAtTheEdges)
@@ -255,7 +259,7 @@ TEST(LaunchpadWallpaperTest, BlursAsTheProviderDoes)
     EXPECT_EQ(0xffu, image.pixel(30, 0) >> 24);
 }
 
-TEST_F(LaunchpadWindowTest, CoversThePrimaryOutputAndTakesTheKeyboard)
+TEST_F(LaunchpadWindowTest, UsesACompactCardAboveTheBottomEdgeAndTakesTheKeyboard)
 {
     open();
     EXPECT_FALSE(launchpad().isShown());
@@ -265,7 +269,14 @@ TEST_F(LaunchpadWindowTest, CoversThePrimaryOutputAndTakesTheKeyboard)
     wm::Window *window = launchpadWindow->window()->wmWindow();
     ASSERT_NE(nullptr, window);
     EXPECT_EQ(wm::WindowRole::Launchpad, window->role());
-    EXPECT_EQ(kOutput, window->bounds());
+    const base::Rect panel = window->bounds();
+    EXPECT_TRUE(kOutput.contains(panel));
+    EXPECT_LE(panel.width(), 800);
+    EXPECT_LE(panel.height(), 500);
+    EXPECT_LT(panel.bottom(), kOutput.bottom());
+    EXPECT_GT(panel.y(), kMenuBar);
+    EXPECT_NEAR(panel.x() + panel.width() / 2, kOutput.width() / 2, 1);
+    EXPECT_LT(kOutput.bottom() - panel.bottom(), 40);
     EXPECT_TRUE(window->isActive());
     frame();
 
@@ -274,7 +285,8 @@ TEST_F(LaunchpadWindowTest, CoversThePrimaryOutputAndTakesTheKeyboard)
     EXPECT_EQ(4, m.rows);
     EXPECT_EQ(2, view()->pageTotal());
     EXPECT_EQ(0, view()->currentPage());
-    EXPECT_EQ(base::Rect(50, 42, 1340, 884), m.content);
+    EXPECT_TRUE(base::Rect(panel.size()).contains(m.content));
+    EXPECT_GE(m.searchRow.y(), m.gridArea.bottom());
 
     key(KEY_ESC);
     EXPECT_FALSE(launchpad().isShown());
@@ -282,6 +294,169 @@ TEST_F(LaunchpadWindowTest, CoversThePrimaryOutputAndTakesTheKeyboard)
     launchpad().toggle();
     EXPECT_TRUE(launchpad().isShown());
     EXPECT_NE(nullptr, launchpadWindow->window()->wmWindow());
+}
+
+TEST_F(LaunchpadWindowTest, AClickOnTheDesktopOutsideTheCardDismissesIt)
+{
+    open();
+    launchpad().show();
+    frame();
+    // No application window is behind this click to take keyboard focus.
+    click(-2, -2);
+    ASSERT_TRUE(test::runUntil([this] { return !launchpad().isShown(); }));
+    launchpad().show();
+    frame();
+    input.onTouchDown(at(clock), 0, normalizedTouch(-3, -3));
+    input.onTouchUp(at(clock + 50), 0);
+    EXPECT_TRUE(test::runUntil([this] { return !launchpad().isShown(); }));
+}
+
+TEST_F(LaunchpadWindowTest, PlacesTheCardBesideEitherSideDockAndAboveABottomDock)
+{
+    struct DockHost : shell::Component { std::unique_ptr<shell::Dock> dock; };
+    // The stand-in has no visuals or services. The shell owns it until its
+    // launchpad view has gone away, before the task manager is destroyed.
+    auto *host = shell->addComponent(std::make_unique<DockHost>());
+    host->dock = std::make_unique<shell::Dock>(nullptr, shell->tasks(), shell->launcher(),
+                                               directory.filePath("shell.conf"));
+    auto *dock = host->dock.get();
+    ASSERT_TRUE(test::runUntil([&] { return dock->settings().isReady(); }));
+    auto shelf = std::make_shared<base::Rect>(12, 160, 60, 400);
+    dock->primaryGeometry = [shelf] { return *shelf; };
+    dock->settings().setDirection(shell::DockSettings::Left);
+    open(31, dock);
+    launchpad().show();
+    frame();
+    auto panel = launchpadWindow->window()->geometry();
+    EXPECT_GE(panel.x(), shelf->right());
+    EXPECT_LT(panel.x() - shelf->right(), 40);
+    EXPECT_TRUE(kOutput.contains(panel));
+
+    *shelf = base::Rect(kOutput.right() - 72, 160, 60, 400);
+    dock->settings().setDirection(shell::DockSettings::Right);
+    dock->notifyPrimaryGeometryChanged();
+    panel = launchpadWindow->window()->geometry();
+    EXPECT_LE(panel.right(), shelf->x());
+    EXPECT_LT(shelf->x() - panel.right(), 40);
+    EXPECT_TRUE(kOutput.contains(panel));
+
+    *shelf = base::Rect(320, kOutput.bottom() - 74, 800, 62);
+    dock->settings().setDirection(shell::DockSettings::Bottom);
+    dock->notifyPrimaryGeometryChanged();
+    panel = launchpadWindow->window()->geometry();
+    EXPECT_LE(panel.bottom(), shelf->y());
+    EXPECT_LT(shelf->y() - panel.bottom(), 40);
+    EXPECT_TRUE(kOutput.contains(panel));
+}
+
+TEST_F(LaunchpadWindowTest, ResizingToANarrowOutputKeepsTheMenuAndSearchOnscreen)
+{
+    open();
+    launchpad().show();
+    frame();
+    const base::Rect narrow(0, 0, 390, 520);
+    manager.setOutputBounds(narrow);
+    ASSERT_TRUE(test::runUntil([&] {
+        frame();
+        return narrow.contains(launchpadWindow->window()->geometry());
+    }));
+    const auto &m = view()->metrics();
+    EXPECT_TRUE(base::Rect(launchpadWindow->window()->geometry().size()).contains(m.searchRow));
+    ui::TestDriver driver(*launchpadWindow->window()->window(), [](const std::string &error) { ADD_FAILURE() << error; });
+    EXPECT_FALSE(driver.shows("launchpad-alphabetical"));
+    key(KEY_T);
+    ASSERT_TRUE(test::runUntil([this] { return model().count() == 1; }));
+    EXPECT_EQ("terminal", model().rows()[0].id);
+    key(KEY_ESC);
+    EXPECT_FALSE(launchpad().isShown());
+}
+
+TEST_F(LaunchpadWindowTest, AlphabeticalListIgnoresGridOrderAndLaunchesTheLastVisibleRow)
+{
+    // The index must include individual apps inside saved folders, never the folder itself.
+    directory.write("shell.conf", "[Launchpad]\norder=terminal, folder:1, app12\n"
+                    "Folder1/name=Tools\nFolder1/apps=app00, app02\n");
+    applications->add("terminal", "[Desktop Entry]\nType=Application\nName=Terminal\nExec=/nonexistent-test-terminal\n");
+    open(30);
+    launchpad().show();
+    frame();
+    ui::TestDriver driver(*launchpadWindow->window()->window(), [](const std::string &error) { ADD_FAILURE() << error; });
+    auto *list = driver.find<ui::ListView>("launchpad-alphabetical");
+    ASSERT_NE(list, nullptr);
+    ASSERT_TRUE(list->isVisible());
+    EXPECT_EQ("terminal", model().rows().front().id);
+    ASSERT_EQ(31u, list->rowCount());
+    auto *first = list->itemForRow(0);
+    ASSERT_NE(first, nullptr);
+    EXPECT_EQ("launchpad-index:app00", first->name());
+    const auto inside = first->mapToWindow({first->geometry().width / 2, first->geometry().height / 2});
+    click(inside.x, inside.y, BTN_RIGHT);
+    frame();
+    ASSERT_TRUE(view()->isMenuOpen());
+    key(KEY_ESC);
+    frame();
+    ASSERT_FALSE(view()->isMenuOpen());
+    ASSERT_TRUE(launchpad().isShown());
+    list->scrollToRow(30);
+    frame();
+    auto *row = list->itemForRow(30);
+    ASSERT_NE(row, nullptr);
+    EXPECT_EQ("launchpad-index:terminal", row->name());
+    int launches = 0;
+    auto launched = model().applicationLaunched.connect([&] { ++launches; });
+    const auto point = row->mapToWindow({row->geometry().width / 2, row->geometry().height / 2});
+    click(point.x, point.y);
+    EXPECT_EQ(1, launches);
+    EXPECT_FALSE(launchpad().isShown());
+}
+
+TEST_F(LaunchpadWindowTest, DrawsTheWindowedLauncherWithASampleCatalog)
+{
+    // A reproducible preview containing no data from the user's application list.
+    for (int i = 0; i < 30; ++i) {
+        char id[16];
+        snprintf(id, sizeof(id), "app%02d", i);
+        applications->remove(id);
+    }
+    const struct { const char *id; const char *name; const char *icon; } catalog[] = {
+        {"calculator", "Calculator", "cutefish-calculator"}, {"calendar", "Calendar", "calendar"},
+        {"camera", "Camera", "camera-photo"}, {"browser", "Chromium", "chromium"},
+        {"clock", "Clock", "cutefish-clock"}, {"documents", "Documents", "accessories-document-viewer"},
+        {"files", "Files", "system-file-manager"}, {"music", "Music", "cutefish-music"},
+        {"preview", "Preview", "cutefish-preview"}, {"screenshot", "Screenshot", "cutefish-screenshot"},
+        {"settings", "Settings", "preferences-system"}, {"monitor", "System Monitor", "system-monitor"},
+        {"editor", "Text Editor", "text-editor"}, {"video", "Video Player", "cutefish-videoplayer"}
+    };
+    for (const auto &app : catalog)
+        applications->addSimple(app.id, app.name, app.icon);
+    applications->scan();
+    // The saved grid is personal: put Files and Terminal first and file two
+    // utilities together. The index still lists every application by name.
+    directory.write("shell.conf", "[Launchpad]\norder=files, terminal, folder:1, browser\n"
+                    "Folder1/name=Utilities\nFolder1/apps=calculator, screenshot\n");
+    open(int(std::size(catalog))); // + Terminal, - one row for the folder.
+    ASSERT_EQ("files", model().rows()[0].id);
+    ASSERT_EQ("folder:1", model().rows()[2].id);
+    launchpad().show();
+    frames(std::chrono::milliseconds(350));
+    const auto grab = [this](const ui::Theme &theme) {
+        ui::Theme::setCurrent(theme);
+        frame();
+        return launchpadWindow->window()->window()->grab();
+    };
+    const auto previous = ui::Theme::current();
+    const ui::Image light = grab(ui::Theme::light());
+    const ui::Image dark = grab(ui::Theme::dark());
+    ui::Theme::setCurrent(previous);
+    ASSERT_FALSE(light.isNull());
+    ASSERT_FALSE(dark.isNull());
+    EXPECT_EQ(launchpadWindow->window()->geometry().width(), light.width());
+    EXPECT_EQ(launchpadWindow->window()->geometry().height(), light.height());
+    EXPECT_GT(light.pixel(4, light.height() / 2).r, dark.pixel(4, dark.height() / 2).r + 60);
+    if (const char *path = std::getenv("CUTEFISH_LAUNCHPAD_PREVIEW"); path && *path)
+        EXPECT_TRUE(light.savePng(path));
+    if (const char *path = std::getenv("CUTEFISH_LAUNCHPAD_DARK_PREVIEW"); path && *path)
+        EXPECT_TRUE(dark.savePng(path));
 }
 
 TEST_F(LaunchpadWindowTest, ArrowsSelectAndTurnPages)
@@ -299,18 +474,18 @@ TEST_F(LaunchpadWindowTest, ArrowsSelectAndTurnPages)
     key(KEY_RIGHT);
     EXPECT_EQ(24, view()->selectedIndex());
     EXPECT_EQ(1, view()->currentPage());
-    for (int i = 0; i < 40 && view()->contentX() != kOutput.width(); ++i) {
+    for (int i = 0; i < 40 && view()->contentX() != view()->geometry().width; ++i) {
         test::runFor(std::chrono::milliseconds(16));
         frame();
     }
-    EXPECT_EQ(kOutput.width(), view()->contentX());
+    EXPECT_EQ(view()->geometry().width, view()->contentX());
 
     launchpad().hide();
     EXPECT_EQ(-1, view()->selectedIndex());
     launchpad().show();
     EXPECT_EQ(-1, view()->selectedIndex());
     EXPECT_EQ(1, view()->currentPage());
-    EXPECT_EQ(kOutput.width(), view()->contentX());
+    EXPECT_EQ(view()->geometry().width, view()->contentX());
 }
 
 TEST_F(LaunchpadWindowTest, ASearchReturnsToThePageItStartedOn)
@@ -327,7 +502,7 @@ TEST_F(LaunchpadWindowTest, ASearchReturnsToThePageItStartedOn)
 
     view()->searchField()->setText({});
     EXPECT_EQ(1, view()->currentPage());
-    EXPECT_EQ(kOutput.width(), view()->contentX());
+    EXPECT_EQ(view()->geometry().width, view()->contentX());
 
     key(KEY_T);
     ASSERT_TRUE(test::runUntil([this] { return model().count() < 31; }));
@@ -335,7 +510,7 @@ TEST_F(LaunchpadWindowTest, ASearchReturnsToThePageItStartedOn)
     key(KEY_ESC);
     launchpad().show();
     EXPECT_EQ(1, view()->currentPage());
-    EXPECT_EQ(kOutput.width(), view()->contentX());
+    EXPECT_EQ(view()->geometry().width, view()->contentX());
 }
 
 TEST_F(LaunchpadWindowTest, TypingSearchesAndShowsNotFound)
@@ -369,6 +544,27 @@ TEST_F(LaunchpadWindowTest, TypingSearchesAndShowsNotFound)
     key(KEY_ESC);
     EXPECT_FALSE(launchpad().isShown());
     EXPECT_EQ("", search->text());
+}
+
+TEST_F(LaunchpadWindowTest, TypingFromACyrillicLayoutStartsTheSearch)
+{
+    applications->addSimple("clock", "Часы", "cutefish-clock");
+    applications->scan();
+    open(32);
+    launchpad().show();
+    frame();
+    auto *window = static_cast<ui::EmbeddedWindow *>(launchpadWindow->window()->window());
+    // The input stack provides both the layout's keysym and its UTF-8 text.
+    // No host keyboard layout or environment variable is changed by this test.
+    const ui::KeyEvent event {XKB_KEY_Cyrillic_che, KEY_X, "ч"};
+    window->key(event, true);
+    window->key(event, false);
+    ASSERT_TRUE(view()->searchField()->hasFieldFocus());
+    EXPECT_EQ("ч", view()->searchField()->text());
+    ASSERT_TRUE(test::runUntil([this] { return model().count() == 1; }));
+    EXPECT_EQ("clock", model().rows().front().id);
+    key(KEY_ESC);
+    EXPECT_FALSE(launchpad().isShown());
 }
 
 TEST_F(LaunchpadWindowTest, ArrowsMoveThroughTheResultsWhileSearching)
@@ -406,7 +602,7 @@ TEST_F(LaunchpadWindowTest, ArrowsMoveThroughTheResultsWhileSearching)
     EXPECT_EQ("qaq", search->text());
 }
 
-TEST_F(LaunchpadWindowTest, ClicksOutsideTheIconsHideAndRightClicksOpenTheMenu)
+TEST_F(LaunchpadWindowTest, OnlyOutsideTheCardDismissesAndRightClickStillOpensTheMenu)
 {
     open();
     launchpad().show();
@@ -422,7 +618,9 @@ TEST_F(LaunchpadWindowTest, ClicksOutsideTheIconsHideAndRightClicksOpenTheMenu)
 
     const ui::RectF cell = view()->cellRect(0);
     click(cell.x + cell.width / 2, cell.y + cell.height - 4);
-    EXPECT_FALSE(launchpad().isShown());
+    EXPECT_TRUE(launchpad().isShown());
+    click(-3, -3);
+    EXPECT_TRUE(test::runUntil([this] { return !launchpad().isShown(); }));
 }
 
 TEST_F(LaunchpadWindowTest, SwipingFromAnIconTurnsThePageWithoutDraggingIt)
@@ -431,11 +629,10 @@ TEST_F(LaunchpadWindowTest, SwipingFromAnIconTurnsThePageWithoutDraggingIt)
     launchpad().show();
     frame();
     const ui::PointF icon = iconCentre(5);
-    const double y = icon.y / kOutput.height();
-    input.onTouchDown(at(clock), 0, {icon.x / kOutput.width(), y});
+    input.onTouchDown(at(clock), 0, normalizedTouch(icon.x, icon.y));
     for (int i = 1; i <= 10; ++i) {
         clock += 16;
-        input.onTouchMotion(at(clock), 0, {(icon.x - i * 90) / kOutput.width(), y});
+        input.onTouchMotion(at(clock), 0, normalizedTouch(icon.x - i * view()->geometry().width / 18, icon.y));
         input.onTouchFrame(at(clock));
         frame();
     }
@@ -454,7 +651,7 @@ TEST_F(LaunchpadWindowTest, ASecondFingerCannotPickUpTheFirstIcon)
     frame();
     const auto contact = [this](int row) {
         const ui::PointF point = iconCentre(row);
-        return base::PointF(point.x / kOutput.width(), point.y / kOutput.height());
+        return normalizedTouch(point.x, point.y);
     };
     input.onTouchDown(at(clock), 0, contact(1));
     input.onTouchDown(at(clock + 50), 1, contact(2));
@@ -480,15 +677,14 @@ TEST_F(LaunchpadWindowTest, HoldingAnIconStartsATouchDragWithoutMoving)
     launchpad().show();
     frame();
     const ui::PointF icon = iconCentre(1);
-    const double y = icon.y / kOutput.height();
-    input.onTouchDown(at(clock), 0, {icon.x / kOutput.width(), y});
+    input.onTouchDown(at(clock), 0, normalizedTouch(icon.x, icon.y));
     input.onTouchFrame(at(clock));
     EXPECT_TRUE(view()->draggedId().empty());
     ASSERT_TRUE(test::runUntil([this] { return seat.drag()->active(); }));
     EXPECT_EQ(0, seat.drag()->touchId());
     EXPECT_EQ("app01", view()->draggedId());
     EXPECT_FALSE(view()->isMenuOpen());
-    input.onTouchMotion(at(clock + 600), 0, {(icon.x + 25) / kOutput.width(), y});
+    input.onTouchMotion(at(clock + 600), 0, normalizedTouch(icon.x + 25, icon.y));
     test::processPendingEvents();
     EXPECT_EQ("app01", view()->draggedId());
     EXPECT_FALSE(view()->isMenuOpen());
@@ -502,7 +698,8 @@ TEST_F(LaunchpadWindowTest, TheWheelTurnsAPagePerNotchAndTheDotsPage)
     open();
     launchpad().show();
     frame();
-    move(700, 500);
+    const auto centre = iconCentre(1);
+    move(centre.x, centre.y);
     input.onPointerAxis(at(clock), {0, 15}, true);
     clock += 10;
     EXPECT_EQ(1, view()->currentPage());
@@ -616,9 +813,10 @@ TEST_F(LaunchpadWindowTest, ThePictureIsTheDesktopsDecodeShrunkAndBlurred)
     ASSERT_TRUE(test::runUntil([this] {
         return launchpadWindow->wallpaper().isPicture() && !launchpadWindow->wallpaper().image().isNull();
     }));
-    EXPECT_EQ(180, launchpadWindow->wallpaper().image().width());
-    EXPECT_EQ(120, launchpadWindow->wallpaper().image().height());
-    EXPECT_NE(nullptr, wallpaper->cache().cached(directory.filePath("grey.png"), kOutput.size()));
+    const auto panel = launchpadWindow->window()->geometry().size();
+    EXPECT_EQ(std::lround(panel.width() * shell::LaunchpadWallpaper::kQuality), launchpadWindow->wallpaper().image().width());
+    EXPECT_EQ(std::lround(panel.height() * shell::LaunchpadWallpaper::kQuality), launchpadWindow->wallpaper().image().height());
+    EXPECT_NE(nullptr, wallpaper->cache().cached(directory.filePath("grey.png"), panel));
     EXPECT_EQ((ui::Color {77, 77, 77, 255}), launchpadWindow->wallpaper().backdropColor());
 }
 
@@ -756,8 +954,9 @@ TEST_F(LaunchpadWindowTest, DraggedOutOfItsFolderAnApplicationLeavesIt)
     startDrag({cell.x + icon.x + icon.width / 2, cell.y + icon.y + icon.height / 2});
     ASSERT_EQ("app01", view()->draggedId());
 
-    const ui::RectF panel = folder->panelRect();
-    move(panel.x - 30, panel.y + panel.height / 2);
+    // Drop in the grid heading, outside the folder and all merge targets.
+    const auto &heading = view()->metrics().gridHeader;
+    move(heading.x() + heading.width() / 2, heading.y() + 2);
     ASSERT_TRUE(test::runUntil([folder] { return !folder->isOpen(); }));
     EXPECT_EQ("", view()->mergeTargetId());
     EXPECT_EQ("", model().folderOf("app01"));

@@ -819,3 +819,15 @@ msgstr ""
 #: data/cutefish-overview.desktop
 msgid "overview;windows;desktops;desks;switch;"
 msgstr ""
+
+#: src/shell/launchpad/launchpad_view.cpp
+msgid "Alphabetical"
+msgstr "По алфавиту"
+
+#: src/shell/launchpad/launchpad_view.cpp
+msgid "My apps"
+msgstr "Мои приложения"
+
+#: src/shell/launchpad/launchpad_view.cpp
+msgid "Search results"
+msgstr "Результаты поиска"

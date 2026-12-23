@@ -11,20 +11,10 @@ namespace cutefish::shell {
 
 // In logical pixels.
 struct LaunchpadMetrics {
-    struct Margins {
-        int top = 8;
-        int left = 0;
-        int right = 0;
-        int bottom = 0;
-
-        bool operator==(const Margins &) const = default;
-    };
-
-    static LaunchpadMetrics compute(const base::Size &surface, const Margins &margins);
+    static LaunchpadMetrics compute(const base::Size &surface);
 
     int width = 0;
     int height = 0;
-    Margins margins;
 
     int outerMarginH = 0;
     int outerMarginV = 0;
@@ -37,7 +27,10 @@ struct LaunchpadMetrics {
     int indicatorDotSize = 0;
     int notFoundPixelSize = 0;
 
+    static constexpr int kPanelRadius = 18;
     base::Rect content;
+    base::Rect sidebar;
+    base::Rect gridHeader;
     base::Rect searchRow;
     base::Rect gridArea;
     base::Rect indicatorRow;
@@ -46,7 +39,6 @@ struct LaunchpadMetrics {
     int rows = 1;
     // Never zero.
     int pageCount = 1;
-    static constexpr double kContentWidthRatio = 0.86;
     int cellWidth = 64;
     int cellHeight = 64;
     int labelPixelSize = 11;

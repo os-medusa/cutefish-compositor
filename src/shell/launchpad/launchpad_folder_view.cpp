@@ -457,7 +457,7 @@ ui::RectF LaunchpadFolderView::panelRect() const
 {
     const double width = columns() * m_metrics.cellWidth + 2 * padding();
     const double height = visibleRows() * m_metrics.cellHeight + 2 * padding();
-    const base::Rect grid = m_metrics.gridArea;
+    const base::Rect grid = m_metrics.content;
     const double group = titleHeight() + height + indicatorHeight();
     return {double(grid.x() + jsRound((grid.width() - width) / 2)),
             double(grid.y() + jsRound((grid.height() - group) / 2)) + titleHeight(), width, height};

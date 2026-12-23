@@ -254,6 +254,7 @@ void LaunchpadCell::setBackdrop(ui::Color color)
     if (color == m_backdrop)
         return;
     m_backdrop = color;
+    m_label->setColor(inkOn(color, 1.0));
     if (m_selected)
         requestPaint();
 }
@@ -347,7 +348,7 @@ ui::RectF LaunchpadCell::iconRect(const LaunchpadMetrics &metrics)
 
 static ui::RectF labelArea(const LaunchpadMetrics &metrics)
 {
-    const double width = metrics.selectionWidth - metrics.cellSpacing;
+    const double width = std::max(1, metrics.selectionWidth - metrics.cellSpacing);
     return {double(jsRound((metrics.cellWidth - width) / 2)),
             double(metrics.cellPaddingV + metrics.iconSize + metrics.cellSpacing), width,
             double(metrics.labelLineHeight * 2)};

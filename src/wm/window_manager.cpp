@@ -1685,6 +1685,20 @@ bool WindowManager::onPointerMotion(input::Timestamp timestamp, const base::Poin
     return true;
 }
 
+bool WindowManager::dismissLaunchpadOutside(const base::PointF &location)
+{
+    Window *active = m_activation.activeWindow();
+    if (!active || active->role() != WindowRole::Launchpad || !m_popupGrabs.empty()
+        || (m_seat && m_seat->drag()->active()) || isCaptureWindow(m_keyboardGrab))
+        return false;
+    if (base::RectF(active->bounds()).contains(location) || isCaptureWindow(windowAt(location)))
+        return false;
+    // Consume this press like a popup dismissal: passing it through to the
+    // dock launcher button would toggle the window straight back on.
+    active->requestClose();
+    return true;
+}
+
 bool WindowManager::onPointerButton(input::Timestamp timestamp, const base::PointF &location,
                                     uint32_t code, bool pressed)
 {
@@ -1733,6 +1747,9 @@ bool WindowManager::handlePointerButton(input::Timestamp timestamp, const base::
                 return true;
         }
     }
+
+    if (dismissLaunchpadOutside(location))
+        return true;
 
     if (Window *blocked = modalBlockedWindowAt(location)) {
         m_modality.processLocatedEvent(blocked, true);
@@ -1797,6 +1814,9 @@ bool WindowManager::onTouchDown(input::Timestamp timestamp, int32_t id, const ba
                 return true;
         }
     }
+
+    if (dismissLaunchpadOutside(location))
+        return true;
 
     if (Window *blocked = modalBlockedWindowAt(location)) {
         m_modality.processLocatedEvent(blocked, true);

@@ -86,6 +86,9 @@ public:
 
     void save();
 
+    // The installed catalogue was reconciled, independently of the search
+    // query and the user's folder/page arrangement.
+    base::Signal<> catalogChanged;
     base::Signal<> applicationLaunched;
 
 private:

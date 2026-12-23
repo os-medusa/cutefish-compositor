@@ -700,6 +700,7 @@ bool LaunchpadModel::reconcile()
     }
 
     m_items = std::move(updated);
+    catalogChanged();
     return true;
 }
 

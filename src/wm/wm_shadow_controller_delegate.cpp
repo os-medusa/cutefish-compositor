@@ -42,10 +42,10 @@ bool WmShadowControllerDelegate::shouldShowShadowForWindow(const Window *window)
     case WindowRole::Osd:
     case WindowRole::Sheet:
     case WindowRole::Picker:
+    case WindowRole::Launchpad:
         return true;
     case WindowRole::Desktop:
     case WindowRole::Panel:
-    case WindowRole::Launchpad:
     case WindowRole::Capture:
         return false;
     }
@@ -61,7 +61,8 @@ ShadowElevation WmShadowControllerDelegate::elevationForWindow(const Window *win
         return ShadowElevation::Dock;
     if (window->role() == WindowRole::Osd)
         return ShadowElevation::Osd;
-    if (window->role() == WindowRole::Notification || window->role() == WindowRole::Picker)
+    if (window->role() == WindowRole::Notification || window->role() == WindowRole::Picker
+        || window->role() == WindowRole::Launchpad)
         return ShadowElevation::Popup;
     if (window->isDragged())
         return ShadowElevation::Active;

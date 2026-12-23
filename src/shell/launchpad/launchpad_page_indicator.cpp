@@ -8,6 +8,7 @@
 #include <cmath>
 
 #include "ui/painter.h"
+#include "ui/theme.h"
 
 namespace cutefish::shell {
 
@@ -80,7 +81,7 @@ void LaunchpadPageIndicator::paint(ui::Painter &painter)
 {
     for (int i = 0; i < m_count; ++i) {
         const ui::RectF dot = dotRect(i);
-        painter.drawSmoothRectangle(dot, dot.width / 2, kWhite.withAlpha(m_alphas[size_t(i)]));
+        painter.drawSmoothRectangle(dot, dot.width / 2, (m_themeInk ? ui::Theme::current().text : kWhite).withAlpha(m_alphas[size_t(i)]));
     }
 }
 
