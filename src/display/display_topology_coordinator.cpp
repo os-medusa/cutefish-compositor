@@ -113,6 +113,7 @@ DisplayConfiguration DisplayTopologyCoordinator::candidate(const HardwareSnapsho
         if (logical && logical->primary && result.primary.value().empty())
             result.primary = physical.sessionId;
     }
+    m_preferences.restoreKnownColors(hardware, result);
     if (active.empty() && !result.displays.empty()) {
         result.displays.front().enabled = true;
         active.insert(result.displays.front().display);

@@ -8,6 +8,7 @@
 // Revision: 7acd40ddefff49c9d36144999aafdbb674dbd07a
 
 #include "wayland/protocols/wl_output.h"
+#include "wayland/protocols/color_management.h"
 
 #include <algorithm>
 #include <chrono>
@@ -43,7 +44,15 @@ struct OutputState {
             std::make_shared<compositor::CaptureSource>();
     // The loop keeps its task alive while it runs, so the task may delete this state.
     int removal = 0;
+    wl_display *display = nullptr;
+    std::shared_ptr<ColorOutputState> color = std::make_shared<ColorOutputState>();
 };
+
+std::vector<OutputState *> &liveOutputs()
+{
+    static std::vector<OutputState *> outputs;
+    return outputs;
+}
 
 struct Membership {
     std::shared_ptr<compositor::Surface *> token;
@@ -251,6 +260,8 @@ void bindOutput(wl_client *client, void *data, uint32_t version, uint32_t id)
 void destroyState(OutputState *state)
 {
     wl_list_remove(&state->destroy.link);
+    std::erase(liveOutputs(), state);
+    state->color->active = false;
     if (state->removal)
         core::mainLoop()->stopTimer(state->removal);
     const auto bindings = std::move(state->bindings);
@@ -327,11 +338,15 @@ wl_global *createOutputGlobal(wl_display *display, const compositor::Output *out
     }
     state->capture->output = *output;
     state->global = global;
+    state->display = display;
+    state->color->description = output->colorDescription;
+    liveOutputs().push_back(state);
     state->destroy.notify = [](wl_listener *listener, void *) {
         OutputState *state = wl_container_of(listener, state, destroy);
         destroyState(state);
     };
     wl_display_add_destroy_listener(display, &state->destroy);
+    notifyPreferredOutputColor(display);
     return global;
 }
 
@@ -368,6 +383,12 @@ void updateOutputGlobal(wl_global *global, const compositor::Output *output)
     if (!state || !state->active)
         return;
     state->metrics = *output;
+    if (state->color->description != output->colorDescription) {
+        state->color->description = output->colorDescription;
+        state->color->changed();
+    }
+    // Positions and logical sizes can change the preferred encoding as well.
+    notifyPreferredOutputColor(state->display);
     state->capture->output = *output;
     state->capture->changed();
     for (auto *binding : state->bindings)
@@ -383,6 +404,7 @@ void updateOutputMembership(wl_global *global)
         return;
     for (auto *binding : state->bindings)
         updateMembership(binding);
+    notifyPreferredOutputColor(state->display, true);
 }
 
 void updateOutputMembership(wl_global *global,
@@ -424,6 +446,7 @@ void updateOutputMembership(wl_global *global,
             }
         }
     }
+    notifyPreferredOutputColor(state->display, true);
 }
 
 void removeOutputGlobal(wl_global *global)
@@ -434,6 +457,8 @@ void removeOutputGlobal(wl_global *global)
     if (!state || !state->active)
         return;
     state->active = false;
+    state->color->active = false;
+    notifyPreferredOutputColor(state->display);
     state->capture->active = false;
     state->capture->changed();
     for (auto *binding : state->bindings) {
@@ -450,6 +475,53 @@ void removeOutputGlobal(wl_global *global)
         wl_global_destroy(state->global);
         destroyState(state);
     });
+}
+
+std::shared_ptr<ColorOutputState> colorOutputFromResource(wl_resource *resource)
+{
+    if (!resource
+        || !wl_resource_instance_of(resource, &wl_output_interface, &outputImplementation))
+        return {};
+    auto *binding = static_cast<Binding *>(wl_resource_get_user_data(resource));
+    return binding ? binding->output->color : nullptr;
+}
+
+base::Rect visibleSurfaceBounds(const compositor::Surface *surface)
+{
+    const auto *node = surface ? surface->node() : nullptr;
+    return node && node->isEffectivelyVisible() ? node->absoluteGeometry() : base::Rect{};
+}
+
+render::ColorDescription preferredOutputColor(wl_display *display, const base::Rect &rect)
+{
+    // Use logical scene coordinates, even for wl_outputs the client has not
+    // bound. Largest area wins. On mirrors or an exact seam, advertise the
+    // common encoding at the lower peak when possible, SDR otherwise.
+    std::optional<render::ColorDescription> common;
+    render::ColorDescription best{};
+    int64_t bestArea = 0;
+    for (const auto *output : liveOutputs()) {
+        if (output->display != display || !output->active)
+            continue;
+        const auto &color = output->color->description;
+        if (!common)
+            common = color;
+        else
+            common = render::commonOutputEncoding(*common, color);
+        const auto overlap = rect.intersected(
+                base::Rect(output->metrics.position, output->metrics.logicalSize()));
+        if (overlap.isEmpty())
+            continue;
+        const int64_t area = int64_t(overlap.width()) * overlap.height();
+        if (area > bestArea) {
+            best = color;
+            bestArea = area;
+        } else if (area == bestArea) {
+            best = render::commonOutputEncoding(best, color);
+        }
+    }
+    // Preserve the old bootstrap behaviour before the first mapped buffer.
+    return bestArea ? best : common.value_or(render::ColorDescription{});
 }
 
 std::shared_ptr<compositor::CaptureSource> outputCaptureSource(wl_resource *resource)

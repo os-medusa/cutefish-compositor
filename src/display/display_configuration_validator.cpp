@@ -70,6 +70,10 @@ DisplayConfigurationValidator::Result DisplayConfigurationValidator::validateExt
             return failure(DisplayErrorCode::UnknownOutput,
                            "The configuration contains an unknown or duplicate display",
                            {displayRequest.display});
+        if (displayRequest.color && !displayRequest.color->isValid())
+            return failure(DisplayErrorCode::UnsupportedProperty,
+                           "SDR reference white must be in the range 80..400 cd/m2",
+                           {displayRequest.display});
         seen.insert(displayRequest.display);
         if (!displayRequest.enabled)
             continue;

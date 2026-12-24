@@ -115,3 +115,61 @@ TEST_F(DisplayPreferencesTest, FractionalNumbersFallBack)
     EXPECT_EQ(restored->displays.front().scale.numerator(), 180u);
     EXPECT_EQ(restored->displays.front().rotation, display::DisplayRotation::Rotate90);
 }
+
+TEST_F(DisplayPreferencesTest, LegacyLayoutWritePreservesColorForTheSameMonitor)
+{
+    auto devices = hardware();
+    auto request = configuration(devices);
+    display::DisplayPreferences preferences(path());
+    request.displays[0].color = display::OutputColorSettings{true, 300};
+    ASSERT_TRUE(preferences.save(devices, request));
+    request.displays[0].color.reset();
+    ASSERT_TRUE(preferences.save(devices, request));
+    devices.displays[0].sessionId = display::DisplayId("after-replug");
+    auto restored = preferences.restore(devices, 2);
+    ASSERT_TRUE(restored);
+    ASSERT_EQ(restored->displays.size(), 1u);
+    const auto &output = restored->displays.front();
+    EXPECT_EQ(output.display.value(), "after-replug");
+    ASSERT_TRUE(output.color);
+    EXPECT_TRUE(output.color->hdr);
+    EXPECT_EQ(output.color->referenceWhite, 300);
+}
+
+TEST_F(DisplayPreferencesTest, InvalidColorDoesNotDiscardGeometryOrRequestHdr)
+{
+    ASSERT_TRUE(base::file::writeAtomically(path(), R"({"version":2,
+        "monitors":{"edid-a":{"color":{"hdr":true,"referenceWhite":220.5},"scale120":180}},
+        "topologies":{"edid-a":{"enabled":["edid-a"],"primary":"edid-a"}}})"));
+    const auto result = display::DisplayPreferences(path()).restore(hardware(), 1);
+    ASSERT_TRUE(result);
+    ASSERT_EQ(result->displays.size(), 1u);
+    EXPECT_EQ(result->displays[0].scale.numerator(), 180u);
+    EXPECT_FALSE(result->displays[0].color);
+}
+
+TEST_F(DisplayPreferencesTest, NewMonitorPairInheritsOnlyTheKnownMonitorsConfirmedColor)
+{
+    auto devices = hardware();
+    auto request = configuration(devices);
+    display::DisplayPreferences prefs(path());
+    request.displays.front().color = display::OutputColorSettings{true, 254};
+    ASSERT_TRUE(prefs.save(devices, request));
+    auto other = devices.displays.front();
+    other.sessionId = display::DisplayId("output-b");
+    other.persistentKey = "edid-b";
+    other.portKey = "port-b";
+    devices.displays.push_back(other);
+    ASSERT_FALSE(prefs.restore(devices, 5)); // New pair has no saved geometry.
+    request.displays.front().color.reset();
+    auto addition = request.displays.front(); addition.display = other.sessionId;
+    request.displays.push_back(addition);
+    prefs.restoreKnownColors(devices, request);
+    ASSERT_TRUE(request.displays[0].color);
+    EXPECT_TRUE(request.displays[0].color->hdr);
+    EXPECT_EQ(request.displays[0].color->referenceWhite, 254);
+    EXPECT_FALSE(request.displays[1].color);
+    request.displays[0].color = display::OutputColorSettings{false, 203};
+    prefs.restoreKnownColors(devices, request);
+    EXPECT_FALSE(request.displays[0].color->hdr); // Explicit choice wins.
+}

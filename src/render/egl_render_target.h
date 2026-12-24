@@ -35,6 +35,9 @@ public:
 
     EGLSurface eglSurface() const { return m_surface; }
 
+    bool hasTenBitColor() const { return m_tenBitColor; }
+    static bool configHasTenBitColor(EGLDisplay display, EGLConfig config);
+
     static std::unique_ptr<EglRenderTarget> create(EGLDisplay display, EGLConfig config,
                                                    gbm_surface *surface, const base::Size &size);
     static std::unique_ptr<EglRenderTarget> createPbuffer(EGLDisplay display, EGLConfig config,
@@ -61,6 +64,7 @@ private:
     base::Size m_size;
     // Resolved once: the extension string does not change for a display.
     bool m_bufferAge = false;
+    bool m_tenBitColor = false;
     PFNEGLSETDAMAGEREGIONKHRPROC m_setDamageRegion = nullptr;
     PFNEGLSWAPBUFFERSWITHDAMAGEKHRPROC m_swapBuffersWithDamage = nullptr;
 };

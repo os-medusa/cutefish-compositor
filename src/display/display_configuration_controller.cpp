@@ -25,7 +25,28 @@ const DisplaySnapshot *snapshotForId(const HardwareSnapshot &hardware, const Dis
     return nullptr;
 }
 
+// Preserve a per-display color choice when a legacy client changes only layout.
+void inheritColor(DisplayConfiguration &request, const AppliedConfiguration &applied)
+{
+    for (auto &entry : request.displays) {
+        if (entry.color)
+            continue;
+        for (const auto &snapshot : applied.physicalDisplays)
+            if (snapshot.sessionId == entry.display) {
+                entry.color = snapshot.color;
+                break;
+            }
+    }
+}
+
 } // namespace
+
+std::optional<DisplayConfiguration> DisplayConfigurationController::currentRequest() const
+{
+    if (!m_manager->hardware() || !m_manager->applied())
+        return std::nullopt;
+    return makeRequest(*m_manager->hardware(), *m_manager->applied());
+}
 
 DisplayConfigurationController::DisplayConfigurationController(DisplayManager *manager,
                                                                NativeDisplayDelegate *delegate,
@@ -80,6 +101,8 @@ std::string DisplayConfigurationController::test(const DisplayConfiguration &req
     const uint64_t revision = m_manager->applied() ? m_manager->applied()->revision : 0;
     auto exact = request;
     exact.allowModeFallback = false;
+    if (m_manager->applied())
+        inheritColor(exact, *m_manager->applied());
     m_configurator.test(*m_manager->hardware(), revision, exact,
                         [this, token](ConfigurationResult result) mutable {
                             finish(token, std::move(result));
@@ -112,6 +135,7 @@ std::string DisplayConfigurationController::apply(const DisplayConfiguration &re
     const auto hardware = *m_manager->hardware();
     const auto previous = *m_manager->applied();
     auto exactRequest = request;
+    inheritColor(exactRequest, previous);
     exactRequest.allowModeFallback = owner == "topology" && timeoutMs < 0;
     const auto validated = DisplayConfigurationValidator::validateExtended(
             hardware, previous.revision, exactRequest);
@@ -280,6 +304,7 @@ void DisplayConfigurationController::startRevert(DisplayErrorCode reason, std::s
     }
     const uint64_t revision = m_manager->applied() ? m_manager->applied()->revision : 0;
     preview.rollbackRequest.base.appliedRevision = revision;
+    preview.rollbackRequest.restoringPreview = true;
     m_configurator.apply(
             *hardware, revision, preview.rollbackRequest,
             [this, operationToken, preview, reason, failedOperation,
@@ -357,8 +382,11 @@ DisplayConfigurationController::makeApplied(const HardwareSnapshot &hardware,
     applied.physicalDisplays = hardware.displays;
     for (auto &physical : applied.physicalDisplays) {
         for (const auto &request : validated.normalized.displays) {
-            if (request.display == physical.sessionId)
+            if (request.display == physical.sessionId) {
                 physical.currentMode = request.enabled ? std::optional(request.mode) : std::nullopt;
+                if (request.color)
+                    physical.color = *request.color;
+            }
         }
     }
     applied.placements = validated.normalized.placements;
@@ -406,7 +434,7 @@ DisplayConfigurationController::makeRequest(const HardwareSnapshot &hardware,
             continue;
         result.displays.push_back({physical.sessionId, logical != nullptr, *mode,
                                    logical ? logical->scale : compositor::OutputScale(),
-                                   logical ? logical->rotation : DisplayRotation::Normal});
+                                   logical ? logical->rotation : DisplayRotation::Normal, physical.color});
         if (logical && logical->primary)
             result.primary = logical->destinations.front();
     }

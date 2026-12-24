@@ -2,6 +2,11 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 
+#include <algorithm>
+#include <chrono>
+#include <string_view>
+#include <sys/epoll.h>
+#include <unistd.h>
 #include <cmath>
 #include <cstdio>
 #include <limits>
@@ -18,6 +23,7 @@
 #include "base/strings.h"
 #include "base/timer.h"
 #include "ipc/display_dbus_types.h"
+#include "displayctl_hdr.h"
 
 namespace ipc = cutefish::display::ipc;
 namespace base = cutefish::base;
@@ -168,14 +174,127 @@ std::optional<Configuration> readConfiguration(const std::string &path)
     return result;
 }
 
+struct OperationResult {
+    bool success;
+    bool degraded;
+    std::string error;
+};
+
+class OperationMonitor
+{
+public:
+    OperationMonitor(base::EventLoop &loop, const dbus::Proxy &service)
+        : m_loop(loop), m_subscription(service.onSignal("OperationFinished",
+              [this](const dbus::Message &message) {
+                  std::string token;
+                  OperationResult result {};
+                  uint32_t code = 0;
+                  if (!message.read(token, result.success, result.degraded, code, result.error))
+                      return;
+                  if (m_waiting.empty())
+                      m_completed.insert_or_assign(token, std::move(result));
+                  else if (m_waiting == token) {
+                      m_completed.insert_or_assign(token, std::move(result));
+                      m_loop.quit();
+                  }
+              }))
+    {
+    }
+
+    bool valid() const { return !m_subscription.isNull(); }
+
+    std::optional<std::string> wait(const dbus::Reply &reply)
+    {
+        if (reply.isError()) {
+            fail(reply.error().name + " " + reply.error().message);
+            return std::nullopt;
+        }
+        std::string token;
+        if (!reply.read(token) || token.empty()) {
+            fail("Display configuration service did not return an operation token");
+            return std::nullopt;
+        }
+        // Fast operations may publish the result before the method reply.
+        if (!m_completed.contains(token)) {
+            m_waiting = token;
+            base::Timer timeout(&m_loop);
+            timeout.setSingleShot(true);
+            timeout.onTimeout = [this] { m_loop.quit(); };
+            timeout.start(std::chrono::seconds(15));
+            m_loop.run();
+            m_waiting.clear();
+        }
+        auto result = m_completed.extract(token);
+        m_completed.clear();
+        if (result.empty()) {
+            fail("Timed out waiting for display operation");
+            return std::nullopt;
+        }
+        if (!result.mapped().success) {
+            fail(result.mapped().error.empty() ? "Display operation failed" : result.mapped().error);
+            return std::nullopt;
+        }
+        if (result.mapped().degraded)
+            fail(result.mapped().error.empty() ? "Display operation completed with reduced functionality"
+                                                : result.mapped().error);
+        return token;
+    }
+
+private:
+    base::EventLoop &m_loop;
+    std::map<std::string, OperationResult> m_completed;
+    std::string m_waiting;
+    dbus::Match m_subscription;
+};
+
+enum class PreviewDecision { Confirm, Revert, Expired };
+
+PreviewDecision askToKeep(base::EventLoop &loop, uint64_t deadline)
+{
+    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch());
+    if (!deadline || deadline <= uint64_t(now.count()))
+        return PreviewDecision::Expired;
+
+    PreviewDecision decision = PreviewDecision::Expired;
+    const int watch = loop.watch(STDIN_FILENO, EPOLLIN | EPOLLHUP, [&](uint32_t events) {
+        if (!(events & EPOLLIN)) {
+            decision = PreviewDecision::Revert;
+        } else {
+            char buffer[64];
+            const ssize_t count = read(STDIN_FILENO, buffer, sizeof(buffer));
+            const std::string_view answer = count > 0
+                    ? std::string_view(buffer, size_t(count)) : std::string_view();
+            decision = answer == "y\n" || answer == "yes\n" || answer == "Y\n"
+                    ? PreviewDecision::Confirm : PreviewDecision::Revert;
+        }
+        loop.quit();
+    });
+    if (!watch)
+        return PreviewDecision::Revert;
+
+    std::fprintf(stderr, "Keep this display configuration? [y/N] ");
+    std::fflush(stderr);
+    base::Timer timeout(&loop);
+    timeout.setSingleShot(true);
+    timeout.onTimeout = [&] { loop.quit(); };
+    // Even if the wall clock changes, do not wait beyond the normal preview interval.
+    timeout.start(std::chrono::milliseconds(std::min<uint64_t>(deadline - uint64_t(now.count()),
+                                                               15000)));
+    loop.run();
+    loop.unwatch(watch);
+    return decision;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
 {
     base::CommandLineParser parser;
     parser.addHelpOption();
+    parser.addOption({"json", "Emit versioned HDR output state as JSON"});
     parser.addOption({"service", "D-Bus service name", "name", "org.cutefish.DisplayConfig"});
-    parser.addPositionalArgument("command", "list, test, apply, confirm, revert, reset, or power");
+    parser.addPositionalArgument("command", "list, test, apply, confirm, revert, reset, power, or hdr [ID [on|off]], hdr [ID] --json, hdr preview ID on|off|keep [WHITE_NITS]");
     parser.addPositionalArgument("arguments", "Command arguments", "[arguments...]");
     parser.process(argc, argv);
     const std::vector<std::string> args = parser.positionalArguments();
@@ -192,6 +311,39 @@ int main(int argc, char **argv)
                               "/org/cutefish/DisplayConfig1", "org.cutefish.DisplayConfig1");
 
     const std::string &command = args.front();
+    const bool colorPreview = command == "hdr" && args.size() > 1 && args[1] == "preview";
+    const bool json = parser.isSet("json");
+    if (json && (command != "hdr" || args.size() > 2 || colorPreview)) {
+        fail("--json is for hdr [ID]"); return 2;
+    }
+    if (command == "hdr" && !colorPreview) {
+        if (json || args.size() == 2)
+            return cutefish::tools::displayColorDetails(service, args.size()==2?args[1]:"",json);
+        return cutefish::tools::displayHdrCommand(service, args);
+    }
+    if (colorPreview) {
+        if (!isatty(STDIN_FILENO)) {
+            fail("Preview requires an interactive terminal for confirmation"); return 2;
+        }
+        OperationMonitor operations(loop, service);
+        if (!operations.valid()) return 1;
+        const auto reply = cutefish::tools::previewColor(service,args);
+        if (!reply) return 2;
+        const auto operation = operations.wait(*reply);
+        if (!operation) return 1;
+        const auto state = service.call("GetState");
+        const auto preview = state.value<std::string>(7);
+        const auto deadline = state.value<uint64_t>(8);
+        if (!preview || preview->empty() || !deadline) return 1;
+        const auto decision = askToKeep(loop,*deadline);
+        if (decision == PreviewDecision::Expired) return 1;
+        const bool keep = decision == PreviewDecision::Confirm;
+        const auto result = service.call(keep ? "ConfirmConfiguration" : "RevertConfiguration", *preview);
+        if (result.isError()) { fail(result.error().message); return 1; }
+        if (!keep) { fail("Display configuration was not saved"); return 1; }
+        std::printf("%s\n", operation->c_str());
+        return 0;
+    }
     std::string powerToken;
     std::map<std::string, std::pair<bool, std::string>> powerResults;
     const auto finishPower = [&loop](const std::pair<bool, std::string> &result) {

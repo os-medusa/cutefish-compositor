@@ -13,6 +13,7 @@
 #include <utility>
 
 #include "render/gl_program.h"
+#include "render/gl_hdr_color.h"
 #include <cassert>
 #include "base/geometry.h"
 
@@ -89,6 +90,7 @@ public:
     explicit RendererState(Renderer &renderer)
         : m_renderer(renderer)
         , m_context(renderer.outputContext())
+        , m_sourceColor(renderer.sourceColorDescription())
         , m_scale(renderer.rasterScale())
         , m_submission(renderer.presentationSubmission)
         , m_capturing(renderer.capturing)
@@ -96,12 +98,14 @@ public:
         , m_paintClip(std::exchange(renderer.paintClip, std::nullopt))
     {
         renderer.presentationSubmission = nullptr;
+        renderer.setSourceColorDescription({});
     }
 
     ~RendererState()
     {
         m_renderer.Renderer::setOutputContext(m_context);
         m_renderer.setRasterScale(m_scale);
+        m_renderer.setSourceColorDescription(m_sourceColor);
         m_renderer.presentationSubmission = m_submission;
         m_renderer.capturing = m_capturing;
         m_renderer.backdropScope = m_backdropScope;
@@ -114,6 +118,7 @@ public:
 private:
     Renderer &m_renderer;
     OutputRenderContext m_context;
+    ColorDescription m_sourceColor;
     double m_scale;
     PresentationSubmission *m_submission;
     bool m_capturing;
@@ -122,7 +127,7 @@ private:
 };
 
 std::unique_ptr<GlTexture> allocate(const std::shared_ptr<EglContext> &context, const base::Size &size,
-                                    GLint filter)
+                                    GLint filter, bool linear = false)
 {
     GLuint name = 0;
     glGenTextures(1, &name);
@@ -131,8 +136,8 @@ std::unique_ptr<GlTexture> allocate(const std::shared_ptr<EglContext> &context, 
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, filter);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
-    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, size.width(), size.height(), 0, GL_RGBA,
-                 GL_UNSIGNED_BYTE, nullptr);
+    glTexImage2D(GL_TEXTURE_2D, 0, linear ? GL_RGBA16F : GL_RGBA, size.width(), size.height(), 0, GL_RGBA,
+                 linear ? GL_HALF_FLOAT : GL_UNSIGNED_BYTE, nullptr);
     return std::make_unique<GlTexture>(name, size, PixelFormat::Rgba8888, GL_TEXTURE_2D, context);
 }
 
@@ -239,7 +244,10 @@ std::unique_ptr<GlTexture> GlRenderPass::captureTexture(Renderer &renderer,
     const GLint limit = maxTextureSize();
     if (size.width() > limit || size.height() > limit)
         return nullptr;
-    auto texture = allocate(m_context, size, GL_NEAREST);
+    const bool managed = renderer.colorManaged() || requiresColorManagement(context);
+    if (managed && !m_colorResolve)
+        return nullptr;
+    auto texture = allocate(m_context, size, GL_NEAREST, managed);
     Framebuffer framebuffer(texture->name());
     if (!framebuffer.complete())
         return nullptr;
@@ -247,7 +255,10 @@ std::unique_ptr<GlTexture> GlRenderPass::captureTexture(Renderer &renderer,
     ScopedValue offset(m_offset);
     ScopedValue targetTexture(m_targetTexture);
     m_targetTexture = nullptr;
-    renderer.Renderer::setOutputContext(context);
+    OutputRenderContext sdrContext = context;
+    sdrContext.colorMode = OutputColorMode::Sdr;
+    sdrContext.hasHdrContent = managed;
+    renderer.Renderer::setOutputContext(sdrContext);
     // Letterboxed content keeps its place in the buffer, as on the display.
     const base::Rect content = context.nativeContentRect.isEmpty() ? base::Rect(base::Point(), size)
                                                               : context.nativeContentRect;
@@ -259,9 +270,25 @@ std::unique_ptr<GlTexture> GlRenderPass::captureTexture(Renderer &renderer,
     renderer.capturing = true;
     renderer.clear({0, 0, 0, 0});
     paint();
+    if (managed) {
+        auto encoded = allocate(m_context, size, GL_NEAREST);
+        Framebuffer destination(encoded->name());
+        if (!destination.complete()
+            || !resolveWorkingColor(*m_colorResolve, texture->name(), size, sdrContext))
+            return nullptr;
+        texture = std::move(encoded);
+    }
     // Rows are bottom-up, as with every render into a texture here.
     texture->inverted = true;
     return texture;
+}
+
+std::unique_ptr<Texture> GlRenderPass::snapshot(Renderer &renderer, const OutputRenderContext &context,
+                                               const base::Size &size, const std::function<void()> &paint)
+{
+    RendererState rendererState(renderer);
+    ScopedGlState state(*m_context);
+    return captureTexture(renderer, context, size, paint);
 }
 
 ui::Bitmap GlRenderPass::captureImage(Renderer &renderer, const OutputRenderContext &context,
@@ -363,6 +390,9 @@ bool GlRenderPass::captureToImage(Renderer &renderer, const OutputRenderContext 
             texture->inverted = false;
             renderer.drawTexture(texture.get(), base::Rect(base::Point(), size));
             glFlush();
+            // Importability and a complete FBO alone do not prove this final
+            // client-buffer write succeeded (for example on context loss).
+            complete = glGetError() == GL_NO_ERROR;
         }
     }
     glDeleteTextures(1, &name);
@@ -375,6 +405,15 @@ ui::Bitmap GlRenderPass::renderToImage(Renderer &renderer, const base::Size &siz
     RendererState rendererState(renderer);
     if (size.isEmpty())
         return {};
+    if (renderer.colorManaged()) {
+        OutputRenderContext context = renderer.outputContext();
+        context.logicalViewport = base::Rect(base::Point(), size);
+        context.nativeTargetSize = size;
+        context.nativeContentRect = {};
+        context.transform = 0;
+        context.scale = 1;
+        return captureImage(renderer, context, size, paint);
+    }
     ScopedGlState state(*m_context);
     const GLint limit = maxTextureSize();
     if (size.width() > limit || size.height() > limit)
@@ -438,12 +477,23 @@ bool GlRenderPass::render(Renderer &renderer, std::unique_ptr<Texture> &texture,
     if (allocation.width() > limit || allocation.height() > limit)
         return false;
     auto *target = dynamic_cast<GlTexture *>(texture.get());
-    // Only a texture of this size still holds what lies outside `repaint`.
+    const bool managed = renderer.colorManaged();
+    const auto working = managed ? std::optional(renderer.outputContext().colorMode) : std::nullopt;
+    const float white = workingReferenceWhite(renderer.outputContext());
+    const float peak = renderer.outputContext().colorMode == OutputColorMode::HdrPq
+                       ? renderer.outputContext().peakLuminance : 100.0f;
+    // Any previous image at a different encoding or white point must be replaced.
     base::Rect scissor;
-    if (!target || target->size() != allocation) {
-        texture = allocate(m_context, allocation, GL_LINEAR);
+    if (!target || target->size() != allocation || target->workingColor != working
+        || (managed && (target->workingWhite != white || target->workingPeak != peak))) {
+        if (managed && !m_colorResolve)
+            return false;
+        texture = allocate(m_context, allocation, GL_LINEAR, managed);
         target = static_cast<GlTexture *>(texture.get());
         target->inverted = true;
+        target->workingColor = working;
+        target->workingWhite = white;
+        target->workingPeak = peak;
     } else if (!repaint.isEmpty()) {
         scissor = base::RectF((base::PointF(repaint.topLeft()) - origin) * renderer.rasterScale(),
                          base::SizeF(repaint.size()) * renderer.rasterScale())

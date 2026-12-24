@@ -45,7 +45,7 @@ public:
     bool reprobe();
     void retainFlipEvent(std::unique_ptr<DrmOutput::FlipEvent> event);
 
-    bool initRenderer();
+    bool initRenderer(bool allowManaged = true);
     bool refreshDevices();
     std::vector<DrmOutput *> allOutputs(bool retiring = false) const;
 

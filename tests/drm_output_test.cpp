@@ -392,6 +392,80 @@ protected:
     }
 };
 
+TEST_F(DrmOutputTest, HdrRequestWithoutActivationSupportDoesNotChangeSdr)
+{
+    ASSERT_TRUE(drm->enable());
+    const auto commits = device.realCommitCount();
+    backend::DrmCommitStatus status;
+    std::string error;
+    EXPECT_FALSE(Output::configure({{drm.get(), drm->mode(), true, false, true}},
+                                   false, &status, &error));
+    EXPECT_EQ(status, backend::DrmCommitStatus::InvalidRequest);
+    EXPECT_NE(error.find("10-bit"), std::string::npos);
+    EXPECT_EQ(device.realCommitCount(), commits);
+    EXPECT_TRUE(drm->isEnabled());
+    EXPECT_FALSE(drm->hdrActive());
+}
+
+TEST_F(DrmOutputTest, NativeHdrModesetClearsSdrColorAndCursorPlaneInTheSameCommit)
+{
+    backend::ScanoutController::Config config;
+    config.connectorId = initialConfig.connectorId;
+    config.crtcId = initialConfig.crtcId;
+    config.crtcIndex = initialConfig.crtcIndex;
+    config.crtcProperties = initialConfig.crtcProperties;
+    config.connectorProperties = initialConfig.connectorProperties;
+    config.planes = initialConfig.planes;
+    config.modeSize = {16, 16};
+    auto cursor = config.planes.front();
+    cursor.id = 12;
+    cursor.type = DRM_PLANE_TYPE_CURSOR;
+    config.planes.push_back(cursor);
+    config.connectorProperties.insert("HDR_OUTPUT_METADATA", {30, 0, DRM_MODE_PROP_BLOB, {}, {}});
+    config.connectorProperties.insert(
+            "Colorspace", {31, 0, DRM_MODE_PROP_ENUM, {}, {{"Default", 0}, {"BT2020_RGB", 19}}});
+    config.connectorProperties.insert("max bpc", {32, 8, DRM_MODE_PROP_RANGE, std::pair{6u, 12u}, {}});
+    backend::ScanoutController scanout(&device, std::move(config));
+    scanout.setHardwareCursor(true);
+    ASSERT_TRUE(scanout.setColorTransform({1.0f, 0.5f, 0.25f}));
+
+    uint32_t blob = 0;
+    const auto metadata = backend::makeHdr10Metadata(1000);
+    ASSERT_TRUE(device.createPropertyBlob(&metadata, sizeof(metadata), &blob));
+    const backend::PlaneContent primary {10, 100, DRM_FORMAT_XRGB2101010, DRM_FORMAT_MOD_LINEAR,
+                                         base::Rect(base::Size(16, 16)),
+                                         base::Rect(base::Size(16, 16))};
+    ASSERT_TRUE(scanout.commit({primary}, true, nullptr, 5, nullptr, false, blob));
+    ASSERT_GE(device.commits.size(), 2u);
+    EXPECT_TRUE(device.commits[device.commits.size()-2].flags & DRM_MODE_ATOMIC_TEST_ONLY);
+    EXPECT_FALSE(device.commits.back().flags & DRM_MODE_ATOMIC_TEST_ONLY);
+    const auto &hdr = device.commits.back().request;
+    EXPECT_EQ(propertyValue(hdr, 3, 30), blob);
+    EXPECT_EQ(propertyValue(hdr, 3, 31), 19u);
+    EXPECT_EQ(propertyValue(hdr, 3, 32), 10u);
+    bool found = false;
+    EXPECT_EQ(propertyValue(hdr, 7, 24, &found), 0u);
+    EXPECT_TRUE(found);
+    EXPECT_EQ(propertyValue(hdr, 12, cursor.properties.id("FB_ID"), &found), 0u);
+    EXPECT_TRUE(found);
+
+    ASSERT_TRUE(scanout.commit({primary}, true, nullptr, 5, nullptr, false, 0u));
+    const auto &sdr = device.commits.back().request;
+    EXPECT_EQ(propertyValue(sdr, 3, 30, &found), 0u);
+    EXPECT_TRUE(found);
+    EXPECT_EQ(propertyValue(sdr, 3, 31), 0u);
+    EXPECT_EQ(propertyValue(sdr, 3, 32), 8u);
+    EXPECT_NE(propertyValue(sdr, 7, 24), 0u);
+
+    const auto attempts = device.commits.size();
+    accept = [](const auto &commit) {
+        return propertyValue(commit.request, 3, 30) == 0;
+    };
+    EXPECT_FALSE(scanout.commit({primary}, true, nullptr, 5, nullptr, false, blob));
+    // A rejected HDR stream is not silently reissued or mislabeled as SDR.
+    EXPECT_EQ(device.commits.size(), attempts + 1);
+}
+
 TEST_F(DrmOutputTest, ProbedCursorIsThePreviousMastersCursorPlane)
 {
     auto config = initialConfig;
@@ -2088,4 +2162,472 @@ TEST_F(DrmOutputTest, DpmsWakeWhileLockedComesBackSecureFromItsFirstFrame)
     EXPECT_EQ(propertyValue(device.commits.back().request, 11, 1, &found), 0u);
     EXPECT_TRUE(found) << "the overlay plane survived the wake";
     EXPECT_TRUE(drm->lastPresentedFrameWasSecure());
+}
+
+// Use real ten-bit EGL pbuffers and the production configure/scanout/renderer
+// path, substituting only the framebuffer provider and KMS ioctl device. This
+// checks atomic software state, not physical link depth, EDID accuracy or HDMI.
+namespace {
+std::string rgbPqSinkEdid(uint8_t peakCode)
+{
+    std::string edid(256, '\0');
+    const std::array<unsigned char, 8> header {0, 255, 255, 255, 255, 255, 255, 0};
+    std::copy(header.begin(), header.end(), edid.begin());
+    edid[126] = 1;
+    const std::array<unsigned char, 13> cta {2, 3, 13, 0, 0xe3, 5, 0x80, 0,
+                                              0xe4, 6, 4, 1, peakCode};
+    std::copy(cta.begin(), cta.end(), edid.begin() + 128);
+    for (size_t start : {0u, 128u}) {
+        unsigned sum = 0;
+        for (size_t i = 0; i < 127; ++i)
+            sum += static_cast<unsigned char>(edid[start + i]);
+        edid[start + 127] = char(0u - sum);
+    }
+    return edid;
+}
+
+struct HdrHead {
+    uint32_t format = DRM_FORMAT_XBGR2101010;
+    uint64_t modifier = DRM_FORMAT_MOD_LINEAR;
+    int acquired = 0;
+    int released = 0;
+    bool readPixel = false;
+    std::vector<uint8_t> red;
+    std::unique_ptr<Output> output;
+
+    bool init(cutefish::testing::FakeDrmDevice &device, render::EglRenderer &renderer,
+              uint32_t connector, bool eligible, uint8_t peakCode = 128, bool inherited = false)
+    {
+        Output::Config config;
+        config.connectorId = connector;
+        config.crtcId = connector + 20;
+        config.crtcIndex = 0;
+        config.planeId = connector + 40;
+        config.name = "kms-" + std::to_string(connector);
+        config.mode.hdisplay = config.mode.vdisplay = 16;
+        config.mode.htotal = config.mode.vtotal = 20;
+        config.mode.clock = 30;
+        config.allowHdr = true;
+        config.edid = eligible ? rgbPqSinkEdid(peakCode) : "";
+        config.crtcProperties.insert("ACTIVE", 10, 0);
+        config.crtcProperties.insert("MODE_ID", 11, 0);
+        config.connectorProperties.insert("CRTC_ID", 12, 0);
+        config.connectorProperties.insert("HDR_OUTPUT_METADATA",
+                                          {13, inherited ? 77u : 0u, DRM_MODE_PROP_BLOB, {}, {}});
+        config.connectorProperties.insert("Colorspace", {14, 3, DRM_MODE_PROP_ENUM, {},
+                                                          {{"Default", 3}, {"BT2020_RGB", 19}}});
+        config.connectorProperties.insert("max bpc", {15, 8, DRM_MODE_PROP_RANGE, std::pair{8u,12u}, {}});
+        backend::DrmPlane plane;
+        plane.id = config.planeId;
+        plane.type = DRM_PLANE_TYPE_PRIMARY;
+        plane.possibleCrtcs = 1;
+        uint32_t pid = 100;
+        for (const auto &name : Output::requiredPlaneProperties())
+            plane.properties.insert(name, pid++, 0);
+        plane.formats[DRM_FORMAT_XRGB8888] = {DRM_FORMAT_MOD_LINEAR};
+        if (eligible)
+            plane.formats[format] = {DRM_FORMAT_MOD_LINEAR};
+        config.planes.push_back(plane);
+        if (!eligible)
+            format = DRM_FORMAT_XRGB8888;
+        device.maxCursor = {};
+        output = std::make_unique<Output>(&device, std::move(config), [] { return true; }, true);
+        auto make = [&renderer](base::Size size) {
+            return render::EglRenderTarget::createPbuffer(renderer.eglDisplay(),
+                                                           renderer.eglConfig(), size);
+        };
+        return output->init(&renderer, make({16,16}), [this]() {
+            if (readPixel) {
+                uint8_t pixel[4] {};
+                glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+                EXPECT_EQ(glGetError(), GLenum(GL_NO_ERROR));
+                red.push_back(pixel[0]);
+            }
+            auto fb = std::make_unique<Output::CompositedBuffer>();
+            fb->primary.framebufferId = 1000 + ++acquired;
+            fb->primary.format = format;
+            fb->primary.modifier = modifier;
+            fb->primary.sourceRect = base::Rect(base::Size(16,16));
+            fb->release = [this] { ++released; };
+            return fb;
+        }, make);
+    }
+};
+}
+
+TEST(DrmHdrTransaction, PerConnectorRealRgb10TargetsRejectedRoutesAndBlobLifetime)
+{
+    auto renderer = render::EglRendererTestAccess::create(2); // RGB10_A2 EGL config
+    if (!renderer || !render::EglRenderTarget::configHasTenBitColor(renderer->eglDisplay(),
+                                                                    renderer->eglConfig()))
+        GTEST_SKIP() << "No EGL ten-bit pbuffer";
+    cutefish::testing::FakeDrmDevice device;
+    HdrHead pq, sdr;
+    ASSERT_TRUE(pq.init(device, *renderer, 1, true));
+    ASSERT_TRUE(sdr.init(device, *renderer, 2, false));
+    if (!renderer->supportsManagedColor())
+        GTEST_SKIP() << "No managed FP16 renderer";
+    EXPECT_TRUE(pq.output->supportsHdr());
+    EXPECT_FALSE(sdr.output->supportsHdr());
+    const auto mode = pq.output->mode();
+    const std::vector<Output::Configuration> request {
+        {pq.output.get(), mode, true, false, true, 240},
+        {sdr.output.get(), mode, true, false, false, 203},
+    };
+    backend::DrmCommitStatus status;
+    ASSERT_TRUE(Output::configure(request, true, &status));
+    EXPECT_EQ(status, backend::DrmCommitStatus::Success);
+    EXPECT_FALSE(pq.output->hdrActive());
+    EXPECT_EQ(pq.output->requestedReferenceWhite(), 203);
+    EXPECT_EQ(device.realCommitCount(), 0u);
+    ASSERT_EQ(device.testCommitCount(), 1u);
+    EXPECT_EQ(pq.acquired, pq.released);
+    EXPECT_EQ(sdr.acquired, sdr.released);
+    auto metadata = [&](const auto &commit, uint32_t connector) {
+        bool found;
+        const auto value = propertyValue(commit.request, connector, 13, &found);
+        return std::pair(found, uint32_t(value));
+    };
+    const auto trial = metadata(device.commits.back(), 1);
+    EXPECT_TRUE(trial.first);
+    EXPECT_NE(trial.second, 0u);
+    EXPECT_EQ(std::count(device.destroyedBlobs.begin(), device.destroyedBlobs.end(), trial.second), 1);
+    EXPECT_FALSE(metadata(device.commits.back(), 2).first);
+
+    ASSERT_TRUE(Output::configure(request, false, &status));
+    EXPECT_TRUE(pq.output->hdrActive());
+    EXPECT_EQ(pq.output->hdrReferenceWhite(), 240);
+    EXPECT_EQ(pq.output->hdrPeakLuminance(), 800);
+    EXPECT_FALSE(sdr.output->hdrActive());
+    EXPECT_TRUE(sdr.output->isEnabled());
+    ASSERT_EQ(device.realCommitCount(), 1u);
+    const auto live = metadata(device.commits.back(), 1);
+    EXPECT_TRUE(live.first);
+    EXPECT_NE(live.second, 0u);
+    EXPECT_NE(live.second, trial.second);
+    EXPECT_EQ(metadata(device.commits[1], 1), live);
+    EXPECT_EQ(std::count(device.destroyedBlobs.begin(), device.destroyedBlobs.end(), live.second), 0);
+    EXPECT_EQ(propertyValue(device.commits.back().request, 1, 14), 19u);
+    EXPECT_EQ(propertyValue(device.commits.back().request, 1, 15), 10u);
+    EXPECT_FALSE(metadata(device.commits.back(), 2).first);
+
+    auto changed = request;
+    changed.resize(1);
+    changed.front().referenceWhite = 320;
+    const int peerAcquired = sdr.acquired;
+    for (bool failTest : {true, false}) {
+        device.commitFilter = [failTest](const auto &commit) {
+            return !failTest && (commit.flags & DRM_MODE_ATOMIC_TEST_ONLY);
+        };
+        ASSERT_FALSE(Output::configure(changed, false, &status));
+        EXPECT_EQ(status, failTest ? backend::DrmCommitStatus::TestFailed : backend::DrmCommitStatus::CommitFailed);
+        EXPECT_TRUE(pq.output->hdrActive());
+        EXPECT_EQ(pq.output->requestedReferenceWhite(), 240);
+        const auto failed = metadata(device.commits.back(), 1);
+        EXPECT_NE(failed.second, live.second);
+        EXPECT_EQ(std::count(device.destroyedBlobs.begin(), device.destroyedBlobs.end(), failed.second), 1);
+        EXPECT_EQ(std::count(device.destroyedBlobs.begin(), device.destroyedBlobs.end(), live.second), 0);
+    }
+    device.commitFilter = {};
+    auto previous = device.commits.size();
+    pq.modifier = 0xbad;
+    EXPECT_FALSE(Output::configure(changed, false, &status));
+    EXPECT_EQ(status, backend::DrmCommitStatus::PreparationFailed);
+    EXPECT_EQ(device.commits.size(), previous);
+    pq.modifier = DRM_FORMAT_MOD_LINEAR;
+    changed.front().referenceWhite = 0;
+    EXPECT_FALSE(Output::configure(changed, false, &status));
+    EXPECT_EQ(status, backend::DrmCommitStatus::InvalidRequest);
+    EXPECT_EQ(device.commits.size(), previous);
+    EXPECT_EQ(sdr.acquired, peerAcquired);
+
+    pq.format = DRM_FORMAT_XRGB8888;
+    ASSERT_TRUE(Output::configure({{pq.output.get(), mode, true, false, false, 270}}, false));
+    EXPECT_FALSE(pq.output->hdrActive());
+    EXPECT_EQ(pq.output->requestedReferenceWhite(), 270);
+    EXPECT_EQ(metadata(device.commits.back(), 1), std::make_pair(true, 0u));
+    EXPECT_EQ(propertyValue(device.commits.back().request, 1, 14), 3u);
+    EXPECT_EQ(propertyValue(device.commits.back().request, 1, 15), 8u);
+    EXPECT_EQ(std::count(device.destroyedBlobs.begin(), device.destroyedBlobs.end(), live.second), 1);
+    EXPECT_EQ(sdr.acquired, peerAcquired);
+}
+
+TEST(DrmHdrTransaction, TwoIndependentHdrRoutesAndRollbackKeepPreviousPqFrameAndMetadata)
+{
+    auto renderer = render::EglRendererTestAccess::create(2);
+    if (!renderer || !render::EglRenderTarget::configHasTenBitColor(renderer->eglDisplay(),
+                                                                    renderer->eglConfig())
+        || !renderer->supportsManagedColor())
+        GTEST_SKIP() << "No managed ten-bit EGL renderer";
+    cutefish::testing::FakeDrmDevice card, other;
+    HdrHead first, peer, third;
+    ASSERT_TRUE(first.init(card, *renderer, 1, true));
+    ASSERT_TRUE(peer.init(card, *renderer, 2, true, 64)); // 50 * 2^(64/32) = 200
+    ASSERT_TRUE(third.init(other, *renderer, 1, false));
+    const auto mode = first.output->mode();
+    ASSERT_TRUE(Output::configure({{first.output.get(), mode, true, false, true, 250},
+                                   {peer.output.get(), mode, true, false, true, 300}}, false));
+    const auto firstBlob = propertyValue(card.commits.back().request, 1, 13);
+    const auto peerBlob = propertyValue(card.commits.back().request, 2, 13);
+    ASSERT_NE(firstBlob, 0u);
+    ASSERT_NE(peerBlob, 0u);
+    ASSERT_NE(firstBlob, peerBlob);
+    EXPECT_EQ(first.output->hdrReferenceWhite(), 250);
+    EXPECT_EQ(peer.output->hdrReferenceWhite(), 200); // requested value survives the panel cap
+    EXPECT_EQ(peer.output->requestedReferenceWhite(), 300);
+
+    // Turning off one PQ route and programming another GPU: a later GPU failure
+    // must reinstall the still-live original HDR metadata and framebuffer id.
+    const auto originalFb = propertyValue(card.commits.back().request, 41, 100); // FB_ID
+    const auto previous = card.commits.size();
+    const int peerAcquired = peer.acquired;
+    first.format = DRM_FORMAT_XRGB8888;
+    other.commitFilter = [](const auto &commit) { return bool(commit.flags & DRM_MODE_ATOMIC_TEST_ONLY); };
+    backend::DrmCommitStatus status;
+    ASSERT_FALSE(Output::configure({{first.output.get(), mode, true, false, false, 120},
+                                    {third.output.get(), mode, true}}, false, &status));
+    EXPECT_EQ(status, backend::DrmCommitStatus::CommitFailed);
+    ASSERT_EQ(card.commits.size(), previous + 3); // test, commit, rollback
+    const auto &restored = card.commits.back().request;
+    EXPECT_EQ(propertyValue(restored, 1, 13), firstBlob);
+    EXPECT_EQ(propertyValue(restored, 1, 14), 19u);
+    // Verify the original primary framebuffer, not a replacement SDR buffer.
+    EXPECT_NE(originalFb, 0u);
+    EXPECT_EQ(propertyValue(restored, 41, 100), originalFb);
+    EXPECT_EQ(first.output->requestedReferenceWhite(), 250);
+    EXPECT_TRUE(first.output->hdrActive());
+    EXPECT_TRUE(peer.output->hdrActive());
+    EXPECT_EQ(peer.acquired, peerAcquired);
+    EXPECT_EQ(std::count(card.destroyedBlobs.begin(), card.destroyedBlobs.end(), firstBlob), 0);
+    EXPECT_EQ(std::count(card.destroyedBlobs.begin(), card.destroyedBlobs.end(), peerBlob), 0);
+
+    ASSERT_TRUE(Output::configure({{first.output.get(), mode, false, false, false, 120}}, false));
+    EXPECT_FALSE(first.output->hdrActive());
+    EXPECT_TRUE(peer.output->hdrActive());
+    EXPECT_EQ(peer.acquired, peerAcquired);
+    EXPECT_EQ(std::count(card.destroyedBlobs.begin(), card.destroyedBlobs.end(), firstBlob), 1);
+    EXPECT_EQ(std::count(card.destroyedBlobs.begin(), card.destroyedBlobs.end(), peerBlob), 0);
+}
+
+TEST(DrmHdrTransaction, SharedRendererProducesDistinctPixelsOnThreeKmsRoutes)
+{
+    auto renderer = render::EglRendererTestAccess::create(2);
+    if (!renderer || !render::EglRenderTarget::configHasTenBitColor(renderer->eglDisplay(),
+                                                                    renderer->eglConfig())
+        || !renderer->supportsManagedColor())
+        GTEST_SKIP() << "No managed ten-bit EGL renderer";
+    cutefish::testing::FakeDrmDevice device;
+    HdrHead dim, plain, bright;
+    ASSERT_TRUE(dim.init(device, *renderer, 1, true));
+    ASSERT_TRUE(plain.init(device, *renderer, 2, false));
+    ASSERT_TRUE(bright.init(device, *renderer, 3, true));
+    const auto mode = dim.output->mode();
+    ASSERT_TRUE(Output::configure({{dim.output.get(), mode, true, false, true, 80},
+                                   {plain.output.get(), mode, true, false, false, 203},
+                                   {bright.output.get(), mode, true, false, true, 400}}, false));
+    for (auto *head : {&dim, &plain, &bright}) {
+        head->readPixel = true;
+        head->output->setRenderCallback([](render::Renderer &r, uint64_t) {
+            r.fillRect({0, 0, 16, 16}, {1, 1, 1, 1}); // opaque white SDR graphics
+        });
+        head->output->scheduleFrame(Output::Reason::Scene);
+    }
+    ASSERT_TRUE(test::runUntil([&] {
+        return !dim.red.empty() && !plain.red.empty() && !bright.red.empty();
+    }, std::chrono::milliseconds(8000)));
+    // Independently calculated ST 2084 inverse EOTF codes at 80 and 400 cd/m²,
+    // quantized to bytes by readPixels. Untagged white on SDR is full scale.
+    EXPECT_NEAR(dim.red.front(), 124, 2);
+    EXPECT_EQ(plain.red.front(), 255);
+    EXPECT_NEAR(bright.red.front(), 166, 2);
+}
+
+TEST(DrmHdrTransaction, InheritedHdrIsNeverClaimedAsARestorableCrossDeviceRoute)
+{
+    auto renderer = render::EglRendererTestAccess::create(2);
+    ASSERT_TRUE(renderer);
+    cutefish::testing::FakeDrmDevice a, b;
+    HdrHead first, peer;
+    ASSERT_TRUE(first.init(a, *renderer, 1, true, 128, true));
+    ASSERT_TRUE(peer.init(b, *renderer, 1, false));
+    const auto mode = first.output->mode();
+    std::vector<Output::Configuration> changes {
+        {first.output.get(), mode, true, false, true},
+        {peer.output.get(), mode, true},
+    };
+    backend::DrmCommitStatus status;
+    std::string diagnostic;
+    EXPECT_FALSE(Output::configure(changes, false, &status, &diagnostic));
+    EXPECT_EQ(status, backend::DrmCommitStatus::InvalidRequest);
+    EXPECT_NE(diagnostic.find("owned SDR"), std::string::npos);
+    EXPECT_TRUE(a.commits.empty());
+    EXPECT_TRUE(b.commits.empty());
+    // A regular SDR takeover may still be needed to bring the desktop up.
+    // If another card fails, the first route is safely parked and a reprobe
+    // is requested; never publish a candidate nor claim the old HDR frame.
+    changes[0].hdr = false;
+    first.format = DRM_FORMAT_XRGB8888;
+    b.commitFilter = [](const auto &commit) { return bool(commit.flags & DRM_MODE_ATOMIC_TEST_ONLY); };
+    EXPECT_FALSE(Output::configure(changes, false, &status, &diagnostic));
+    EXPECT_EQ(status, backend::DrmCommitStatus::RollbackFailed);
+    EXPECT_FALSE(first.output->isEnabled());
+    EXPECT_FALSE(first.output->hdrActive());
+    EXPECT_EQ(first.acquired, first.released);
+    EXPECT_EQ(a.realCommitCount(), 2u); // applied candidate, then safe detach
+    EXPECT_EQ(propertyValue(a.commits.back().request, 21, 10), 0u);
+    EXPECT_EQ(std::count(a.destroyedBlobs.begin(), a.destroyedBlobs.end(), 77u), 0);
+}
+
+TEST(DrmHdrTransaction, HdrTransitionSnapshotIsSdrAndDoesNotTouchCurrentOutputOrScanout)
+{
+    auto renderer = render::EglRendererTestAccess::create(2);
+    if (!renderer || !render::EglRenderTarget::configHasTenBitColor(renderer->eglDisplay(),
+                                                                    renderer->eglConfig())
+        || !renderer->supportsManagedColor())
+        GTEST_SKIP() << "No managed ten-bit EGL renderer";
+    cutefish::testing::FakeDrmDevice device;
+    HdrHead head;
+    ASSERT_TRUE(head.init(device, *renderer, 1, true));
+    ASSERT_TRUE(Output::configure({{head.output.get(), head.output->mode(), true, false, true}}, false));
+    const auto kms = device.commits.size();
+    const auto acquired = head.acquired;
+    const base::Size size(16, 16);
+    render::OutputRenderContext peer {"peer", base::Rect(size), size, 1, 0, 17};
+    auto target = render::EglRenderTarget::createPbuffer(renderer->eglDisplay(), renderer->eglConfig(), size);
+    ASSERT_TRUE(target);
+    render::TargetRetirement retire {renderer.get(), target.get()};
+    renderer->setOutputContext(peer);
+    ASSERT_TRUE(renderer->beginFrame(target.get()));
+    renderer->clear({1, 0, 0, 1});
+    ASSERT_TRUE(renderer->endFrame());
+    const auto surface = eglGetCurrentSurface(EGL_DRAW);
+    ASSERT_EQ(surface, target->eglSurface());
+    auto context = peer;
+    context.outputId = "kms-1";
+    context.colorMode = render::OutputColorMode::HdrPq;
+    const uint8_t low[] = {76, 76, 76, 255}; // ~9.802 nits ST 2084
+    auto tag = renderer->createTexture({1, 1}, low);
+    ASSERT_TRUE(tag);
+    const auto paint = [&](render::Renderer &r) {
+        EXPECT_TRUE(r.capturing);
+        EXPECT_EQ(r.outputContext().colorMode, render::OutputColorMode::Sdr);
+        r.setSourceColorDescription({render::ColorPrimaries::Bt2020, render::ColorTransfer::Pq});
+        r.drawTexture(tag.get(), base::Rect(size), 1.0f);
+        r.setSourceColorDescription({});
+    };
+    auto snap = head.output->renderOffscreen(context, paint);
+    ASSERT_TRUE(snap);
+    EXPECT_EQ(eglGetCurrentSurface(EGL_DRAW), surface);
+    EXPECT_EQ(renderer->outputContext().outputId, "peer");
+    EXPECT_EQ(renderer->outputContext().frame, 17u);
+    EXPECT_FALSE(renderer->capturing);
+    uint8_t pixel[4] {};
+    glReadPixels(2, 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    EXPECT_EQ(pixel[0], 255); // untouched peer
+    EXPECT_EQ(pixel[1], 0);
+    EXPECT_EQ(pixel[2], 0);
+    EXPECT_EQ(device.commits.size(), kms);
+    EXPECT_EQ(head.acquired, acquired);
+
+    ASSERT_TRUE(renderer->beginFrame(target.get()));
+    EXPECT_FALSE(head.output->renderOffscreen(context, [&](render::Renderer &) {
+        ADD_FAILURE() << "Must not interrupt a live display frame";
+    }));
+    renderer->drawTexture(snap.get(), base::Rect(size), 1.0f);
+    glReadPixels(2, 2, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+    for (unsigned i = 0; i < 3; ++i)
+        EXPECT_NEAR(pixel[i], 88, 4); // 100-nit sRGB, neither raw PQ nor linear bytes
+    EXPECT_EQ(glGetError(), GLenum(GL_NO_ERROR));
+    renderer->cancelFrame();
+    head.output->setSecureScanout(true);
+    EXPECT_FALSE(head.output->renderOffscreen(context, [&](render::Renderer &) {
+        ADD_FAILURE() << "Must not paint a transition from a secure route";
+    }));
+}
+
+TEST(DrmHdrTransaction, SameTaggedTextureProducesPqAndSrgbOnIndependentMirrorTargets)
+{
+    auto renderer = render::EglRendererTestAccess::create(2);
+    if (!renderer || !render::EglRenderTarget::configHasTenBitColor(renderer->eglDisplay(),
+                                                                    renderer->eglConfig())
+        || !renderer->supportsManagedColor())
+        GTEST_SKIP() << "No managed ten-bit EGL renderer";
+    cutefish::testing::FakeDrmDevice device;
+    HdrHead hdr, sdr;
+    ASSERT_TRUE(hdr.init(device, *renderer, 1, true));
+    ASSERT_TRUE(sdr.init(device, *renderer, 2, false));
+    const auto mode = hdr.output->mode();
+    ASSERT_TRUE(Output::configure({{hdr.output.get(), mode, true, false, true},
+                                   {sdr.output.get(), mode, true}}, false));
+    const uint8_t low[] = {76, 76, 76, 255};
+    auto shared = renderer->createTexture({1, 1}, low);
+    ASSERT_TRUE(shared);
+    for (auto *head : {&hdr, &sdr}) {
+        head->readPixel = true;
+        head->output->setPrepareCallback([](render::Renderer &r, uint64_t) {
+            auto context = r.outputContext();
+            context.hasHdrContent = true; // both destinations sample the same logical viewport
+            r.setOutputContext(std::move(context));
+        });
+        head->output->setRenderCallback([&](render::Renderer &r, uint64_t) {
+            r.setSourceColorDescription({render::ColorPrimaries::Bt2020, render::ColorTransfer::Pq});
+            r.drawTexture(shared.get(), {0, 0, 16, 16}, 1.0f);
+            r.setSourceColorDescription({});
+        });
+        head->output->scheduleFrame(Output::Reason::Scene);
+    }
+    ASSERT_TRUE(test::runUntil([&] { return !sdr.red.empty() && !hdr.red.empty(); },
+                               std::chrono::milliseconds(8000)));
+    EXPECT_NEAR(hdr.red.front(), 76, 2);
+    EXPECT_NEAR(sdr.red.front(), 88, 4);
+}
+
+TEST(DrmHdrTransaction, MultiDeviceLayoutWaitsForSecureFramesButPowerOffCanParkRoutes)
+{
+    auto renderer = render::EglRendererTestAccess::create();
+    ASSERT_TRUE(renderer);
+    cutefish::testing::FakeDrmDevice a, b;
+    HdrHead first, other;
+    ASSERT_TRUE(first.init(a, *renderer, 1, false));
+    ASSERT_TRUE(other.init(b, *renderer, 1, false));
+    const auto mode = first.output->mode();
+    const std::vector<Output::Configuration> lit {
+        {first.output.get(), mode, true}, {other.output.get(), mode, true}
+    };
+    ASSERT_TRUE(Output::configure(lit, false));
+    first.output->setSecureScanout(true);
+    other.output->setSecureScanout(true);
+    ASSERT_FALSE(first.output->lastPresentedFrameWasSecure());
+    ASSERT_FALSE(other.output->lastPresentedFrameWasSecure());
+    a.commits.clear();
+    b.commits.clear();
+    backend::DrmCommitStatus status;
+    EXPECT_FALSE(Output::configure(lit, false, &status));
+    EXPECT_EQ(status, backend::DrmCommitStatus::Invalidated);
+    EXPECT_TRUE(a.commits.empty());
+    EXPECT_TRUE(b.commits.empty());
+
+    b.commitFilter = [](const auto &c) { return bool(c.flags & DRM_MODE_ATOMIC_TEST_ONLY); };
+    EXPECT_FALSE(Output::configure({{first.output.get(), mode, false}, {other.output.get(), mode, false}},
+                                   false, &status));
+    EXPECT_EQ(status, backend::DrmCommitStatus::RollbackFailed);
+    EXPECT_FALSE(first.output->isEnabled());
+    EXPECT_TRUE(first.output->lastPresentedFrameWasSecure()); // safely parked
+    EXPECT_TRUE(other.output->isEnabled()); // rejected atomically
+    ASSERT_EQ(a.realCommitCount(), 2u);
+    const auto &parked = a.commits.back().request;
+    bool found = false;
+    EXPECT_EQ(propertyValue(parked, 21, 10, &found), 0u); // CRTC ACTIVE
+    EXPECT_TRUE(found);
+    EXPECT_EQ(propertyValue(parked, 41, 100, &found), 0u); // primary FB_ID
+    EXPECT_TRUE(found);
+    EXPECT_EQ(first.acquired, first.released);
+
+    // A single-GPU secure black modeset does not require multi-GPU compensation.
+    b.commitFilter = {};
+    ASSERT_TRUE(Output::configure({{other.output.get(), mode, true}}, false));
+    ASSERT_TRUE(other.output->lastPresentedFrameWasSecure());
+    ASSERT_TRUE(Output::configure(lit, false));
+    EXPECT_TRUE(first.output->lastPresentedFrameWasSecure());
+    EXPECT_TRUE(other.output->lastPresentedFrameWasSecure());
 }

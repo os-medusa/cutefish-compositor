@@ -6,6 +6,7 @@
 
 #include "base/signal.h"
 #include "display/display_identity.h"
+#include "display/hdr_state.h"
 #include "base/timer.h"
 #include "core/main_loop.h"
 #include "display/native_display_delegate.h"
@@ -83,6 +84,11 @@ public:
     ConfigurationResult setPower(const std::vector<DisplayId> &displays,
                                  NativeDisplayDelegate::PowerState state);
 
+    // Set only after verifying the GL working target and Wayland protocol.
+    void setExperimentalHdrEnabled(bool enabled) { experimentalHdrEnabled = enabled; }
+    HdrOutputState getHdrState(const DisplayId &id) const;
+    HdrRequestResult setHdrEnabled(const DisplayId &id, bool enabled);
+
     bool isPoweredOff(const DisplayId &id) const
     {
         const auto state = powerStates.find(id);
@@ -90,6 +96,8 @@ public:
     }
 
     std::function<void()> lockRequested;
+    // An effective transport or eligibility change without a layout revision.
+    std::function<void()> outputColorChanged;
     // A rotation's transition waits for it as for the desktop window.
     std::function<bool()> backgroundReady;
     std::function<bool(const std::string &)> capturePending;
@@ -144,22 +152,41 @@ private:
     void publish();
     void captureOutgoingFrames();
     void startStartupCover();
+    void updateCursorTargets();
+    void updateOutputColorModes();
+    backend::DrmOutput *nativeOutput(const DisplayId &id) const;
+    std::vector<DisplayId> activeHdrOutputs() const;
+    void rememberHdrReversions(const std::vector<DisplayId> &outputs, const char *reason);
+    bool independentColorRoutes(const std::vector<DisplayId> &destinations) const;
+    std::string hdrEnableBlocker(const DisplayId &id, const backend::DrmOutput *output) const;
+    HdrRequestResult changeHdr(const DisplayId &id, backend::DrmOutput &output, bool enabled);
     void bindFrames();
     static HardwareSnapshot discover(backend::DrmBackend *backend,
                                      const std::vector<compositor::Output *> &models,
                                      const std::string &instance, uint64_t generation,
                                      DisplayIdentity &identity);
+    void restoreSuspendedColor();
+    std::set<DisplayId> suspendedColor;
+    bool startupColorPending = false;
+    std::shared_ptr<bool> alive = std::make_shared<bool>(true);
     base::Subscription activityConnection;
     std::set<DisplayId> wakeOnInput;
     DisplayIdentity identity;
     std::vector<std::unique_ptr<compositor::Output>> ownedModels;
     uint64_t nextFrameToken = 0;
     struct OutputBinding {
+        std::shared_ptr<compositor::Output *> modelSlot;
         std::vector<base::Subscription> subscriptions;
         base::Subscription repaint;
     };
     std::map<backend::DrmOutput *, OutputBinding> boundOutputs;
     render::ColorTransform colorTransform;
+    bool experimentalHdrEnabled = false;
+    struct HdrNote {
+        HdrStatus status;
+        std::string detail;
+    };
+    std::unordered_map<DisplayId, HdrNote> hdrNotes;
 
     DisplayManager &displayManager;
     backend::DrmBackend *backend;

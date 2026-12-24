@@ -9,18 +9,64 @@
 #include <GLES2/gl2ext.h>
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <drm_fourcc.h>
 #include <gbm.h>
 #include <sys/stat.h>
 #include <xf86drm.h>
 
 #include "core/logging.h"
+#include "render/gl_hdr_color.h"
 #include "render_shaders.h"
 #include <cassert>
 #include "base/region.h"
 #include "base/transform.h"
 
 namespace cutefish::render {
+namespace {
+
+std::string managedFragment(const char *body, const char *extensions = "")
+{
+    return std::string(extensions) + "\n#define CUTEFISH_MANAGED_COLOR 1\nprecision highp float;\n"
+            + shaders::rounded_clip + shaders::hdr_color + body + shaders::clipped_main;
+}
+
+bool hasTenBitFramebuffer()
+{
+    GLint red = 0, green = 0, blue = 0;
+    glGetIntegerv(GL_RED_BITS, &red);
+    glGetIntegerv(GL_GREEN_BITS, &green);
+    glGetIntegerv(GL_BLUE_BITS, &blue);
+    return red >= 10 && green >= 10 && blue >= 10;
+}
+
+// Probes can run while another draw or capture owns this context. EGL
+// currentness alone does not preserve GL state. ES2 only has a shared FBO.
+class ScopedProbeBindings {
+public:
+    explicit ScopedProbeBindings(const EglContext &context)
+        : split(context.glVersion().starts_with("OpenGL ES 3"))
+    {
+        glGetIntegerv(GL_FRAMEBUFFER_BINDING, &draw);
+        if (split)
+            glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &read);
+        glGetIntegerv(GL_TEXTURE_BINDING_2D, &texture);
+    }
+    ~ScopedProbeBindings()
+    {
+        glBindFramebuffer(GL_FRAMEBUFFER, draw);
+        if (split)
+            glBindFramebuffer(GL_READ_FRAMEBUFFER, read);
+        glBindTexture(GL_TEXTURE_2D, texture);
+    }
+    ScopedProbeBindings(const ScopedProbeBindings &) = delete;
+    ScopedProbeBindings &operator=(const ScopedProbeBindings &) = delete;
+private:
+    bool split;
+    GLint draw = 0, read = 0, texture = 0;
+};
+
+} // namespace
 
 EglRenderer::EglRenderer(std::shared_ptr<EglContext> context, gbm_device *device)
     : m_context(std::move(context))
@@ -36,7 +82,8 @@ EglRenderer::EglRenderer(std::shared_ptr<EglContext> context, gbm_device *device
 EglRenderer::~EglRenderer()
 {
     if (!m_colorProgram && !m_textureProgram && !m_crossFadeProgram && !m_externalProgram
-        && !m_backdrop && !m_dropShadow && !textureCacheSize())
+        && !m_backdrop && !m_dropShadow && !m_managedTextureProgram && !m_workingFramebuffer
+        && !textureCacheSize())
         return;
     ScopedEglCurrent current(*m_context);
     if (!current.valid())
@@ -49,19 +96,29 @@ EglRenderer::~EglRenderer()
     m_textureProgram.reset();
     m_crossFadeProgram.reset();
     m_externalProgram.reset();
+    m_managedTextureProgram.reset();
+    m_managedExternalProgram.reset();
+    m_managedCrossFadeProgram.reset();
+    m_colorResolveProgram.reset();
+    releaseWorkingFramebuffer();
 }
 
-std::unique_ptr<EglRenderer> EglRenderer::create(gbm_device *device, uint32_t format)
+std::unique_ptr<EglRenderer> EglRenderer::create(gbm_device *device, uint32_t format,
+                                                  bool alternateFormats)
 {
-    auto context = EglContext::create(device, format);
+    auto context = EglContext::create(device, format, alternateFormats);
     if (!context)
         return nullptr;
     return std::unique_ptr<EglRenderer>(new EglRenderer(std::move(context), device));
 }
 
-std::unique_ptr<EglRenderTarget> EglRenderer::createTarget(gbm_surface *surface, const base::Size &size)
+std::unique_ptr<EglRenderTarget> EglRenderer::createTarget(gbm_surface *surface,
+                                                          const base::Size &size, uint32_t format)
 {
-    auto target = EglRenderTarget::create(m_context->display(), m_context->config(), surface, size);
+    const auto config = m_context->windowConfig(format);
+    if (!config)
+        return nullptr;
+    auto target = EglRenderTarget::create(m_context->display(), config, surface, size);
     if (!target || !m_context->makeCurrent(target->eglSurface()))
         return nullptr;
     if (!m_colorProgram && !initPrograms()) {
@@ -116,22 +173,27 @@ bool EglRenderer::initPrograms(const char *fragmentOverride, const char *externa
     m_clipUniforms.clear();
     m_colorUniform = m_colorProgram.uniform("uColor");
     resolveTextureUniforms(m_textureUniforms, m_textureProgram);
-    m_crossFadeUniforms = CrossFadeUniforms();
-    m_crossFadeUniforms.fromTexture = m_crossFadeProgram.uniform("uFromTexture");
-    m_crossFadeUniforms.toTexture = m_crossFadeProgram.uniform("uToTexture");
-    m_crossFadeUniforms.fromTransform = m_crossFadeProgram.uniform("uFromTransform");
-    m_crossFadeUniforms.toTransform = m_crossFadeProgram.uniform("uToTransform");
-    m_crossFadeUniforms.fromBounds = m_crossFadeProgram.uniform("uFromBounds");
-    m_crossFadeUniforms.toBounds = m_crossFadeProgram.uniform("uToBounds");
-    m_crossFadeUniforms.flags = m_crossFadeProgram.uniform("uFlags");
-    m_crossFadeUniforms.blend = m_crossFadeProgram.uniform("uBlend");
-    m_crossFadeUniforms.alpha = m_crossFadeProgram.uniform("uAlpha");
-    glUseProgram(m_crossFadeProgram);
-    glUniform1i(m_crossFadeUniforms.fromTexture, 0);
-    glUniform1i(m_crossFadeUniforms.toTexture, 1);
+    resolveCrossFadeUniforms(m_crossFadeUniforms, m_crossFadeProgram);
     if (m_externalProgram)
         resolveTextureUniforms(m_externalUniforms, m_externalProgram);
     return true;
+}
+
+void EglRenderer::resolveCrossFadeUniforms(CrossFadeUniforms &uniforms, const GlProgram &program)
+{
+    uniforms = CrossFadeUniforms();
+    uniforms.fromTexture = program.uniform("uFromTexture");
+    uniforms.toTexture = program.uniform("uToTexture");
+    uniforms.fromTransform = program.uniform("uFromTransform");
+    uniforms.toTransform = program.uniform("uToTransform");
+    uniforms.fromBounds = program.uniform("uFromBounds");
+    uniforms.toBounds = program.uniform("uToBounds");
+    uniforms.flags = program.uniform("uFlags");
+    uniforms.blend = program.uniform("uBlend");
+    uniforms.alpha = program.uniform("uAlpha");
+    glUseProgram(program);
+    glUniform1i(uniforms.fromTexture, 0);
+    glUniform1i(uniforms.toTexture, 1);
 }
 
 void EglRenderer::resolveTextureUniforms(TextureUniforms &uniforms, const GlProgram &program)
@@ -144,6 +206,187 @@ void EglRenderer::resolveTextureUniforms(TextureUniforms &uniforms, const GlProg
     // The sampler always reads unit 0.
     glUseProgram(program);
     glUniform1i(uniforms.texture, 0);
+}
+
+bool EglRenderer::supportsManagedColor()
+{
+    if (m_managedSupported)
+        return *m_managedSupported;
+    if (m_lastTarget && !m_context->isCurrent()) {
+        if (!m_context->makeCurrent(m_lastTarget->eglSurface()))
+            return false;
+        return initializeManagedColor();
+    }
+    ScopedEglCurrent current(*m_context);
+    return current.valid() && initializeManagedColor();
+}
+
+bool EglRenderer::supportsHdrOutput(EglRenderTarget *target)
+{
+    if (!target || (m_current && m_current != target))
+        return false;
+    const EGLDisplay previousDisplay = eglGetCurrentDisplay();
+    const EGLContext previousContext = eglGetCurrentContext();
+    const EGLSurface previousDraw = eglGetCurrentSurface(EGL_DRAW);
+    const EGLSurface previousRead = eglGetCurrentSurface(EGL_READ);
+    if (!m_context->makeCurrent(target->eglSurface()))
+        return false;
+    const bool ready = [&] {
+        ScopedProbeBindings bindings(*m_context);
+        glBindFramebuffer(GL_FRAMEBUFFER, 0);
+        return hasTenBitFramebuffer() && initializeManagedColor()
+                && ensureWorkingFramebuffer(target->size());
+    }();
+    const EGLDisplay restoreDisplay = previousDisplay != EGL_NO_DISPLAY
+            ? previousDisplay : m_context->display();
+    const bool restored = eglMakeCurrent(restoreDisplay, previousDraw, previousRead, previousContext);
+    return ready && restored;
+}
+
+bool EglRenderer::initializeManagedColor()
+{
+    if (m_managedSupported)
+        return *m_managedSupported;
+    m_managedSupported = false;
+    if (!m_context->glVersion().starts_with("OpenGL ES 3")
+        || (!m_context->supportsGl("GL_EXT_color_buffer_float")
+            && !m_context->supportsGl("GL_EXT_color_buffer_half_float"))
+        || fragmentPrecisionDefines().empty()
+        || (!m_colorProgram && !initPrograms()))
+        return false;
+
+    if (!ensureWorkingFramebuffer({1, 1}))
+        return false;
+
+    auto texture = GlProgram::create(shaders::texture_vertex_shader,
+                                     managedFragment(shaders::texture_fragment_shader).c_str());
+    auto crossFade = GlProgram::create(shaders::texture_vertex_shader,
+                                       managedFragment(shaders::crossfade_fragment_shader).c_str());
+    auto external = m_externalProgram
+            ? GlProgram::create(shaders::texture_vertex_shader,
+                                managedFragment(shaders::external_fragment_shader, shaders::external_extension).c_str())
+            : GlProgram();
+    const std::string resolveFragment = std::string("precision highp float;\n")
+            + shaders::hdr_color + shaders::hdr_resolve_fragment_shader;
+    auto resolve = GlProgram::create(shaders::texture_vertex_shader, resolveFragment.c_str());
+    if (!texture || !crossFade || !resolve || (m_externalProgram && !external))
+        return false;
+    m_managedTextureProgram = std::move(texture);
+    m_managedCrossFadeProgram = std::move(crossFade);
+    m_managedExternalProgram = std::move(external);
+    m_colorResolveProgram = std::move(resolve);
+    m_pass.setColorResolveProgram(&m_colorResolveProgram);
+
+    const auto layerUniforms = [this](TextureUniforms &uniforms, const GlProgram &program) {
+        resolveTextureUniforms(uniforms, program);
+        uniforms.description = program.uniform("uColorDescription");
+        uniforms.size = program.uniform("uTextureSize");
+        uniforms.white = program.uniform("uReferenceWhite");
+        uniforms.destinationPeak = program.uniform("uDestinationPeak");
+        uniforms.encodeSdr = program.uniform("uEncodeSdr");
+    };
+    layerUniforms(m_managedTextureUniforms, m_managedTextureProgram);
+    if (m_managedExternalProgram)
+        layerUniforms(m_managedExternalUniforms, m_managedExternalProgram);
+    auto &blend = m_managedCrossFadeUniforms;
+    resolveCrossFadeUniforms(blend, m_managedCrossFadeProgram);
+    blend.fromDescription = m_managedCrossFadeProgram.uniform("uFromDescription");
+    blend.toDescription = m_managedCrossFadeProgram.uniform("uToDescription");
+    blend.sizes = m_managedCrossFadeProgram.uniform("uLayerSizes");
+    blend.white = m_managedCrossFadeProgram.uniform("uReferenceWhite");
+    blend.destinationPeak = m_managedCrossFadeProgram.uniform("uDestinationPeak");
+    blend.encodeSdr = m_managedCrossFadeProgram.uniform("uEncodeSdr");
+    m_managedSupported = true;
+    return true;
+}
+
+bool EglRenderer::ensureWorkingFramebuffer(const base::Size &size)
+{
+    if (m_workingFramebuffer && size == m_workingSize)
+        return true;
+    const auto cached = std::find_if(m_spareWorkingFrames.begin(), m_spareWorkingFrames.end(),
+            [&size](const auto &f) { return f.size == size; });
+    if (cached != m_spareWorkingFrames.end()) {
+        std::swap(m_workingSize, cached->size);
+        std::swap(m_workingTexture, cached->texture);
+        std::swap(m_workingFramebuffer, cached->framebuffer);
+        std::rotate(m_spareWorkingFrames.begin(), cached, std::next(cached));
+        trimWorkingBuffers();
+        return true;
+    }
+    if (size.isEmpty())
+        return false;
+    GLint limit = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &limit);
+    if (size.width() > limit || size.height() > limit)
+        return false;
+
+    GLuint texture = 0, framebuffer = 0;
+    ScopedProbeBindings bindings(*m_context);
+    GLint oldUnpackBuffer = 0;
+    glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &oldUnpackBuffer);
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, 0);
+    glGenTextures(1, &texture);
+    glBindTexture(GL_TEXTURE_2D, texture);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+    glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA16F, size.width(), size.height(), 0, GL_RGBA, GL_HALF_FLOAT, nullptr);
+    glGenFramebuffers(1, &framebuffer);
+    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
+    glFramebufferTexture2D(GL_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, GL_TEXTURE_2D, texture, 0);
+    const bool complete = texture && framebuffer && glCheckFramebufferStatus(GL_FRAMEBUFFER) == GL_FRAMEBUFFER_COMPLETE
+            && glGetError() == GL_NO_ERROR;
+    glBindBuffer(GL_PIXEL_UNPACK_BUFFER, oldUnpackBuffer);
+    if (!complete) {
+        glDeleteFramebuffers(1, &framebuffer);
+        glDeleteTextures(1, &texture);
+        return false;
+    }
+    if (m_workingFramebuffer)
+        m_spareWorkingFrames.insert(m_spareWorkingFrames.begin(),
+                                    {m_workingSize, m_workingTexture, m_workingFramebuffer});
+    m_workingTexture = texture;
+    m_workingFramebuffer = framebuffer;
+    m_workingSize = size;
+    trimWorkingBuffers();
+    return true;
+}
+
+void EglRenderer::trimWorkingBuffers()
+{
+    // Preserve the previous two-output guarantee. Keep additional spares only
+    // while the entire spare set fits in 128 MiB (RGBA16F = 8 bytes/pixel).
+    uint64_t bytes = 0;
+    size_t keep = 0;
+    for (const auto &f : m_spareWorkingFrames) {
+        bytes += uint64_t(f.size.width()) * f.size.height() * 8;
+        if (keep && (bytes > 128ull * 1024 * 1024 || keep >= 3))
+            break;
+        ++keep;
+    }
+    while (m_spareWorkingFrames.size() > keep) {
+        auto &f = m_spareWorkingFrames.back();
+        glDeleteFramebuffers(1, &f.framebuffer);
+        glDeleteTextures(1, &f.texture);
+        m_spareWorkingFrames.pop_back();
+    }
+}
+
+void EglRenderer::releaseWorkingFramebuffer()
+{
+    if (m_workingFramebuffer)
+        glDeleteFramebuffers(1, &m_workingFramebuffer);
+    if (m_workingTexture)
+        glDeleteTextures(1, &m_workingTexture);
+    m_workingFramebuffer = m_workingTexture = 0;
+    m_workingSize = {};
+    for (auto &f : m_spareWorkingFrames) {
+        glDeleteFramebuffers(1, &f.framebuffer);
+        glDeleteTextures(1, &f.texture);
+    }
+    m_spareWorkingFrames.clear();
 }
 
 EglRenderer::ClipUniforms &EglRenderer::clipUniforms(const GlProgram &program)
@@ -255,6 +498,38 @@ std::shared_ptr<Texture> EglRenderer::importDmaBuf(const DmaBufAttributes &attri
     return m_importer.import(attributes);
 }
 
+std::unique_ptr<Texture> EglRenderer::captureTransitionTexture(EglRenderTarget *output,
+                                                             OutputRenderContext context,
+                                                             const std::function<void()> &paint)
+{
+    if (m_current || !output || context.logicalViewport.isEmpty())
+        return {};
+    ScopedEglCurrent current(*m_context);
+    if (!current.valid() || !initializeManagedColor())
+        return {};
+    // Keep the scene unrotated: ScreenTransitionNode and DeskSwitchNode position
+    // the image later. Omit letterbox margins, not scene content.
+    auto size = context.nativeContentRect.isEmpty() ? output->size() : context.nativeContentRect.size();
+    if (context.transform % 2)
+        size = {size.height(), size.width()};
+    context.nativeTargetSize = size;
+    context.nativeContentRect = base::Rect(size);
+    context.transform = 0;
+    context.colorMode = OutputColorMode::Sdr;
+    context.hasHdrContent = true;
+
+    // Only a geometry anchor for scene draw methods; the pass binds its own
+    // FP16 FBO before clearing or painting and resolves into a new sRGB texture.
+    ScopedValue frame(m_current);
+    ScopedValue failed(m_frameFailed);
+    ScopedValue clips(m_roundedClips);
+    m_current = output;
+    m_frameFailed = false;
+    m_roundedClips.clear();
+    auto image = m_pass.snapshot(*this, context, size, paint);
+    return m_frameFailed ? nullptr : std::move(image);
+}
+
 ui::Bitmap EglRenderer::captureFrame(const std::function<void()> &paint)
 {
     if (!m_current || m_pass.viewport().isEmpty())
@@ -317,7 +592,7 @@ bool EglRenderer::captureToDmaBuf(const OutputRenderContext &context, const base
 
 bool EglRenderer::copyOutputFrame(const base::Size &size)
 {
-    if (!m_current || !capturing || size != m_current->size()
+    if (!m_current || !capturing || m_managedFrame || size != m_current->size()
         || !m_context->glVersion().starts_with("OpenGL ES 3"))
         return false;
     GLint destination = 0;
@@ -351,6 +626,7 @@ const DmaBufFormats &EglRenderer::captureDmaBufFormats() const
             eglGetProcAddress("glEGLImageTargetTexture2DOES"));
     if (!current.valid() || !imageTargetTexture)
         return *m_captureFormats;
+    ScopedProbeBindings bindings(*m_context);
 
     const int fd = gbm_device_get_fd(m_device);
     struct stat deviceStat = {};
@@ -501,6 +777,19 @@ bool EglRenderer::endFrame()
 {
     if (!m_current)
         return false;
+    if (m_frameFailed) {
+        cancelFrame();
+        return false;
+    }
+    if (m_managedFrame) {
+        glBindFramebuffer(GL_FRAMEBUFFER, m_frameFramebuffer);
+        m_managedFrame = false;
+        if (!resolveWorkingColor(m_colorResolveProgram, m_workingTexture, m_current->size(),
+                                 outputContext(), m_managedTint, m_repaint ? &*m_repaint : nullptr)) {
+            cancelFrame();
+            return false;
+        }
+    }
     const bool ok = m_current->swap(m_swapState);
     ++m_framesEnded;
     if (m_backdrop) {
@@ -555,6 +844,12 @@ void EglRenderer::tintFrame(const ColorTransform &transform)
 {
     if (!m_current || transform.isIdentity())
         return;
+    if (m_managedFrame) {
+        // SDR night light is a final encoded transform, not an input grade.
+        if (outputContext().colorMode == OutputColorMode::Sdr)
+            m_managedTint = transform;
+        return;
+    }
     GLint viewport[4];
     glGetIntegerv(GL_VIEWPORT, viewport);
     glViewport(0, 0, m_current->size().width(), m_current->size().height());
@@ -579,6 +874,9 @@ void EglRenderer::tintFrame(const ColorTransform &transform)
 
 void EglRenderer::cancelFrame()
 {
+    if (m_managedFrame)
+        glBindFramebuffer(GL_FRAMEBUFFER, m_frameFramebuffer);
+    m_managedFrame = false;
     glDisable(GL_SCISSOR_TEST);
     m_repaint.reset();
     paintClip.reset();
@@ -590,13 +888,17 @@ void EglRenderer::cancelFrame()
 void EglRenderer::setOutputContext(OutputRenderContext context)
 {
     Renderer::setOutputContext(std::move(context));
-    if (m_current)
-        beginFrame(m_current);
+    if (m_current && !beginFrame(m_current))
+        m_frameFailed = true;
 }
 
 bool EglRenderer::beginFrame(RenderTarget *target)
 {
     auto *eglTarget = static_cast<EglRenderTarget *>(target);
+    if (m_managedFrame) {
+        glBindFramebuffer(GL_FRAMEBUFFER, m_frameFramebuffer);
+        m_managedFrame = false;
+    }
     if (!makeCurrent(eglTarget))
         return false;
 
@@ -608,6 +910,33 @@ bool EglRenderer::beginFrame(RenderTarget *target)
     GLint framebuffer = 0;
     glGetIntegerv(GL_FRAMEBUFFER_BINDING, &framebuffer);
     m_frameFramebuffer = static_cast<unsigned int>(framebuffer);
+    m_frameFailed = false;
+    m_managedTint = {};
+    const bool managed = colorManaged();
+    if (outputContext().colorMode == OutputColorMode::HdrPq) {
+        const auto &context = outputContext();
+        if (!std::isfinite(context.peakLuminance) || !std::isfinite(context.referenceWhite)
+            || context.peakLuminance < 1 || context.peakLuminance > 10000
+            || context.referenceWhite < 1 || context.referenceWhite > context.peakLuminance
+            || !hasTenBitFramebuffer()) {
+            cancelFrame();
+            return false;
+        }
+    }
+    if (managed) {
+        if (!initializeManagedColor() || !ensureWorkingFramebuffer(eglTarget->size())) {
+            cancelFrame();
+            return false;
+        }
+        glBindFramebuffer(GL_FRAMEBUFFER, m_workingFramebuffer);
+        glDisable(GL_SCISSOR_TEST);
+        glClearColor(0, 0, 0, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        m_managedFrame = true;
+    }
+    // EGL damage history belongs to the physical target. The scratch texture
+    // was cleared above; never resolve its unpainted pixels over an aged buffer.
+    // prepareDamage covers backdrop samples and falls back to full on age 0.
     m_pass.setGeometry(content.size(), outputContext().logicalViewport.topLeft());
     glViewport(content.x(), eglTarget->size().height() - content.y() - content.height(),
                content.width(), content.height());

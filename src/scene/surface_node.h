@@ -131,6 +131,15 @@ public:
 
     void setOpaque(bool opaque);
 
+    void setColorDescription(render::ColorDescription description)
+    {
+        if (m_colorDescription == description)
+            return;
+        m_colorDescription = description;
+        setColorTagged(description != render::ColorDescription{});
+        notifyChanged();
+    }
+
     // Every reader waits on it first.
     const render::SyncFence &acquireFence() const { return m_acquireFence; }
 
@@ -166,6 +175,7 @@ private:
     std::shared_ptr<render::PresentationContent> m_presentationContent;
     base::AffineTransform m_textureMapping;
     std::shared_ptr<render::Texture> m_texture;
+    render::ColorDescription m_colorDescription;
     std::shared_ptr<render::ScanoutBuffer> m_scanoutBuffer;
     render::SyncFence m_acquireFence;
     base::Rect m_blurRect;

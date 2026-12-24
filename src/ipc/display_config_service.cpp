@@ -14,6 +14,7 @@
 #include <tuple>
 
 #include "base/uuid.h"
+#include "base/json.h"
 #include "display/recommended_scale.h"
 
 namespace cutefish::display::ipc {
@@ -23,6 +24,38 @@ namespace dbus = base::dbus;
 static constexpr const char* kPath = "/org/cutefish/DisplayConfig1";
 static constexpr const char* kInterface = "org.cutefish.DisplayConfig1";
 static constexpr const char* kUnauthorized = "org.cutefish.DisplayConfig1.Error.Unauthorized";
+
+static HdrState hdrToWire(const DisplayId &id, const HdrOutputState &state)
+{
+    const char *status = "unsupported";
+    switch (state.status) {
+    case HdrStatus::Unsupported:
+        break;
+    case HdrStatus::Off:
+        status = "off";
+        break;
+    case HdrStatus::Requested:
+        status = "requested";
+        break;
+    case HdrStatus::Active:
+        status = "active";
+        break;
+    case HdrStatus::Reverted:
+        status = "reverted";
+        break;
+    case HdrStatus::Failed:
+        status = "failed";
+        break;
+    }
+    return {id.value(), state.supported, state.requested, state.active, status, state.detail};
+}
+
+static HdrOutputState hdrUnavailable()
+{
+    HdrOutputState state;
+    state.detail = "HDR is unavailable on this backend";
+    return state;
+}
 
 DisplayConfigService::DisplayConfigService(DisplayManager* manager,
                                            DisplayConfigurationController* controller,
@@ -97,6 +130,12 @@ uint64_t DisplayConfigService::topologyGeneration() const
 uint64_t DisplayConfigService::appliedRevision() const
 {
     return m_manager->applied() ? m_manager->applied()->revision : 0;
+}
+
+void DisplayConfigService::notifyOutputColorChanged(std::string id)
+{
+    if (m_object)
+        m_object->emitSignal("OutputColorChanged", id);
 }
 
 void DisplayConfigService::addMethods()
@@ -238,24 +277,156 @@ void DisplayConfigService::addMethods()
                                                            : NativeDisplayDelegate::PowerState::On));
     }, dbus::ArgumentNames {{"closed"}, {"operationToken"}});
 
-    m_object->addMethod("SetNightLight", "du", "", [this](dbus::MethodCall& call) {
-        double strength = 0;
-        uint32_t durationMs = 0;
-        call.read(strength, durationMs);
-        // A tint, not a configuration: a session that is not on screen keeps it
-        // for when it is back.
-        if (!authorizeCaller(call))
+    m_object->addMethod(
+        "SetNightLight", "du", "",
+        [this](dbus::MethodCall &call) {
+            double strength = 0;
+            uint32_t durationMs = 0;
+            call.read(strength, durationMs);
+            // A tint, not a configuration: a session that is not on screen keeps it
+            // for when it is back.
+            if (!authorizeCaller(call))
+                return;
+            if (!std::isfinite(strength)) {
+                call.replyError(
+                    "org.freedesktop.DBus.Error.InvalidArgs", "The strength is not a number");
+                return;
+            }
+            if (m_nightLight)
+                m_nightLight(std::clamp(strength, 0.0, 1.0), std::chrono::milliseconds(durationMs));
+            call.reply();
+        },
+        dbus::ArgumentNames { { "strength", "durationMs" }, {} });
+
+    // Additive API: the legacy GetState/GetHdrState tuple signatures stay unchanged.
+    m_object->addMethod(
+        "GetOutputColorState",
+        [this] {
+            using base::json::Value;
+            Value outputs = Value::Array();
+            const auto &hardware = m_manager->hardware();
+            if (hardware) {
+                const auto requested = m_controller->currentRequest();
+                for (const auto &output : hardware->displays) {
+                    const auto state = m_readHdr ? m_readHdr(output.sessionId) : hdrUnavailable();
+                    const auto legacy = hdrToWire(output.sessionId, state);
+                    auto color = output.color;
+                    if (requested) {
+                        const auto it = std::ranges::find(
+                            requested->displays, output.sessionId, &display::DisplayRequest::display);
+                        if (it != requested->displays.end() && it->color)
+                            color = *it->color;
+                    }
+                    auto item = Value::object({ { "id", output.sessionId.value() },
+                        { "connector", output.connectorName }, { "supported", state.supported },
+                        { "requested", state.requested || color.hdr }, { "active", state.active },
+                        { "status", legacy.status }, { "reason", state.detail },
+                        { "referenceWhite", color.referenceWhite },
+                        { "effectiveReferenceWhite",
+                            state.active ? Value(state.referenceWhite) : Value() },
+                        { "scanoutBitsPerChannel",
+                            state.scanoutBitsPerChannel ? Value(state.scanoutBitsPerChannel) : Value() },
+                        { "linkBitsPerChannel", Value() },
+                        { "targetPeakLuminance",
+                            state.peakLuminance ? Value(state.peakLuminance) : Value() },
+                        { "outputEncoding", state.active ? "BT.2020 RGB / ST 2084 (PQ)" : "SDR" },
+                        { "iccSelectable", false } });
+                    outputs.append(std::move(item));
+                }
+            }
+            return Value::object(
+                { { "version", 1 }, { "instance", hardware ? hardware->compositorInstanceId : "" },
+                    { "generation", std::to_string(topologyGeneration()) },
+                    { "revision", std::to_string(appliedRevision()) },
+                    { "outputs", std::move(outputs) } })
+                .serialize();
+        },
+        dbus::ArgumentNames { {}, { "json" } });
+    m_object->addMethod(
+        "PreviewOutputColor", "sttsbi", "s",
+        [this](dbus::MethodCall &call) {
+            if (!authorizeWrite(call))
+                return;
+            std::string instance, value;
+            uint64_t generation = 0, revision = 0;
+            bool hdr = false;
+            int32_t white = 0;
+            if (!call.read(instance, generation, revision, value, hdr, white) || value.empty()
+                || white < 80 || white > 400) {
+                call.replyError("org.freedesktop.DBus.Error.InvalidArgs",
+                    "Specify an output and reference white of 80–400 cd/m²");
+                return;
+            }
+            auto request = m_controller->currentRequest();
+            if (!request || request->base.compositorInstanceId != instance
+                || request->base.topologyGeneration != generation
+                || request->base.appliedRevision != revision) {
+                call.replyError("org.cutefish.DisplayConfig1.Error.StaleConfiguration",
+                    "Display configuration changed; refresh before applying");
+                return;
+            }
+            const auto it = std::ranges::find(
+                request->displays, DisplayId(value), &display::DisplayRequest::display);
+            if (it == request->displays.end()) {
+                call.replyError("org.freedesktop.DBus.Error.InvalidArgs", "No such physical output");
+                return;
+            }
+            it->color = OutputColorSettings { hdr, int(white) };
+            call.reply(m_controller->apply(*request, call.message().sender()));
+        },
+        dbus::ArgumentNames {
+            { "instance", "generation", "revision", "id", "enabled", "referenceWhite" },
+            { "operationToken" } });
+
+    m_object->addMethod(
+        "GetHdrState",
+        [this] {
+            std::vector<HdrState> rows;
+            if (const auto &hardware = m_manager->hardware()) {
+                for (const auto &output : hardware->displays) {
+                    rows.push_back(hdrToWire(
+                        output.sessionId, m_readHdr ? m_readHdr(output.sessionId) : hdrUnavailable()));
+                }
+            }
+            return rows;
+        },
+        dbus::ArgumentNames { {}, { "outputs" } });
+
+    m_object->addMethod("SetHdrEnabled", "sb", "b(sbbbss)", [this](dbus::MethodCall &call) {
+        if (!authorizeWrite(call))
             return;
-        if (!std::isfinite(strength)) {
+        std::string value;
+        bool enabled = false;
+        if (!call.read(value, enabled) || value.empty()) {
             call.replyError("org.freedesktop.DBus.Error.InvalidArgs",
-                            "The strength is not a number");
+                            "Specify one physical display ID");
             return;
         }
-        if (m_nightLight)
-            m_nightLight(std::clamp(strength, 0.0, 1.0), std::chrono::milliseconds(durationMs));
-        call.reply();
-    }, dbus::ArgumentNames {{"strength", "durationMs"}, {}});
+        const DisplayId id(value);
+        const auto &hardware = m_manager->hardware();
+        if (!hardware || std::ranges::none_of(hardware->displays, [&](const auto &output) {
+                return output.sessionId == id;
+            })) {
+            call.replyError("org.freedesktop.DBus.Error.InvalidArgs",
+                            "The physical display ID is not present");
+            return;
+        }
+        if (!m_controller->canChangeOutputColorMode()) {
+            auto state = m_readHdr ? m_readHdr(id) : hdrUnavailable();
+            state.detail = "A display configuration, preview, or topology change is in progress";
+            call.reply(false, hdrToWire(id, state));
+            return;
+        }
+        const auto result = m_writeHdr ? m_writeHdr(id, enabled)
+                                       : HdrRequestResult {false, hdrUnavailable()};
+        if (result.accepted)
+            m_manager->recordHdrPreference(id, enabled);
+        call.reply(result.accepted, hdrToWire(id, result.state));
+        if (result.accepted)
+            notifyOutputColorChanged(id.value());
+    }, dbus::ArgumentNames {{"physicalDisplayId", "enabled"}, {"accepted", "output"}});
 
+    m_object->addSignal("OutputColorChanged", "s", {"id"});
     m_object->addSignal("StateChanged", "tt", {"topologyGeneration", "appliedRevision"});
     m_object->addSignal("OperationFinished", "sbbusastt",
                         {"operationToken", "succeeded", "degraded", "errorCode", "errorMessage",

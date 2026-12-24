@@ -412,6 +412,11 @@ void Surface::setBufferTransform(Transform transform)
     m_pending.basicState.bufferTransform = transform;
 }
 
+void Surface::setColorDescription(render::ColorDescription description)
+{
+    m_pending.basicState.colorDescription = description;
+}
+
 void Surface::requestPresentationCallback(render::PresentationContent::Callback callback)
 {
     if (!m_pendingPresentation) {
@@ -645,6 +650,7 @@ void Surface::applyCachedState()
     m_state.damage = damageRegion();
     m_state.bufferDamage = {};
     const base::Size oldSize = contentSize();
+    const bool colorsChanged = colorDescription() != m_cached.basicState.colorDescription;
     const bool mappingChanged = m_state.basicState.crop != m_cached.basicState.crop
             || m_state.basicState.viewport != m_cached.basicState.viewport
             || m_state.basicState.bufferScale != m_cached.basicState.bufferScale
@@ -695,8 +701,9 @@ void Surface::applyCachedState()
                                   std::make_move_iterator(m_cached.frameCallbacks.begin()),
                                   std::make_move_iterator(m_cached.frameCallbacks.end()));
     m_cached.frameCallbacks.clear();
-    if ((mappingChanged || m_cached.fullDamage)
-        && (!oldSize.isEmpty() || m_state.basicState.crop || m_state.basicState.viewport)) {
+    if (colorsChanged || ((mappingChanged || m_cached.fullDamage)
+                          && (!oldSize.isEmpty() || m_state.basicState.crop
+                              || m_state.basicState.viewport))) {
         m_state.damage += base::Rect(base::Point(), oldSize);
         m_state.damage += base::Rect(base::Point(), contentSize());
     }
@@ -721,6 +728,7 @@ void Surface::applyCachedState()
         applyBackgroundBlurRegion();
     if (m_node) {
         m_node->setGeometry(base::Rect(m_position, contentSize()));
+        m_node->setColorDescription(colorDescription());
         // The opaque region can change without the buffer, so it is applied
         // here rather than at upload.
         m_node->setOpaque(isFullyOpaque());
@@ -734,6 +742,12 @@ void Surface::applyCachedState()
         m_node->notifyDamage(damageRegion());
     if (m_compositor && m_node && m_node->isEffectivelyVisible())
         m_compositor->scheduleRepaint();
+    if (colorsChanged) {
+        for (SurfaceObserver *observer : std::vector<SurfaceObserver *>(m_observers)) {
+            if (hasSurfaceObserver(observer))
+                observer->onSurfaceColorDescriptionChanged(this);
+        }
+    }
 }
 
 void Surface::addSurfaceObserver(SurfaceObserver *observer)

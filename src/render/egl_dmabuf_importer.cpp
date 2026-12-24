@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include "render/egl_dmabuf_importer.h"
+#include "render/dmabuf_color_formats.h"
 
 #include <EGL/eglext.h>
 #include <GLES3/gl3.h>
@@ -260,6 +261,7 @@ std::shared_ptr<Texture> EglDmaBufImporter::import(const DmaBufAttributes &attri
     auto texture =
             std::make_shared<EglImageTexture>(m_context, image, name, attributes.size, format);
     texture->inverted = attributes.yInvert;
+    texture->namedColorRgb = hasNamedRgbSamples(attributes.format);
     return texture;
 }
 

@@ -57,6 +57,7 @@ public:
 
     bool installHardware(HardwareSnapshot snapshot, DisplayError *error = nullptr);
     bool installApplied(AppliedConfiguration configuration, DisplayError *error = nullptr);
+    void recordHdrPreference(const DisplayId &id, bool enabled);
     void clearApplied(uint64_t topologyGeneration);
 
     const LogicalDisplay *display(const DisplayId &id) const;

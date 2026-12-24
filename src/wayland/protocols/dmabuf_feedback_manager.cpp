@@ -24,6 +24,7 @@
 #include "compositor/surface_observer.h"
 #include "core/logging.h"
 #include "render/dmabuf.h"
+#include "render/dmabuf_color_formats.h"
 #include "wayland/server_util.h"
 
 namespace cutefish::wayland {
@@ -194,6 +195,17 @@ public:
         , m_feedback(std::move(feedback))
     {
         m_surface->addSurfaceObserver(this);
+        m_managed = m_surface->colorDescription() != render::ColorDescription{};
+    }
+
+    void onSurfaceColorDescriptionChanged(compositor::Surface* surface) override
+    {
+        const bool managed = surface->colorDescription() != render::ColorDescription{};
+        if (m_managed == managed)
+            return;
+        m_managed = managed;
+        if (m_manager->m_managedTranche || m_feedback->scanoutTranche())
+            m_manager->sendSurfaceFeedback(this);
     }
 
     ~DmaBufSurfaceFeedback() override
@@ -220,6 +232,7 @@ public:
     }
 
     compositor::Surface* surface() const { return m_surface; }
+    bool managed() const { return m_managed; }
     DmaBufFeedback* feedback() const { return m_feedback.get(); }
     const std::set<DmaBufSurfaceFeedbackRef*>& refs() const { return m_refs; }
 
@@ -228,6 +241,7 @@ private:
     compositor::Surface* const m_surface;
     const std::unique_ptr<DmaBufFeedback> m_feedback;
     std::set<DmaBufSurfaceFeedbackRef*> m_refs;
+    bool m_managed = false;
 };
 
 DmaBufSurfaceFeedbackRef::DmaBufSurfaceFeedbackRef(DmaBufSurfaceFeedback* surfaceFeedback,
@@ -283,6 +297,20 @@ DmaBufFeedbackManager::DmaBufFeedbackManager(compositor::Compositor* compositor,
         return;
     }
     m_formatTableSize = table.size() * sizeof(DmaBufFeedbackFormat);
+
+    // Keep the same sealed table and its stable indices. Tagged video needs
+    // known RGB samples: a generic EGL DMA-BUF import has no decoder-provided
+    // YCbCr coefficients/range/siting available at wl_buffer creation time.
+    IndexedDrmFormatsAndModifiers rgb;
+    for (const auto &[format, modifiers] : m_formatsAndModifiers) {
+        if (render::hasNamedRgbSamples(format))
+            rgb.emplace(format, modifiers);
+    }
+    // Even zero RGB choices is meaningful: do not fall back to YUV for a
+    // tagged surface. The main-device tranche still has a tranche_formats event.
+    if (rgb.size() != m_formatsAndModifiers.size())
+        m_managedTranche = std::make_unique<DmaBufFeedbackTranche>(
+                mainDevice, TrancheFlags::kNone, std::move(rgb));
 
     auto tranche = std::make_unique<DmaBufFeedbackTranche>(mainDevice, TrancheFlags::kNone,
                                                            m_formatsAndModifiers);
@@ -373,7 +401,7 @@ void DmaBufFeedbackManager::getSurfaceFeedback(wl_client* client, wl_resource* d
                       std::make_unique<DmaBufSurfaceFeedbackRef>(surfaceFeedback,
                                                                  feedbackResource));
 
-    sendFeedback(surfaceFeedback->feedback(), feedbackResource);
+    sendFeedback(surfaceFeedback->feedback(), feedbackResource, surfaceFeedback->managed());
 }
 
 void DmaBufFeedbackManager::setScanoutFormats(std::function<ScanoutFormats()> provider)
@@ -400,7 +428,8 @@ void DmaBufFeedbackManager::setScanoutCandidate(compositor::Surface* surface, bo
     const auto it = m_surfaceFeedbacks.find(surface);
     if (it == m_surfaceFeedbacks.end())
         return;
-    if (it->second->feedback()->setScanoutTranche(candidate ? makeScanoutTranche() : nullptr))
+    if (it->second->feedback()->setScanoutTranche(candidate ? makeScanoutTranche() : nullptr)
+        && !it->second->managed())
         sendSurfaceFeedback(it->second.get());
 }
 
@@ -419,7 +448,7 @@ void DmaBufFeedbackManager::refreshScanoutTranches()
     for (const auto& [surface, surfaceFeedback] : m_surfaceFeedbacks) {
         if (!m_scanoutCandidates.contains(surface))
             continue;
-        if (surfaceFeedback->feedback()->setScanoutTranche(makeScanoutTranche()))
+        if (surfaceFeedback->feedback()->setScanoutTranche(makeScanoutTranche()) && !surfaceFeedback->managed())
             sendSurfaceFeedback(surfaceFeedback.get());
     }
 }
@@ -432,7 +461,7 @@ void DmaBufFeedbackManager::removeSurfaceFeedback(compositor::Surface* surface)
 void DmaBufFeedbackManager::sendSurfaceFeedback(DmaBufSurfaceFeedback* surfaceFeedback) const
 {
     for (DmaBufSurfaceFeedbackRef* ref : surfaceFeedback->refs())
-        sendFeedback(surfaceFeedback->feedback(), ref->resource());
+        sendFeedback(surfaceFeedback->feedback(), ref->resource(), surfaceFeedback->managed());
 }
 
 std::unique_ptr<DmaBufFeedbackTranche> DmaBufFeedbackManager::makeScanoutTranche() const
@@ -443,6 +472,8 @@ std::unique_ptr<DmaBufFeedbackTranche> DmaBufFeedbackManager::makeScanoutTranche
     const ScanoutFormats scanoutFormats = m_scanoutFormats();
     IndexedDrmFormatsAndModifiers scanout;
     for (const auto& [format, modifierEntries] : m_formatsAndModifiers) {
+        if (!render::isUnconvertedSdrScanoutFormat(format))
+            continue;
         const auto planeIt = scanoutFormats.find(format);
         if (planeIt == scanoutFormats.end())
             continue;
@@ -477,7 +508,7 @@ std::unique_ptr<DmaBufFeedbackTranche> DmaBufFeedbackManager::makeScanoutTranche
 }
 
 void DmaBufFeedbackManager::sendFeedback(const DmaBufFeedback* feedback,
-                                         wl_resource* resource) const
+                                         wl_resource* resource, bool managed) const
 {
     if (!feedback)
         return;
@@ -492,9 +523,10 @@ void DmaBufFeedbackManager::sendFeedback(const DmaBufFeedback* feedback,
     zwp_linux_dmabuf_feedback_v1_send_format_table(resource, m_formatTableFd.get(),
                                                    m_formatTableSize);
 
-    if (const DmaBufFeedbackTranche* scanout = feedback->scanoutTranche())
+    if (const DmaBufFeedbackTranche* scanout = feedback->scanoutTranche(); scanout && !managed)
         sendTranche(scanout, resource);
-    sendTranche(feedback->defaultTranche(), resource);
+    sendTranche(managed && m_managedTranche ? m_managedTranche.get() : feedback->defaultTranche(),
+                resource);
 
     zwp_linux_dmabuf_feedback_v1_send_done(resource);
 }

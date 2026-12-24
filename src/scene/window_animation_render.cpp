@@ -177,6 +177,8 @@ bool WindowAnimation::renderSiblingsBelow(render::Renderer &renderer, size_t beg
     const double scale = renderer.rasterScale();
     BelowTexture &below = m_belowTextures[renderer.outputContext().outputId];
     below.damage.setChildRange(begin, end);
+    if (below.texture && !renderer.canReuseTexture(below.texture.get()))
+        below.texture.reset();
     const bool reusable = below.texture && below.scale == scale && below.viewport == viewport
             && below.rootRevision == sceneRoot(*this).revision();
     if (reusable && m_type == Type::Open && !m_closing) {
@@ -484,6 +486,11 @@ void WindowAnimation::render(render::Renderer &renderer) const
         const bool blurSuppressed =
                 renderer.suppressBackgroundBlur || presentedScaled() || m_presentedAt;
         swapStashedTexture(blurSuppressed);
+        if (m_texture && !renderer.canReuseTexture(m_texture.get())) {
+            m_texture.reset();
+            m_textureReusable = false;
+            m_directBackdrop = false;
+        }
         if (m_style == Style::None && settled() && !renderer.capturing && !children().empty()
             && !renderer.suppressBackgroundBlur) {
             m_texture.reset();

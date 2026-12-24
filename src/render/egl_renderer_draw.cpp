@@ -14,12 +14,63 @@
 #include <limits>
 
 #include "base/transform.h"
+#include "core/logging.h"
+#include "render/gl_hdr_color.h"
 
 namespace cutefish::render {
+namespace {
+
+std::array<float, 4> layerDescription(const GlTexture &texture, ColorDescription source,
+                                      const OutputRenderContext &context)
+{
+    if (texture.workingColor) {
+        if (*texture.workingColor == OutputColorMode::HdrPq && context.colorMode == OutputColorMode::Sdr)
+            return {texture.workingWhite, -2.0f, -1.0f, 0.0f};
+        if (*texture.workingColor == OutputColorMode::Sdr && context.colorMode == OutputColorMode::HdrPq)
+            return {texture.workingWhite, -3.0f, -1.0f, 0.0f};
+        return {texture.workingWhite, -1.0f, -1.0f, 0.0f}; // Absolute working light.
+    }
+    const bool hdrOutput=context.colorMode==OutputColorMode::HdrPq;
+    const auto curve=hdr::sourceShoulder(source,hdrOutput?context.peakLuminance:hdr::kSdrPeak,
+                                         hdrOutput?context.referenceWhite:0.);
+    return {static_cast<float>(source.primaries), static_cast<float>(source.transfer),
+            float(curve.knee), float(curve.inverseSpan)};
+}
+
+bool compatibleWorkingTexture(const GlTexture &texture, const OutputRenderContext &context)
+{
+    // This predicate is for retained render passes. Replaying an old
+    // encoded SDR snapshot as a graphic is safe for a frozen transition, but
+    // a live snapshot must be redrawn to recover its HDR source precision.
+    if (!texture.workingColor)
+        return !requiresColorManagement(context);
+    return requiresColorManagement(context) && *texture.workingColor == context.colorMode
+            && texture.workingWhite == workingReferenceWhite(context)
+            && (context.colorMode == OutputColorMode::Sdr || texture.workingPeak == context.peakLuminance);
+}
+
+hdr::Rgba solidColor(const Color &color, const OutputRenderContext &context)
+{
+    return hdr::toWorking({color.r * color.a, color.g * color.a, color.b * color.a, color.a},
+                          {}, context.colorMode, workingReferenceWhite(context) * 100.0f);
+}
+
+} // namespace
+
+bool EglRenderer::canReuseTexture(const Texture *texture) const
+{
+    const auto *gl = dynamic_cast<const GlTexture *>(texture);
+    return gl && compatibleWorkingTexture(*gl, outputContext());
+}
 
 void EglRenderer::clear(const Color &color)
 {
-    glClearColor(color.r, color.g, color.b, color.a);
+    if (colorManaged()) {
+        const auto linear = solidColor(color, outputContext());
+        glClearColor(float(linear[0]), float(linear[1]), float(linear[2]), float(linear[3]));
+    } else {
+        glClearColor(color.r, color.g, color.b, color.a);
+    }
     glClear(GL_COLOR_BUFFER_BIT);
 }
 
@@ -183,7 +234,12 @@ void EglRenderer::fillColorRects(std::initializer_list<base::RectF> rects, const
 
     glUseProgram(m_colorProgram);
     applyRoundedClip(m_colorProgram);
-    glUniform4f(m_colorUniform, color.r * color.a, color.g * color.a, color.b * color.a, color.a);
+    if (colorManaged()) {
+        const auto linear = solidColor(color, outputContext());
+        glUniform4f(m_colorUniform, float(linear[0]), float(linear[1]), float(linear[2]), float(linear[3]));
+    } else {
+        glUniform4f(m_colorUniform, color.r * color.a, color.g * color.a, color.b * color.a, color.a);
+    }
     glVertexAttribPointer(GlProgram::kPositionAttribute, 2, GL_FLOAT, GL_FALSE, 0, vertices);
     glEnableVertexAttribArray(GlProgram::kPositionAttribute);
 
@@ -219,6 +275,16 @@ void EglRenderer::drawCrossFade(Texture *from, const base::RectF &fromTarget, Te
         Renderer::drawCrossFade(from, fromTarget, to, toTarget, blend, alpha);
         return;
     }
+    const bool managed = colorManaged();
+    if (!managed && sourceColorDescription() != ColorDescription()) {
+        m_frameFailed = true;
+        return;
+    }
+    const bool convert = managed || fromGl->workingColor || toGl->workingColor;
+    const auto &program = convert ? m_managedCrossFadeProgram : m_crossFadeProgram;
+    const auto &uniforms = convert ? m_managedCrossFadeUniforms : m_crossFadeUniforms;
+    if (!program)
+        return;
     const base::RectF bounds = fromTarget.united(toTarget);
     if (bounds.isEmpty())
         return;
@@ -267,26 +333,38 @@ void EglRenderer::drawCrossFade(Texture *from, const base::RectF &fromTarget, Te
     quadFor(bounds.translated(-m_pass.offset()), vertices);
     static constexpr float kTexCoords[8] = {0, 0, 1, 0, 0, 1, 1, 1};
 
-    glUseProgram(m_crossFadeProgram);
-    applyRoundedClip(m_crossFadeProgram);
+    glUseProgram(program);
+    applyRoundedClip(program);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, fromGl->name());
     glActiveTexture(GL_TEXTURE1);
     glBindTexture(GL_TEXTURE_2D, toGl->name());
 
-    glUniform4fv(m_crossFadeUniforms.fromTransform, 1, fromTransform);
-    glUniform4fv(m_crossFadeUniforms.toTransform, 1, toTransform);
-    glUniform4fv(m_crossFadeUniforms.fromBounds, 1, fromBounds);
-    glUniform4fv(m_crossFadeUniforms.toBounds, 1, toBounds);
+    glUniform4fv(uniforms.fromTransform, 1, fromTransform);
+    glUniform4fv(uniforms.toTransform, 1, toTransform);
+    glUniform4fv(uniforms.fromBounds, 1, fromBounds);
+    glUniform4fv(uniforms.toBounds, 1, toBounds);
     const float fromSwizzle = pixelFormatIsBgr(fromGl->format()) ? 1.0f : 0.0f;
     const float fromHasAlpha =
             pixelFormatHasAlpha(fromGl->format()) && !fromGl->contentOpaque ? 1.0f : 0.0f;
     const float toSwizzle = pixelFormatIsBgr(toGl->format()) ? 1.0f : 0.0f;
     const float toHasAlpha =
             pixelFormatHasAlpha(toGl->format()) && !toGl->contentOpaque ? 1.0f : 0.0f;
-    glUniform4f(m_crossFadeUniforms.flags, fromSwizzle, fromHasAlpha, toSwizzle, toHasAlpha);
-    glUniform1f(m_crossFadeUniforms.blend, std::clamp(blend, 0.0f, 1.0f));
-    glUniform1f(m_crossFadeUniforms.alpha, alpha);
+    glUniform4f(uniforms.flags, fromSwizzle, fromHasAlpha, toSwizzle, toHasAlpha);
+    glUniform1f(uniforms.blend, std::clamp(blend, 0.0f, 1.0f));
+    glUniform1f(uniforms.alpha, alpha);
+    if (convert) {
+        const auto fromColor = layerDescription(*fromGl, sourceColorDescription(), outputContext());
+        const auto toColor = layerDescription(*toGl, sourceColorDescription(), outputContext());
+        glUniform4fv(uniforms.fromDescription, 1, fromColor.data());
+        glUniform4fv(uniforms.toDescription, 1, toColor.data());
+        glUniform4f(uniforms.sizes, float(fromGl->size().width()), float(fromGl->size().height()),
+                    float(toGl->size().width()), float(toGl->size().height()));
+        glUniform1f(uniforms.white, workingReferenceWhite(outputContext()));
+        glUniform1f(uniforms.destinationPeak, outputContext().colorMode == OutputColorMode::Sdr
+                     ? 1.0f : outputContext().peakLuminance/100.0f);
+        glUniform1f(uniforms.encodeSdr, managed ? 0.0f : 1.0f);
+    }
 
     const GLuint positionAttr = GlProgram::kPositionAttribute;
     const GLuint coordAttr = GlProgram::kTexCoordAttribute;
@@ -525,10 +603,36 @@ void EglRenderer::drawTextureTriangles(GlTexture *glTexture, const float *vertic
     const bool external = glTexture->target() == GL_TEXTURE_EXTERNAL_OES;
     if (external && !m_externalProgram)
         return;
+    if (!glTexture->namedColorRgb && sourceColorDescription() != ColorDescription()) {
+        if (!std::exchange(glTexture->warnedUnsupportedColor, true))
+            CF_WARNING(cfRender) << "A tagged DMA-BUF needs explicit color representation; skipping this layer";
+        return;
+    }
 
-    const GlProgram &program = external ? m_externalProgram : m_textureProgram;
-    TextureUniforms &uniforms = external ? m_externalUniforms : m_textureUniforms;
+    const bool managed = colorManaged();
+    if (!managed && sourceColorDescription() != ColorDescription()) {
+        m_frameFailed = true;
+        return;
+    }
+    const bool convert = managed || glTexture->workingColor.has_value();
+    const GlProgram &program = convert
+            ? (external ? m_managedExternalProgram : m_managedTextureProgram)
+            : (external ? m_externalProgram : m_textureProgram);
+    TextureUniforms &uniforms = convert
+            ? (external ? m_managedExternalUniforms : m_managedTextureUniforms)
+            : (external ? m_externalUniforms : m_textureUniforms);
+    if (!program)
+        return;
     glUseProgram(program);
+    if (convert) {
+        const auto color = layerDescription(*glTexture, sourceColorDescription(), outputContext());
+        glUniform4fv(uniforms.description, 1, color.data());
+        glUniform2f(uniforms.size, float(glTexture->size().width()), float(glTexture->size().height()));
+        glUniform1f(uniforms.white, workingReferenceWhite(outputContext()));
+        glUniform1f(uniforms.destinationPeak, outputContext().colorMode == OutputColorMode::Sdr
+                     ? 1.0f : outputContext().peakLuminance/100.0f);
+        glUniform1f(uniforms.encodeSdr, managed ? 0.0f : 1.0f);
+    }
     applyRoundedClip(program);
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(glTexture->target(), glTexture->name());
@@ -586,17 +690,17 @@ void EglRenderer::drawTextureTriangles(GlTexture *glTexture, const float *vertic
 
 bool EglRenderer::keepsBackdrop(uint64_t scope, uint64_t owner) const
 {
-    return m_backdrop && m_backdrop->keeps(scope, owner);
+    return !colorManaged() && m_backdrop && m_backdrop->keeps(scope, owner);
 }
 
 std::optional<base::Rect> EglRenderer::keptBackdropChange(uint64_t scope, uint64_t owner) const
 {
-    return m_backdrop ? m_backdrop->keptChange(scope, owner) : std::nullopt;
+    return !colorManaged() && m_backdrop ? m_backdrop->keptChange(scope, owner) : std::nullopt;
 }
 
 void EglRenderer::beginBackdropPass(uint64_t scope, const std::vector<KeptBackdrop> &kept)
 {
-    if (m_backdrop)
+    if (m_backdrop && !colorManaged())
         m_backdrop->beginPass(scope, kept);
 }
 
@@ -604,7 +708,8 @@ void EglRenderer::drawBackgroundBlur(const base::Rect &bounds, int radius, const
                                      const GlassParams &glass, const ui::Path &shape,
                                      uint64_t owner)
 {
-    if (!m_current || !m_backdrop)
+    // The glass shaders and backdrop cache are encoded-SDR effects.
+    if (!m_current || !m_backdrop || colorManaged())
         return;
     const double scale = rasterScale();
     const auto coverage = [scale](const base::Rect &rect) {
@@ -651,7 +756,7 @@ void EglRenderer::drawBackgroundBlur(const base::Rect &bounds, int radius, const
 void EglRenderer::drawBackgroundBlurItems(const base::Rect &bounds, const std::vector<BackdropItem> &items,
                                           const base::Rect &clip, const GlassParams &glass, uint64_t owner)
 {
-    if (!m_current || !m_backdrop || items.empty() || bounds.isEmpty())
+    if (!m_current || !m_backdrop || colorManaged() || items.empty() || bounds.isEmpty())
         return;
     const double scale = rasterScale();
     const auto coverage = [scale](const base::Rect &rect) {

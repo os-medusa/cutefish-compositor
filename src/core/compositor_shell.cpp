@@ -1237,10 +1237,19 @@ bool CompositorShell::initDrm()
         return false;
     if (!m_backend->createOutputs())
         return false;
-    if (!m_backend->initRenderer() || !m_backend->refreshDevices())
+    if (!m_backend->initRenderer(m_options.experimentalHdr) || !m_backend->refreshDevices())
         return false;
     // The policy was told the first state before the backend existed.
     m_gpuSleepPolicy.onSessionStateChanged(m_sessionController.state());
+
+    if (m_options.experimentalHdr) {
+        auto *renderer = m_backend->renderer();
+        m_hdrColorManagementRegistered = renderer && renderer->supportsManagedColor()
+                && m_globals->registerColorManagement();
+        m_compositor.setPackedRgb10ShmEnabled(m_hdrColorManagementRegistered);
+        if (!m_hdrColorManagementRegistered)
+            CF_WARNING(cfWayland) << "Managed color unavailable; keeping displays in SDR";
+    }
 
     // linux-dmabuf can only be advertised once the renderer exists: what it
     // advertises is exactly what this EGL/GBM stack can import.
@@ -1253,8 +1262,17 @@ bool CompositorShell::initDrm()
     } else {
         auto *feedback = m_dmabufGlobal->feedbackManager();
         feedback->setScanoutFormats([this]() -> wayland::ScanoutFormats {
-            if (auto *output = m_backend->primaryOutput())
-                return output->primaryPlaneFormats();
+            // Match the actual scanout planner; a tagged/PQ output and a
+            // multi-head scene require composition, not a scanout tranche.
+            const auto &applied = m_displayManager.applied();
+            if (!applied || applied->logicalDisplays.size() != 1 ||
+                applied->logicalDisplays.front().destinations.size() != 1)
+                return {};
+            const auto &name = applied->logicalDisplays.front().waylandName;
+            for (auto *output : m_backend->allOutputs())
+                if (output->publicName() == name && !output->hdrActive() && output->isEnabled()
+                    && !output->isBlanked() && !output->backend()->usesForeignRenderer())
+                    return output->primaryPlaneFormats();
             return {};
         });
         m_scanoutPolicy = std::make_unique<wayland::DmaBufScanoutPolicy>(feedback, &m_windowManager);
@@ -1327,6 +1345,7 @@ bool CompositorShell::initDisplay()
             m_displayManager, m_backend.get(), outputModels(), m_outputGlobals, m_outputGlobal,
             m_server->display(), m_compositor, m_inputManager, m_windowManager, m_scene, m_cursor,
             m_cursorRouter.get(), m_updatingOutput);
+    m_displayRuntime->setExperimentalHdrEnabled(m_hdrColorManagementRegistered);
     m_displayRuntime->carryOverWhileSecure = m_options.login;
     m_displayRuntime->setStartupCover(
             m_startupCover,
@@ -1412,6 +1431,16 @@ bool CompositorShell::initDisplay()
             base::dbus::Connection::session(core::mainLoop()), [this] {
                 return !m_session || m_session->isActive();
             });
+    m_displayService->setHdrHandlers(
+            [this](const auto &id) { return m_displayRuntime->getHdrState(id); },
+            [this](const auto &id, bool enabled) {
+                return m_displayRuntime->setHdrEnabled(id, enabled);
+            });
+    m_displayRuntime->outputColorChanged = [this] {
+        m_displayService->notifyOutputColorChanged({});
+        if (m_dmabufGlobal)
+            m_dmabufGlobal->feedbackManager()->refreshScanoutTranches();
+    };
     m_displayService->setNightLightHandler(
             [this](double strength, std::chrono::milliseconds duration) {
                 m_nightLight->animateTo(strength, duration);

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "render/gl_texture.h"
+#include "render/gl_program.h"
 #include "render/renderer.h"
 
 #include <EGL/egl.h>
@@ -62,6 +63,8 @@ public:
         Copy,
     };
 
+    void setColorResolveProgram(const GlProgram *program) { m_colorResolve = program; }
+
     const base::Size &viewport() const { return m_viewport; }
 
     const base::PointF &offset() const { return m_offset; }
@@ -88,6 +91,8 @@ public:
 
     // The logical viewport and scale come from `context`, so a window can be
     // painted on its own.
+    std::unique_ptr<Texture> snapshot(Renderer &renderer, const OutputRenderContext &context,
+                                      const base::Size &size, const std::function<void()> &paint);
     ui::Bitmap captureImage(Renderer &renderer, const OutputRenderContext &context, const base::Size &size,
                         const std::function<void()> &paint);
     // Collected by take(); null without GLES 3.
@@ -106,6 +111,7 @@ private:
     int maxTextureSize();
 
     std::shared_ptr<EglContext> m_context;
+    const GlProgram *m_colorResolve = nullptr;
     int m_maxTextureSize = 0;
     base::Size m_viewport;
     base::PointF m_offset;

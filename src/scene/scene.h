@@ -35,6 +35,10 @@ public:
 
     bool requiresFullRepaint(const base::Rect &viewport) const;
 
+    // Include hidden surfaces: animations or capture may reveal them even
+    // though ordinary painting would skip them.
+    bool hasColorManagedContent(const base::Rect &viewport = {}) const;
+
     void retireClosing();
 
     render::Color background() const { return m_background; }

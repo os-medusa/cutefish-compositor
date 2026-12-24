@@ -107,7 +107,7 @@ bool GlTextureUploader::unpacksRows()
 }
 
 void GlTextureUploader::uploadPixels(const base::Size &size, const base::Rect &rect, const uint8_t *pixels,
-                                     int stride, bool create)
+                                     int stride, PixelFormat format, bool create)
 {
     const int tight = rect.width() * 4;
     const uint8_t *source = pixels + static_cast<size_t>(rect.y()) * stride
@@ -131,12 +131,14 @@ void GlTextureUploader::uploadPixels(const base::Size &size, const base::Rect &r
     glPixelStorei(GL_UNPACK_ALIGNMENT, 4);
     if (rows)
         glPixelStorei(GL_UNPACK_ROW_LENGTH, stride / 4);
+    const bool packed10 = format == PixelFormat::Xrgb2101010;
+    const GLenum pixelType = packed10 ? GL_UNSIGNED_INT_2_10_10_10_REV : GL_UNSIGNED_BYTE;
     if (create) {
-        glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, size.width(), size.height(), 0, GL_RGBA,
-                     GL_UNSIGNED_BYTE, source);
+        glTexImage2D(GL_TEXTURE_2D, 0, packed10 ? GL_RGB10_A2 : GL_RGBA, size.width(), size.height(),
+                     0, GL_RGBA, pixelType, source);
     } else {
         glTexSubImage2D(GL_TEXTURE_2D, 0, rect.x(), rect.y(), rect.width(), rect.height(),
-                        GL_RGBA, GL_UNSIGNED_BYTE, source);
+                        GL_RGBA, pixelType, source);
     }
     if (rows)
         glPixelStorei(GL_UNPACK_ROW_LENGTH, 0);
@@ -151,7 +153,7 @@ std::unique_ptr<Texture> GlTextureUploader::create(const base::Size &size, const
     GLuint name = 0;
     glGenTextures(1, &name);
     glBindTexture(GL_TEXTURE_2D, name);
-    uploadPixels(size, base::Rect(base::Point(), size), pixels, stride, /*create=*/true);
+    uploadPixels(size, base::Rect(base::Point(), size), pixels, stride, format, /*create=*/true);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
     glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
@@ -187,9 +189,9 @@ bool GlTextureUploader::update(Texture *texture, const uint8_t *pixels, int stri
     // A few rectangles go one by one; past that, calls cost more than bytes.
     if (changed.rectCount() <= 16) {
         for (const base::Rect &rect : changed)
-            uploadPixels(glTexture->size(), rect, pixels, stride, /*create=*/false);
+            uploadPixels(glTexture->size(), rect, pixels, stride, format, /*create=*/false);
     } else {
-        uploadPixels(glTexture->size(), changed.boundingRect(), pixels, stride,
+        uploadPixels(glTexture->size(), changed.boundingRect(), pixels, stride, format,
                      /*create=*/false);
     }
     // The smaller levels still hold the old pixels.

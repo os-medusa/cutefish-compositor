@@ -17,6 +17,7 @@
 #include "base/dbus.h"
 #include "base/signal.h"
 #include "display/display_configuration_controller.h"
+#include "display/hdr_state.h"
 #include "ipc/display_dbus_types.h"
 
 namespace cutefish::display::ipc {
@@ -43,6 +44,18 @@ public:
 
     void setNightLightHandler(NightLightHandler handler) { m_nightLight = std::move(handler); }
 
+    // Effective color can change without a layout revision (for example at DPMS wake).
+    void notifyOutputColorChanged(std::string id = {});
+
+    using ReadHdr = std::function<HdrOutputState(const DisplayId &)>;
+    using WriteHdr = std::function<HdrRequestResult(const DisplayId &, bool)>;
+
+    void setHdrHandlers(ReadHdr read, WriteHdr write)
+    {
+        m_readHdr = std::move(read);
+        m_writeHdr = std::move(write);
+    }
+
 private:
     void addMethods();
     // Both reply with the error themselves when they refuse.
@@ -58,6 +71,8 @@ private:
     base::dbus::Connection* m_connection = nullptr;
     SessionActive m_sessionActive;
     NightLightHandler m_nightLight;
+    ReadHdr m_readHdr;
+    WriteHdr m_writeHdr;
     std::string m_serviceName;
     std::unique_ptr<base::dbus::Object> m_object;
     base::dbus::Match m_ownerChanges;

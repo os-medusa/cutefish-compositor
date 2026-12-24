@@ -4,6 +4,10 @@
 
 #include "display/edid.h"
 
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+
 #include "base/hash.h"
 #include "base/strings.h"
 
@@ -39,6 +43,97 @@ std::string_view trimmedAscii(std::string_view text)
     return text;
 }
 
+uint8_t byte(std::string_view block, size_t index)
+{
+    return static_cast<unsigned char>(block[index]);
+}
+
+bool validChecksum(std::string_view block)
+{
+    unsigned sum = 0;
+    for (unsigned char value : block)
+        sum += value;
+    return (sum & 255) == 0;
+}
+
+std::optional<double> maxLuminance(uint8_t code)
+{
+    return code ? std::optional(50.0 * std::exp2(double(code) / 32.0)) : std::nullopt;
+}
+
+// CTA-861 CTA extension data blocks. Do not use a partially parsed extension
+// if a length crosses the boundary of the detailed timings or checksum.
+std::optional<EdidHdrCapabilities> readCta(std::string_view block)
+{
+    constexpr uint8_t kCta = 0x02;
+    constexpr uint8_t kExtendedTag = 7;
+    constexpr uint8_t kColorimetry = 0x05;
+    constexpr uint8_t kHdrStaticMetadata = 0x06;
+    const size_t end = byte(block, 2);
+    if (byte(block, 0) != kCta || byte(block, 1) < 3 || end < 4 || end > 127
+        || !validChecksum(block))
+        return std::nullopt;
+
+    EdidHdrCapabilities result;
+    for (size_t offset = 4; offset < end;) {
+        const uint8_t header = byte(block, offset++);
+        const size_t length = header & 31;
+        if (length > end - offset)
+            return std::nullopt;
+        const auto payload = block.substr(offset, length);
+        offset += length;
+        if ((header >> 5) != kExtendedTag || length < 3)
+            continue;
+        if (byte(payload, 0) == kColorimetry) {
+            result.bt2020Rgb |= (byte(payload, 1) & 0x80) != 0;
+            result.bt2020Ycc |= (byte(payload, 1) & 0x40) != 0; // Non-constant luminance.
+        } else if (byte(payload, 0) == kHdrStaticMetadata) {
+            const bool pq = (byte(payload, 1) & 0x04) != 0;
+            const bool type1 = (byte(payload, 2) & 0x01) != 0;
+            result.pq |= pq;
+            result.hlg |= (byte(payload, 1) & 0x08) != 0;
+            result.staticMetadataType1 |= type1;
+            // The two capabilities must come from the same metadata block.
+            if (pq && type1 && !result.pqWithStaticMetadataType1) {
+                result.pqWithStaticMetadataType1 = true;
+                if (length >= 4)
+                    result.desiredMaxLuminance = maxLuminance(byte(payload, 3));
+                if (length >= 5)
+                    result.desiredMaxFrameAverageLuminance = maxLuminance(byte(payload, 4));
+                if (length >= 6 && result.desiredMaxLuminance && byte(payload, 5)) {
+                    const double relative = double(byte(payload, 5)) / 255.0;
+                    result.desiredMinLuminance =
+                            *result.desiredMaxLuminance * relative * relative / 100.0;
+                }
+            }
+        }
+    }
+    return result;
+}
+
+EdidHdrCapabilities readHdr(std::string_view edid)
+{
+    EdidHdrCapabilities result;
+    const size_t extensions = std::min<size_t>(byte(edid, 126), edid.size() / 128 - 1);
+    for (size_t i = 1; i <= extensions; ++i) {
+        const auto cta = readCta(edid.substr(i * 128, 128));
+        if (!cta)
+            continue;
+        result.bt2020Rgb |= cta->bt2020Rgb;
+        result.pq |= cta->pq;
+        result.hlg |= cta->hlg;
+        result.bt2020Ycc |= cta->bt2020Ycc;
+        result.staticMetadataType1 |= cta->staticMetadataType1;
+        if (cta->pqWithStaticMetadataType1 && !result.pqWithStaticMetadataType1) {
+            result.pqWithStaticMetadataType1 = true;
+            result.desiredMaxLuminance = cta->desiredMaxLuminance;
+            result.desiredMaxFrameAverageLuminance = cta->desiredMaxFrameAverageLuminance;
+            result.desiredMinLuminance = cta->desiredMinLuminance;
+        }
+    }
+    return result;
+}
+
 } // namespace
 
 EdidInfo parseEdid(std::string_view edid)
@@ -47,11 +142,9 @@ EdidInfo parseEdid(std::string_view edid)
     constexpr std::string_view header("\x00\xff\xff\xff\xff\xff\xff\x00", 8);
     if (edid.size() < 128 || edid.substr(0, 8) != header)
         return info;
-    unsigned checksum = 0;
-    for (size_t i = 0; i < 128; ++i)
-        checksum += static_cast<unsigned char>(edid[i]);
-    if (checksum & 255)
+    if (!validChecksum(edid.substr(0, 128)))
         return info;
+    info.hdr = readHdr(edid);
 
     std::string key(edid.substr(8, 8));
     for (size_t offset = 54; offset + 18 <= 126; offset += 18) {

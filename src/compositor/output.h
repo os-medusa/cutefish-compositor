@@ -10,6 +10,7 @@
 #include "base/geometry.h"
 
 #include "compositor/output_scale.h"
+#include "render/color_description.h"
 #include "render/presentation.h"
 
 namespace cutefish::compositor {
@@ -63,5 +64,7 @@ struct Output {
     base::Rect nativeContentRect;
     base::Size logicalExtent;
     std::string displayId;
+    // Encoding actually sent to this output, not just the monitor capability.
+    render::ColorDescription colorDescription;
 };
 } // namespace cutefish::compositor

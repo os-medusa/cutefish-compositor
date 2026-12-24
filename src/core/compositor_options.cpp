@@ -6,6 +6,9 @@
 
 #include <fcntl.h>
 
+#include <cstdlib>
+#include <string_view>
+
 #include "base/command_line.h"
 #include "base/strings.h"
 #include "core/logging.h"
@@ -112,6 +115,9 @@ std::optional<CompositorOptions> CompositorOptions::parse(int argc, char **argv)
     options.wmDemoScript = parser.isSet("wm-demo-script");
     options.shellControlSocket = parser.value("shell-control-socket");
     options.login = parser.isSet("login");
+    const char *hdr = std::getenv("CUTEFISH_EXPERIMENTAL_HDR");
+    options.experimentalHdr = (!hdr || std::string_view(hdr) == "1")
+            && !options.noDrm && !options.login;
     options.clipboardClients = parser.values("clipboard-client");
     options.captureClients = parser.values("capture-client");
     options.computerControlClients = parser.values("computer-control-client");

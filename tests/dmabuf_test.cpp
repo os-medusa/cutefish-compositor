@@ -12,6 +12,7 @@
 #include <drm_fourcc.h>
 #include <linux-dmabuf-v1-client-protocol.h>
 #include <wayland-client.h>
+#include <wayland-server-core.h>
 
 #include <fcntl.h>
 #include <sys/mman.h>
@@ -39,7 +40,6 @@
 #include "render/dmabuf.h"
 #include "scene/scene.h"
 #include "scene/surface_node.h"
-#include "temporary_directory.h"
 #include "wayland/protocols/dmabuf_feedback_manager.h"
 #include "wayland/protocols/linux_dmabuf.h"
 #include "wayland/protocols/wl_compositor.h"
@@ -119,6 +119,11 @@ public:
     }
 
     void setMainDevice(dev_t device) { m_mainDevice = device; }
+
+    void keepOnlyYuv()
+    {
+        std::erase_if(m_formats, [](const auto &entry) { return entry.first != DRM_FORMAT_NV12; });
+    }
 
     std::vector<ImportRecord> imports;
     bool failImports = false;
@@ -218,11 +223,16 @@ class TestClient
 public:
     using Body = std::function<void(ClientContext&)>;
 
-    void start(const std::string& socketName, Body body, uint32_t bindVersion)
+    void start(wl_display* server, Body body, uint32_t bindVersion)
     {
+        // These exercise wire requests and fd passing, not discovery of a
+        // user's desktop socket. A connected pair keeps both endpoints local.
+        int sockets[2];
+        ASSERT_EQ(socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sockets), 0);
+        ASSERT_NE(wl_client_create(server, sockets[0]), nullptr);
         m_thread = std::thread(
-            [this, name = socketName, body = std::move(body), bindVersion] {
-                run(name, body, bindVersion);
+            [this, fd = sockets[1], body = std::move(body), bindVersion] {
+                run(fd, body, bindVersion);
             });
     }
 
@@ -263,9 +273,9 @@ private:
         }
     }
 
-    void run(const std::string& socketName, const Body& body, uint32_t bindVersion)
+    void run(int fd, const Body& body, uint32_t bindVersion)
     {
-        wl_display* display = wl_display_connect(socketName.c_str());
+        wl_display* display = wl_display_connect_to_fd(fd);
         if (!display) {
             result.failed = true;
             result.finished = true;
@@ -397,7 +407,10 @@ const zwp_linux_dmabuf_feedback_v1_listener& feedbackListener()
             auto* result = static_cast<ClientResult*>(data);
             const auto* values = static_cast<const uint16_t*>(indices->data);
             std::lock_guard<std::mutex> lock(result->mutex);
-            result->trancheFormats.assign(values, values + indices->size / sizeof(uint16_t));
+            if (indices->size)
+                result->trancheFormats.assign(values, values + indices->size / sizeof(uint16_t));
+            else
+                result->trancheFormats.clear();
         },
         [](void* data, zwp_linux_dmabuf_feedback_v1*, uint32_t flags) {
             static_cast<ClientResult*>(data)->trancheFlags = flags;
@@ -425,11 +438,6 @@ class DmaBufTest : public testing::Test
 protected:
     void SetUp() override
     {
-        ASSERT_TRUE(m_runtimeDir.isValid());
-        if (const char* previous = std::getenv("XDG_RUNTIME_DIR"))
-            m_previousRuntime = previous;
-        setenv("XDG_RUNTIME_DIR", m_runtimeDir.path().c_str(), 1);
-
         m_scene.setSize(base::Size(800, 600));
         m_compositor = std::make_unique<compositor::Compositor>(m_scene.root());
         m_compositor->setDmaBufDevice(&m_device);
@@ -440,7 +448,6 @@ protected:
         m_dmabufGlobal = wayland::LinuxDmabufGlobal::create(m_server->display(),
                                                             m_compositor.get(), &m_device);
         ASSERT_TRUE(m_dmabufGlobal);
-        ASSERT_TRUE(m_server->addSocket());
         ASSERT_TRUE(m_server->start());
     }
 
@@ -449,8 +456,6 @@ protected:
         m_dmabufGlobal.reset();
         m_server.reset();
         m_compositor.reset();
-        if (!m_previousRuntime) unsetenv("XDG_RUNTIME_DIR");
-        else setenv("XDG_RUNTIME_DIR", m_previousRuntime->c_str(), 1);
     }
 
     template<class Predicate>
@@ -461,7 +466,7 @@ protected:
 
     bool runClient(TestClient& client, TestClient::Body body, uint32_t bindVersion = 4)
     {
-        client.start(m_server->socketName(), std::move(body), bindVersion);
+        client.start(m_server->display(), std::move(body), bindVersion);
         const bool ok = waitFor([&client] { return client.result.finished.load(); });
         if (!ok)
             client.stop();
@@ -469,8 +474,6 @@ protected:
         return ok && !client.result.failed;
     }
 
-    cutefish::test::TemporaryDirectory m_runtimeDir;
-    std::optional<std::string> m_previousRuntime;
     scene::Scene m_scene;
     FakeDmaBufDevice m_device;
     std::unique_ptr<compositor::Compositor> m_compositor;
@@ -578,7 +581,7 @@ TEST_F(DmaBufTest, AScanoutCandidateGetsAScanoutTrancheFirstAndLosesItAgain)
     });
 
     TestClient client;
-    client.start(m_server->socketName(), [](ClientContext& context) {
+    client.start(m_server->display(), [](ClientContext& context) {
         ClientProxy<wl_surface, wl_surface_destroy> surface(
             context.display, wl_compositor_create_surface(context.compositor));
         ASSERT_TRUE(surface.get());
@@ -637,7 +640,6 @@ TEST_F(DmaBufTest, AScanoutCandidateGetsAScanoutTrancheFirstAndLosesItAgain)
         scanout.emplace_back(entry.format, entry.modifier);
     }
     const std::vector<std::pair<uint32_t, uint64_t>> expected = {
-        { DRM_FORMAT_NV12, DRM_FORMAT_MOD_INVALID },
         { DRM_FORMAT_ARGB8888, kModifierA },
     };
     EXPECT_EQ(scanout, expected);
@@ -645,6 +647,90 @@ TEST_F(DmaBufTest, AScanoutCandidateGetsAScanoutTrancheFirstAndLosesItAgain)
     EXPECT_TRUE(waitFor([&] { return m_compositor->surfaces().empty(); }));
     EXPECT_EQ(manager->surfaceFeedbackCount(), 0u);
     EXPECT_FALSE(manager->isScanoutCandidate(surface));
+}
+
+TEST_F(DmaBufTest, TaggedSurfaceGetsOnlyKnownRgbAndRestoresVideoFormatsOnReset)
+{
+    TestClient client;
+    client.start(m_server->display(), [](ClientContext& context) {
+        ClientProxy<wl_surface, wl_surface_destroy> surface(
+                context.display, wl_compositor_create_surface(context.compositor));
+        ClientProxy<zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_feedback_v1_destroy> feedback(
+                context.display, zwp_linux_dmabuf_v1_get_surface_feedback(context.dmabuf, surface));
+        zwp_linux_dmabuf_feedback_v1_add_listener(feedback, &feedbackListener(), context.result);
+        wl_display_roundtrip(context.display);
+        context.result->reachedHold = true;
+        EXPECT_TRUE(context.result->waitForRelease());
+        wl_display_roundtrip(context.display);
+    }, 4);
+    ASSERT_TRUE(waitFor([&] { return client.result.reachedHold.load(); }));
+    ASSERT_EQ(m_compositor->surfaces().size(), 1u);
+    auto* surface = m_compositor->surfaces().front();
+    auto* manager = m_dmabufGlobal->feedbackManager();
+    manager->setScanoutFormats([] {
+        return wayland::ScanoutFormats {{DRM_FORMAT_ARGB8888, {kModifierA}}, {DRM_FORMAT_NV12, {}}};
+    });
+    manager->setScanoutCandidate(surface, true);
+    surface->setColorDescription({render::ColorPrimaries::Bt2020, render::ColorTransfer::Pq});
+    surface->commit();
+    surface->commit();  // no duplicate feedback
+    surface->setColorDescription({});
+    surface->commit();
+    client.result.release();
+    ASSERT_TRUE(waitFor([&] { return client.result.finished.load(); }));
+    client.join();
+    ASSERT_FALSE(client.result.failed);
+    std::lock_guard<std::mutex> lock(client.result.mutex);
+    // Default; direct+render; tagged render only; direct+render restored.
+    ASSERT_EQ(client.result.feedbackDone, 4);
+    ASSERT_EQ(client.result.tranches.size(), 6u);
+    auto hasFormat = [&](size_t tranche, uint32_t format) {
+        const auto &indices = client.result.tranches[tranche].formats;
+        return std::any_of(indices.begin(), indices.end(), [&](uint16_t i) {
+            return i < client.result.formatTable.size() && client.result.formatTable[i].format == format;
+        });
+    };
+    EXPECT_EQ(client.result.tranches[3].flags, 0u);
+    EXPECT_FALSE(hasFormat(3, DRM_FORMAT_NV12));
+    EXPECT_TRUE(hasFormat(3, DRM_FORMAT_ARGB8888));
+    EXPECT_TRUE(hasFormat(5, DRM_FORMAT_NV12));
+}
+
+TEST_F(DmaBufTest, OnlyYuvDeviceDoesNotOfferImplicitConversionForTaggedSurface)
+{
+    m_dmabufGlobal.reset();
+    m_device.keepOnlyYuv();
+    m_dmabufGlobal = wayland::LinuxDmabufGlobal::create(m_server->display(), m_compositor.get(),
+                                                       &m_device);
+    ASSERT_TRUE(m_dmabufGlobal);
+    TestClient client;
+    client.start(m_server->display(), [](ClientContext& context) {
+        ClientProxy<wl_surface, wl_surface_destroy> surface(
+                context.display, wl_compositor_create_surface(context.compositor));
+        ClientProxy<zwp_linux_dmabuf_feedback_v1, zwp_linux_dmabuf_feedback_v1_destroy> feedback(
+                context.display, zwp_linux_dmabuf_v1_get_surface_feedback(context.dmabuf, surface));
+        zwp_linux_dmabuf_feedback_v1_add_listener(feedback, &feedbackListener(), context.result);
+        wl_display_roundtrip(context.display);
+        context.result->reachedHold = true;
+        EXPECT_TRUE(context.result->waitForRelease());
+        wl_display_roundtrip(context.display);
+    }, 4);
+    ASSERT_TRUE(waitFor([&] { return client.result.reachedHold.load(); }));
+    ASSERT_EQ(m_compositor->surfaces().size(), 1u);
+    auto* surface = m_compositor->surfaces().front();
+    surface->setColorDescription({render::ColorPrimaries::Bt2020, render::ColorTransfer::Pq});
+    surface->commit();
+    client.result.release();
+    ASSERT_TRUE(waitFor([&] { return client.result.finished.load(); }));
+    client.join();
+    ASSERT_FALSE(client.result.failed);
+    std::lock_guard<std::mutex> lock(client.result.mutex);
+    ASSERT_EQ(client.result.feedbackDone, 2);
+    ASSERT_EQ(client.result.tranches.size(), 2u);
+    EXPECT_FALSE(client.result.tranches.front().formats.empty());
+    EXPECT_EQ(client.result.tranches.back().device, 0x1234u);
+    EXPECT_EQ(client.result.tranches.back().flags, 0u);
+    EXPECT_TRUE(client.result.tranches.back().formats.empty());
 }
 
 TEST_F(DmaBufTest, NoGlobalWithoutAnImportableFormat)
@@ -698,7 +784,7 @@ TEST_F(DmaBufTest, CreateImmedImportsTheBufferAndTheSurfaceSamplesIt)
         wl_display_roundtrip(context.display);
     };
 
-    client.start(m_server->socketName(), std::move(body), 4);
+    client.start(m_server->display(), std::move(body), 4);
     ASSERT_TRUE(waitFor([&client] { return client.result.reachedHold.load(); }));
 
     ASSERT_EQ(m_device.imports.size(), 1u);
@@ -945,7 +1031,7 @@ TEST_F(DmaBufTest, DestructionJoinsAHeldClientAndCleansPartialObjects)
     std::atomic<bool> bodyReturned = false;
     {
         TestClient client;
-        client.start(m_server->socketName(), [&](ClientContext& context) {
+        client.start(m_server->display(), [&](ClientContext& context) {
             ClientProxy<wl_surface, wl_surface_destroy> surface(
                 context.display, wl_compositor_create_surface(context.compositor));
             ASSERT_TRUE(surface.get());

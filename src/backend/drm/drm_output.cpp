@@ -25,9 +25,11 @@
 #include "backend/drm/drm_multi_device_planner.h"
 #include "backend/drm/drm_selection.h"
 #include "base/auto_reset.h"
+#include "base/event_loop.h"
 #include "base/strings.h"
 #include "backend/session/session.h"
 #include "core/logging.h"
+#include "display/edid.h"
 #include "render/egl_renderer.h"
 #include "scene/surface_node.h"
 
@@ -93,11 +95,20 @@ DrmOutput::DrmOutput(DrmDeviceApi *device, Config config, std::function<bool()> 
     m_flipTimeout.setInterval(std::chrono::seconds(1));
     m_flipTimeout.onTimeout = [this] { onFlipTimeout(); };
     m_scheduler.setMaxPendingFrames(2);
+    m_hdrProperties = DrmHdrProperties::fromConnector(m_config.connectorProperties);
+    m_clearInheritedHdr = DrmHdrProperties::needsSdrReset(m_config.connectorProperties);
+    if (m_config.allowHdr) {
+        const auto sink = display::parseEdid(m_config.edid).hdr;
+        m_hdrSink = sink.supportsHdr10();
+        m_hdrPeakLuminance = float(std::clamp(std::round(sink.desiredMaxLuminance.value_or(1000)),
+                                             80.0, 10000.0));
+    }
 }
 
 DrmOutput::~DrmOutput()
 {
     disable();
+    destroyHdrBlob();
     for (auto &entry : m_events)
         retireEvent(std::move(entry.second));
     reportStats();
@@ -237,6 +248,12 @@ DrmOutput::renderOffscreen(const render::OutputRenderContext &context,
 {
     if (!m_enabled || m_blanked || m_retiring || !m_renderer || !m_target)
         return {};
+    if (hdrActive()) {
+        if (m_secureScanout || !m_sessionActive || !m_sessionActive())
+            return {};
+        return m_renderer->captureTransitionTexture(m_target.get(), context,
+                                                    [&] { paint(*m_renderer); });
+    }
     m_renderer->setOutputContext(context);
     if (!m_renderer->beginFrame(m_target.get()))
         return {};
@@ -272,6 +289,8 @@ void DrmOutput::setColorTransform(const render::ColorTransform &transform)
     const bool changed = transform != m_colorTransform;
     const bool blended = blendsColorTransform();
     m_colorTransform = transform;
+    if (hdrActive())
+        return;
     if (m_scanout && m_scanout->setColorTransform(transform)) {
         if (m_enabled && m_sessionActive && m_sessionActive()) {
             m_forceFrame = true;
@@ -325,11 +344,39 @@ bool DrmOutput::isSecureConfiguration(const std::vector<PlaneContent> &planes)
     return planes.size() == 1 && !planes.front().isDirectScanout();
 }
 
-gbm_surface *DrmOutput::createSurface(const base::Size &size) const
+std::vector<uint32_t> DrmOutput::hdrFormats() const
 {
+    std::vector<uint32_t> formats;
+    if ((!m_backend && !m_createTarget) || (m_backend && m_backend->usesForeignRenderer())
+        || !m_renderer || !m_hdrSink || !m_hdrProperties)
+        return formats;
+    const auto plane = primaryPlaneFormats();
+    for (const uint32_t fourcc : {DRM_FORMAT_XRGB2101010, DRM_FORMAT_ARGB2101010,
+                                  DRM_FORMAT_XBGR2101010, DRM_FORMAT_ABGR2101010}) {
+        // An injected target factory supplies its own fixed EGL config. Always check
+        // the real RGB precision and the acquired framebuffer again before TEST_ONLY.
+        const bool tenBit = plane.contains(fourcc)
+                && (m_createTarget ? render::EglRenderTarget::configHasTenBitColor(
+                                             m_renderer->eglDisplay(), m_renderer->eglConfig())
+                                   : m_renderer->supportsTenBitTargetFormat(fourcc));
+        if (tenBit)
+            formats.push_back(fourcc);
+    }
+    return formats;
+}
+
+bool DrmOutput::supportsHdr() const
+{
+    return !hdrFormats().empty() && m_renderer->supportsManagedColor();
+}
+
+gbm_surface *DrmOutput::createSurface(const base::Size &size, uint32_t format) const
+{
+    if (!format)
+        format = m_backend->format();
     const auto create = [&](uint32_t flags) {
-        return gbm_surface_create(m_backend->gbmDevice(), size.width(), size.height(),
-                                  m_backend->format(), flags);
+        return gbm_surface_create(m_backend->gbmDevice(), size.width(), size.height(), format,
+                                  flags);
     };
     const uint32_t scanoutFlags = GBM_BO_USE_SCANOUT | GBM_BO_USE_RENDERING;
     // Linear is the one layout every scanout device imports from another GPU.
@@ -343,10 +390,10 @@ gbm_surface *DrmOutput::createSurface(const base::Size &size) const
     // modifiers and narrower usage flags before giving up.
     if (!surface && !m_linearBuffers) {
         const auto formats = primaryPlaneFormats();
-        if (const auto it = formats.find(m_backend->format());
+        if (const auto it = formats.find(format);
             it != formats.end() && !it->second.empty()) {
             surface = gbm_surface_create_with_modifiers(
-                    m_backend->gbmDevice(), size.width(), size.height(), m_backend->format(),
+                    m_backend->gbmDevice(), size.width(), size.height(), format,
                     it->second.data(), static_cast<unsigned int>(it->second.size()));
         }
     }
@@ -432,6 +479,19 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
         return result == DrmCommitStatus::Success;
     };
     std::set<std::pair<DrmDeviceApi *, uint32_t>> connectors, crtcs, primaryPlanes;
+    std::set<DrmDeviceApi *> devices;
+    bool adoptsHdr = false;
+    bool requestsHdr = false;
+    bool allDark = true;
+    bool needsSecureFrame = false;
+    const auto uncertified = [](const DrmOutput *out) {
+        if (!out->m_secureScanout || !out->m_enabled || out->m_blanked)
+            return false;
+        const auto &previous = out->m_pendingFrame.planes.empty() ? out->m_scanoutFrame
+                                                                  : out->m_pendingFrame;
+        return !out->m_lastPresentedSecure || !previous.secure
+                || !isSecureConfiguration(previous.planes);
+    };
     std::map<DrmBackend *, uint64_t> epochs;
     std::vector<std::unique_ptr<base::AutoReset<bool>>> guards;
     for (const auto &change : configuration) {
@@ -442,6 +502,14 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
             || primaryPlanes.contains({output->m_device, output->m_config.planeId}))
             return report(DrmCommitStatus::InvalidRequest);
         device = output->m_device;
+        devices.insert(device);
+        // On first takeover, a previous master's framebuffer and metadata blob
+        // are not ours to replay after a later GPU fails. Do not risk changing
+        // an inherited HDR route as a side effect of a cross-device HDR request.
+        adoptsHdr |= output->m_clearInheritedHdr;
+        requestsHdr |= change.hdr;
+        allDark &= !change.enabled || change.blanked;
+        needsSecureFrame |= uncertified(output);
         connectors.insert({device, output->m_config.connectorId});
         crtcs.insert({device, output->m_config.crtcId});
         primaryPlanes.insert({device, output->m_config.planeId});
@@ -462,6 +530,14 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
         return report(DrmCommitStatus::InvalidRequest);
     if (!valid())
         return report(DrmCommitStatus::Invalidated);
+    if (devices.size() > 1 && needsSecureFrame && !allDark) {
+        detail = "Wait for a secure frame before reconfiguring multiple DRM devices";
+        return report(DrmCommitStatus::Invalidated);
+    }
+    if (devices.size() > 1 && adoptsHdr && requestsHdr) {
+        detail = "Establish an owned SDR route before changing HDR across multiple GPUs";
+        return report(DrmCommitStatus::InvalidRequest);
+    }
     report(DrmCommitStatus::PreparationFailed);
 
     struct Prepared {
@@ -473,6 +549,9 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
         std::unique_ptr<render::EglRenderTarget> target;
         std::unique_ptr<CompositedBuffer> buffer;
         uint32_t blob = 0;
+        uint32_t hdrBlob = 0;
+        int referenceWhite = 203;
+        bool parkOnCompensation = false;
 
         ~Prepared()
         {
@@ -484,6 +563,8 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
                 gbm_surface_destroy(surface);
             if (blob)
                 output->m_device->destroyPropertyBlob(blob);
+            if (hdrBlob)
+                output->m_device->destroyPropertyBlob(hdrBlob);
         }
     };
 
@@ -495,6 +576,8 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
         AtomicRequest previous;
         bool committed = false;
         bool restored = false;
+        bool inherited = false;
+        bool parksUncertifiedRoute = false;
     };
 
     std::vector<std::unique_ptr<DeviceBatch>> batches;
@@ -512,18 +595,66 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
         device = output->m_device;
         report(DrmCommitStatus::PreparationFailed);
         auto *batch = batchFor(device);
+        batch->inherited |= output->m_clearInheritedHdr;
         auto item = std::make_unique<Prepared>();
         item->output = output;
         item->mode = change.mode;
         item->enabled = change.enabled;
         item->blanked = change.enabled && change.blanked;
+        if (change.referenceWhite < 80 || change.referenceWhite > 400) {
+            detail = "SDR reference white must be in the range 80..400 cd/m²";
+            return report(DrmCommitStatus::InvalidRequest);
+        }
+        item->referenceWhite = change.referenceWhite;
+        if (change.hdr && (!change.enabled || change.blanked || !output->supportsHdr())) {
+            detail = "HDR10 requires an enabled native output with a managed 10-bit pipeline";
+            return report(DrmCommitStatus::InvalidRequest);
+        }
         std::vector<PlaneContent> planes;
         if (change.enabled) {
             const base::Size size(change.mode.hdisplay, change.mode.vdisplay);
             if (size.isEmpty() || (!output->m_backend && !output->m_createTarget)
                 || !device->createPropertyBlob(&change.mode, sizeof(change.mode), &item->blob))
                 return false;
-            if (output->m_createTarget) {
+            if (change.hdr) {
+                for (uint32_t format : output->hdrFormats()) {
+                    if (output->m_createTarget) {
+                        item->target = output->m_createTarget(size);
+                    } else {
+                        item->surface = output->createSurface(size, format);
+                        if (item->surface)
+                            item->target = output->m_renderer->createTarget(item->surface, size, format);
+                    }
+                    if (item->target && output->m_renderer->supportsHdrOutput(item->target.get())
+                        && output->fillModesetBuffer(item->target.get(), size, false, true,
+                                                     change.referenceWhite)) {
+                        item->buffer = output->m_createTarget ? output->m_acquireBuffer()
+                                                             : output->acquireComposited(item->surface);
+                        const auto *primary = output->m_scanout->planeById(output->m_config.planeId);
+                        if (item->buffer && primary && item->buffer->primary.format == format
+                            && primary->supportsFormat(format, item->buffer->primary.modifier)) {
+                            item->buffer->primary.planeId = primary->id;
+                            item->buffer->primary.displayRect = base::Rect(size);
+                            break;
+                        }
+                    }
+                    item->buffer.reset();
+                    if (item->target)
+                        output->m_renderer->releaseTarget(item->target.get());
+                    item->target.reset();
+                    if (item->surface)
+                        gbm_surface_destroy(std::exchange(item->surface, nullptr));
+                }
+                if (!item->buffer) {
+                    detail = "Could not produce a compatible 10-bit PQ framebuffer";
+                    return report(DrmCommitStatus::PreparationFailed);
+                }
+                const auto metadata = makeHdr10Metadata(uint16_t(output->hdrPeakLuminance()));
+                if (!device->createPropertyBlob(&metadata, sizeof(metadata), &item->hdrBlob)) {
+                    detail = "Could not allocate the HDR static metadata blob";
+                    return report(DrmCommitStatus::PreparationFailed);
+                }
+            } else if (output->m_createTarget) {
                 item->target = output->m_createTarget(size);
             } else {
                 item->surface = output->createSurface(size);
@@ -531,29 +662,36 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
                     return false;
                 item->target = output->m_renderer->createTarget(item->surface, size);
             }
-            if (!item->target
-                || !output->fillModesetBuffer(item->target.get(), size,
-                                              !item->blanked && !testOnly))
-                return false;
-            if (output->m_createTarget) {
-                item->buffer = output->m_acquireBuffer();
-                if (!item->buffer)
+            if (!change.hdr) {
+                if (!item->target
+                    || !output->fillModesetBuffer(item->target.get(), size,
+                                                  !item->blanked && !testOnly
+                                                          && !output->m_hdrMetadataBlob
+                                                          && !output->m_clearInheritedHdr))
                     return false;
-                item->buffer->primary.planeId = output->m_config.planeId;
-                item->buffer->primary.displayRect = base::Rect(size);
-            } else {
-                item->buffer = output->acquireComposited(item->surface);
-                if (!item->buffer)
-                    return report(output->m_transferUnavailable
-                                          ? DrmCommitStatus::TransferUnavailable
-                                          : DrmCommitStatus::PreparationFailed);
+                if (output->m_createTarget) {
+                    item->buffer = output->m_acquireBuffer();
+                    if (!item->buffer)
+                        return false;
+                    item->buffer->primary.planeId = output->m_config.planeId;
+                    item->buffer->primary.displayRect = base::Rect(size);
+                } else {
+                    item->buffer = output->acquireComposited(item->surface);
+                    if (!item->buffer)
+                        return report(output->m_transferUnavailable
+                                              ? DrmCommitStatus::TransferUnavailable
+                                              : DrmCommitStatus::PreparationFailed);
+                }
             }
             planes.push_back(item->buffer->primary);
         }
         // A blocked session must clear the application planes here, or a DPMS
         // wake shows the previous session's frame.
+        const bool colorTransition =
+                item->hdrBlob || output->m_hdrMetadataBlob || output->m_clearInheritedHdr;
         const auto request = output->m_scanout->buildRequest(
-                planes, true, item->blob, !change.enabled, output->m_secureScanout);
+                planes, true, item->blob, !change.enabled, output->m_secureScanout,
+                colorTransition ? std::optional(item->hdrBlob) : std::nullopt);
         batch->candidate.properties.insert(batch->candidate.properties.end(),
                                            request.properties.begin(), request.properties.end());
         auto oldPlanes = output->m_pendingFrame.planes.empty() ? output->m_scanoutFrame.planes
@@ -563,8 +701,16 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
             disabled.planeId = output->m_config.planeId;
             oldPlanes.push_back(disabled);
         }
-        const auto previous = output->m_scanout->buildRequest(oldPlanes, true, output->m_modeBlobId,
-                                                              !output->m_enabled);
+        // Power-off must not wait for a secure frame. If a later GPU rejects
+        // its commit, keep an uncertified route dark, never replay its planes.
+        item->parkOnCompensation = devices.size() > 1 && uncertified(output);
+        batch->parksUncertifiedRoute |= item->parkOnCompensation;
+        const bool park = item->parkOnCompensation;
+        const auto previous = output->m_scanout->buildRequest(
+                park ? std::vector<PlaneContent>() : oldPlanes, true,
+                park ? 0 : output->m_modeBlobId, park || !output->m_enabled,
+                output->m_secureScanout,
+                colorTransition ? std::optional(park ? 0u : output->m_hdrMetadataBlob) : std::nullopt);
         batch->previous.properties.insert(batch->previous.properties.end(),
                                           previous.properties.begin(), previous.properties.end());
         prepared.push_back(std::move(item));
@@ -612,7 +758,10 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
                              [batch] {
                                  batch->restored = batch->device->atomicCommit(
                                          batch->previous, DRM_MODE_ATOMIC_ALLOW_MODESET, nullptr);
-                                 return batch->restored;
+                                 // For an unowned route this compensation parks
+                                 // the CRTC; it cannot restore the old master's frame.
+                                 return batch->restored && !batch->inherited
+                                         && !batch->parksUncertifiedRoute;
                              }});
     }
     const auto committed = DrmMultiDeviceCommitCoordinator::run(transactions, 0, [&] {
@@ -624,7 +773,8 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
         if (outcome == DrmCommitStatus::Success)
             outcome = DrmCommitStatus::Invalidated;
         for (const auto &batch : batches)
-            if (batch->committed && !batch->restored)
+            if (batch->committed
+                && (!batch->restored || batch->inherited || batch->parksUncertifiedRoute))
                 outcome = DrmCommitStatus::RollbackFailed;
         if (outcome != DrmCommitStatus::RollbackFailed)
             return report(outcome);
@@ -633,8 +783,16 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
     for (auto &item : prepared) {
         auto *output = item->output;
         auto *batch = batchFor(output->m_device);
-        if (!committed.succeeded && (!batch->committed || batch->restored))
-            continue;
+        if (!committed.succeeded) {
+            if (!batch->committed || (batch->restored && !item->parkOnCompensation))
+                continue;
+            if (batch->restored) {
+                // The safe compensation was acknowledged: the head is detached
+                // until reprobe. Do not publish an attempted mode or new white.
+                item->enabled = item->blanked = false;
+                item->referenceWhite = output->requestedReferenceWhite();
+            }
+        }
         output->m_wakeup.stop();
         output->m_scheduler.suspend();
         for (const uint64_t frame : output->dropOutstandingFrames())
@@ -642,9 +800,15 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
         output->releaseScanoutBuffers();
         output->m_bufferFrame = 0;
         output->destroyModeBlob();
+        const bool wasHdr = output->m_hdrMetadataBlob != 0;
+        output->destroyHdrBlob();
+        output->m_hdrMetadataBlob = std::exchange(item->hdrBlob, 0u);
+        output->m_hdrFailures = 0;
+        output->m_referenceWhite = item->referenceWhite;
+        output->m_clearInheritedHdr = false;
         output->m_enabled = item->enabled;
         output->m_blanked = item->blanked;
-        if (!item->enabled || item->blanked)
+        if (!item->enabled || item->blanked || output->hdrActive())
             output->hideCursor();
         output->m_scanout->m_activePlanes.clear();
         if (!item->enabled)
@@ -660,6 +824,8 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
         output->m_scanout->m_config.modeSize = output->size();
         output->m_scanout->m_activePlanes = {output->m_config.planeId};
         output->m_scanout->m_colorPending = false;
+        if (wasHdr && !output->hdrActive())
+            output->m_scanout->setColorTransform(output->m_colorTransform);
         output->m_scanoutFrame.planes = {item->buffer->primary};
         output->m_scanoutFrame.composited = std::move(item->buffer);
         output->m_scanoutFrame.secure =
@@ -679,17 +845,25 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
 }
 
 bool DrmOutput::fillModesetBuffer(render::EglRenderTarget *target, const base::Size &size,
-                                  bool copyScanout)
+                                  bool copyScanout, bool hdr, int referenceWhite)
 {
+    const auto previous = m_renderer->outputContext();
+    auto context = render::OutputRenderContext {m_config.name, base::Rect(size), size, 1, 0, 0};
+    if (hdr) {
+        context.colorMode = render::OutputColorMode::HdrPq;
+        context.peakLuminance = hdrPeakLuminance();
+        context.referenceWhite = std::min(float(referenceWhite), hdrPeakLuminance());
+    }
+    m_renderer->setOutputContext(context);
     // The CRTC's current frame carries over into the new mode; a blocked
     // session stays black.
     render::DmaBufAttributes current;
     const bool copy = copyScanout && (!m_secureScanout || m_carryOverWhileSecure)
             && m_device->exportCrtcFramebuffer(m_config.crtcId, &current) && current.size == size;
-    if (copy)
-        m_renderer->setOutputContext({m_config.name, base::Rect(size), size, 1, 0, 0});
-    if (!m_renderer->beginFrame(target))
+    if (!m_renderer->beginFrame(target)) {
+        m_renderer->setOutputContext(previous);
         return false;
+    }
     m_renderer->clear({0, 0, 0, 1});
     // Imported once the target is current, and kept until the frame has ended.
     std::shared_ptr<render::Texture> texture = copy ? m_renderer->importDmaBuf(current) : nullptr;
@@ -704,7 +878,9 @@ bool DrmOutput::fillModesetBuffer(render::EglRenderTarget *target, const base::S
     }
     if (texture)
         m_renderer->drawTexture(texture.get(), viewport, 1.0f);
-    return m_renderer->endFrame();
+    const bool succeeded = m_renderer->endFrame();
+    m_renderer->setOutputContext(previous);
+    return succeeded;
 }
 
 bool DrmOutput::createModeBlob()
@@ -723,6 +899,23 @@ void DrmOutput::destroyModeBlob()
         m_device->destroyPropertyBlob(m_modeBlobId);
         m_modeBlobId = 0;
     }
+}
+
+void DrmOutput::destroyHdrBlob()
+{
+    if (m_hdrMetadataBlob)
+        m_device->destroyPropertyBlob(std::exchange(m_hdrMetadataBlob, 0u));
+}
+
+void DrmOutput::noteHdrFailure()
+{
+    if (!hdrActive() || ++m_hdrFailures != 3)
+        return;
+    CF_WARNING(cfDrm) << "HDR rendering failed on" << publicName() << "; requesting SDR";
+    core::mainLoop()->post([output = weakPtr()] {
+        if (output && output->hdrActive() && output->m_hdrFailures >= 3)
+            output->hdrRenderFailed();
+    });
 }
 
 bool DrmOutput::enable()
@@ -793,8 +986,9 @@ bool DrmOutput::retireForReprobe(bool connectorExists, bool keepRoute)
                                });
         });
     };
-    if (m_scanout && !(keepRoute && connectorExists && !showsClientBuffer())) {
-        auto request = m_scanout->buildRequest({}, true, 0, true);
+    if (m_scanout && !(keepRoute && connectorExists && !m_hdrMetadataBlob && !showsClientBuffer())) {
+        auto request = m_scanout->buildRequest({}, true, 0, true, false,
+                                               m_hdrMetadataBlob ? std::optional(0u) : std::nullopt);
         if (!connectorExists) {
             std::erase_if(request.properties, [this](const auto &property) {
                 return property.objectId == m_config.connectorId;
@@ -809,6 +1003,7 @@ bool DrmOutput::retireForReprobe(bool connectorExists, bool keepRoute)
     releaseScanoutBuffers();
     m_bufferFrame = 0;
     destroyModeBlob();
+    destroyHdrBlob();
     m_presentations.abandon();
     m_prepareCallback = {};
     m_renderCallback = {};
@@ -827,7 +1022,9 @@ void DrmOutput::disable()
         frameDiscarded(frame);
     // An inactive session may still have old scanout references; both frames
     // are kept until their flip retires or a modeset replaces them.
-    if (m_enabled && m_sessionActive && m_sessionActive() && m_scanout && m_scanout->disable()) {
+    if (m_enabled && m_sessionActive && m_sessionActive() && m_scanout
+        && m_scanout->disable(m_hdrMetadataBlob ? std::optional(0u) : std::nullopt)) {
+        destroyHdrBlob();
         releaseScanoutBuffers();
         m_bufferFrame = 0;
     }
@@ -878,6 +1075,11 @@ void DrmOutput::commitQueued()
         std::erase(m_outstanding, queued.frame);
         frameDiscarded(queued.frame);
         m_scheduler.failed(queued.frame);
+        if (m_enabled && !m_blanked && hdrActive()) {
+            m_forceFrame = true;
+            m_scheduler.request(Reason::Scene, true);
+            noteHdrFailure();
+        }
         return;
     }
     m_presentations.submitted(queued.frame, queued.submitted.presentation);
@@ -968,6 +1170,10 @@ void DrmOutput::wakeup()
             std::erase(m_outstanding, frame);
             frameDiscarded(frame);
             m_scheduler.failed(frame);
+            if (hdrActive()) {
+                m_forceFrame = true;
+                noteHdrFailure();
+            }
         }
     }
     armWakeup();
@@ -978,7 +1184,7 @@ bool DrmOutput::renderFrame(uint64_t frame, bool modeset)
     bool prepared = false;
     if (renderAttempt(frame, modeset, m_directScanoutEnabled, prepared))
         return true;
-    if (!m_directScanoutEnabled || !m_enabled)
+    if (!m_directScanoutEnabled || hdrActive() || !m_enabled)
         return false;
 
     // A configuration that passed TEST_ONLY can still fail the real commit; the
@@ -990,7 +1196,22 @@ bool DrmOutput::renderFrame(uint64_t frame, bool modeset)
 bool DrmOutput::renderAttempt(uint64_t frame, bool modeset, bool allowPromotion, bool &prepared,
                               bool retry)
 {
-    if (!m_enabled || m_blanked || !m_renderer->beginFrame(m_target.get()))
+    if (!m_enabled || m_blanked)
+        return false;
+    const auto mode = hdrActive() ? render::OutputColorMode::HdrPq : render::OutputColorMode::Sdr;
+    // beginFrame chooses a target and may allocate the working space; never use
+    // the previous head's transfer, viewport, white level or tagged-content flag.
+    // A composition retry still needs the geometry installed by this frame's prepare.
+    if (!prepared) {
+        render::OutputRenderContext context {m_config.name, base::Rect(size()), size(), 1, 0, frame};
+        context.colorMode = mode;
+        if (mode == render::OutputColorMode::HdrPq) {
+            context.peakLuminance = hdrPeakLuminance();
+            context.referenceWhite = hdrReferenceWhite();
+        }
+        m_renderer->setOutputContext(std::move(context));
+    }
+    if (!m_renderer->beginFrame(m_target.get()))
         return false;
 
     render::PresentationSubmission presentation;
@@ -1018,6 +1239,10 @@ bool DrmOutput::renderAttempt(uint64_t frame, bool modeset, bool allowPromotion,
     if (!prepared && m_prepareCallback)
         m_prepareCallback(*m_renderer, frame);
     prepared = true;
+    if (m_renderer->outputContext().colorMode != mode) {
+        m_renderer->cancelFrame();
+        return false;
+    }
 
     // The primary plane's current framebuffer stands in for this frame's: same
     // size, format and modifier.
@@ -1032,7 +1257,7 @@ bool DrmOutput::renderAttempt(uint64_t frame, bool modeset, bool allowPromotion,
     const bool blended = blendsColorTransform();
     if (m_cursor)
         m_cursor->setTint(blended ? m_colorTransform : render::ColorTransform());
-    if (allowPromotion && !blended && !m_secureScanout && !modeset && m_scanout
+    if (allowPromotion && !hdrActive() && !blended && !m_secureScanout && !modeset && m_scanout
         && m_scanoutPlanner) {
         plan = m_scanoutPlanner(size(), m_scanout->maxOverlays());
         planes = m_scanout->validate(plan, composited, m_modeBlobId);
@@ -1347,8 +1572,10 @@ bool DrmOutput::commit(const std::vector<PlaneContent> &planes, bool modeset, ui
     }
 
     render::SyncFence releaseFence;
+    const std::optional<uint32_t> hdr = m_hdrMetadataBlob || m_clearInheritedHdr
+            ? std::optional(m_hdrMetadataBlob) : std::nullopt;
     const bool ok = m_scanout->commit(planes, modeset, token, m_modeBlobId,
-                                      modeset ? nullptr : &releaseFence, m_secureScanout);
+                                      modeset ? nullptr : &releaseFence, m_secureScanout, hdr);
     if (!ok) {
         if (frame)
             m_events.erase(frame);
@@ -1361,9 +1588,13 @@ bool DrmOutput::commit(const std::vector<PlaneContent> &planes, bool modeset, ui
         m_cursor->setFlipPending(true);
     if (frame && !m_flipTimeout.isActive())
         m_flipTimeout.start();
-    if (modeset)
+    if (modeset) {
         m_presentations.discontinuity();
+        m_clearInheritedHdr = false;
+    }
     m_lastReleaseFence = std::move(releaseFence);
+    if (hdrActive())
+        m_hdrFailures = 0;
     ++m_commits;
     if (!modeset)
         ++m_flipCommits;
@@ -1396,7 +1627,7 @@ bool DrmOutput::setCursorImage(const render::CursorImage &image)
 {
     if (m_blanked || !m_enabled)
         return true;
-    if (!m_cursor)
+    if (!m_cursor || hdrActive())
         return false;
     return m_cursor->setImage(image.pixels, image.size, image.stride, image.hotspot);
 }

@@ -5,6 +5,7 @@
 #pragma once
 
 #include "render/egl_context.h"
+#include "render/color_description.h"
 #include "render/texture.h"
 #include <optional>
 #include <utility>
@@ -55,6 +56,13 @@ public:
     base::RectF contentPixels;
     bool inverted = false; // Offscreen GL render targets have a bottom-left origin.
     bool mipmapped = false;
+    // Set only for renderer-owned, absolute BT.2020 linear render textures.
+    std::optional<OutputColorMode> workingColor;
+    float workingWhite = 1.0f;
+    float workingPeak = 100.0f; // Destination of any source-referred tone mapping.
+    // Generic EGL YUV imports do not have a client-selected matrix/range.
+    bool namedColorRgb = true;
+    bool warnedUnsupportedColor = false;
 
     uint32_t name() const { return m_name; }
 
@@ -96,7 +104,7 @@ public:
 
 private:
     void uploadPixels(const base::Size &size, const base::Rect &rect, const uint8_t *pixels, int stride,
-                      bool create);
+                      PixelFormat format, bool create);
     bool unpacksRows();
     std::shared_ptr<EglContext> m_context;
     std::vector<uint8_t> m_uploadScratch;

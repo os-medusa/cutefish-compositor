@@ -45,12 +45,25 @@ public:
 
     // `format` is the DRM fourcc of the GBM surfaces; the EGL config is matched
     // through EGL_NATIVE_VISUAL_ID.
-    static std::unique_ptr<EglRenderer> create(gbm_device *device, uint32_t format);
+    static std::unique_ptr<EglRenderer> create(gbm_device *device, uint32_t format,
+                                               bool alternateFormats = false);
 
-    std::unique_ptr<EglRenderTarget> createTarget(gbm_surface *surface, const base::Size &size);
+    std::unique_ptr<EglRenderTarget> createTarget(gbm_surface *surface, const base::Size &size,
+                                                  uint32_t format = 0);
+    bool supportsTenBitTargetFormat(uint32_t format) const
+    {
+        return EglRenderTarget::configHasTenBitColor(eglDisplay(), m_context->windowConfig(format));
+    }
 
     // Must be called before an output destroys its target.
     void releaseTarget(EglRenderTarget *target);
+
+    // Probes and creates the real compositor programs and FP16 working target.
+    bool supportsManagedColor();
+    bool supportsManagedSdrCapture() override { return supportsManagedColor(); }
+    // Also verifies the specific target is backed by a >=10-bit RGB buffer.
+    bool supportsHdrOutput(EglRenderTarget *target);
+    bool canReuseTexture(const Texture *texture) const override;
 
     void setOutputContext(OutputRenderContext context) override;
     bool beginFrame(RenderTarget *target) override;
@@ -110,6 +123,11 @@ public:
                        const base::Region &damage) override;
     using Renderer::createTexture;
 
+    // Between presented frames: an internal, unrotated, sRGB transition image.
+    // Never bind the output window, sample its pixels, swap, or signal presentation.
+    std::unique_ptr<Texture> captureTransitionTexture(EglRenderTarget *output,
+                                                      OutputRenderContext context,
+                                                      const std::function<void()> &paint);
     ui::Bitmap captureFrame(const std::function<void()> &paint) override;
     ui::Bitmap captureImage(const OutputRenderContext &context, const base::Size &size,
                         const std::function<void()> &paint) override;
@@ -160,6 +178,10 @@ private:
     bool initPrograms(const char *fragmentOverride = nullptr,
                       const char *externalOverride = nullptr,
                       const char *backdropOverride = nullptr);
+    bool initializeManagedColor();
+    bool ensureWorkingFramebuffer(const base::Size &size);
+    void releaseWorkingFramebuffer();
+    void trimWorkingBuffers();
     bool makeCurrent(EglRenderTarget *target);
     bool makeContextCurrent();
     void applyRepaint(const base::Rect &repaint);
@@ -201,6 +223,11 @@ private:
         GLint alpha = -1;
         GLint swizzle = -1;
         GLint hasAlpha = -1;
+        GLint description = -1;
+        GLint size = -1;
+        GLint white = -1;
+        GLint destinationPeak = -1;
+        GLint encodeSdr = -1;
         float lastAlpha = -1;
         float lastSwizzle = -1;
         float lastHasAlpha = -1;
@@ -215,7 +242,14 @@ private:
         GLint flags = -1;
         GLint blend = -1;
         GLint alpha = -1;
+        GLint fromDescription = -1;
+        GLint toDescription = -1;
+        GLint sizes = -1;
+        GLint white = -1;
+        GLint destinationPeak = -1;
+        GLint encodeSdr = -1;
     };
+    void resolveCrossFadeUniforms(CrossFadeUniforms &uniforms, const GlProgram &program);
     void resolveTextureUniforms(TextureUniforms &uniforms, const GlProgram &program);
     void drawTextureMappedF(Texture *texture, const base::RectF &target, float alpha,
                             const base::AffineTransform &mapping, const base::AffineTransform &geometry = base::AffineTransform());
@@ -257,6 +291,28 @@ private:
     GlProgram m_textureProgram;
     GlProgram m_crossFadeProgram;
     GlProgram m_externalProgram;
+    GlProgram m_managedTextureProgram;
+    GlProgram m_managedCrossFadeProgram;
+    GlProgram m_managedExternalProgram;
+    GlProgram m_colorResolveProgram;
+    TextureUniforms m_managedTextureUniforms;
+    TextureUniforms m_managedExternalUniforms;
+    CrossFadeUniforms m_managedCrossFadeUniforms;
+    std::optional<bool> m_managedSupported;
+    base::Size m_workingSize;
+    unsigned int m_workingTexture = 0;
+    unsigned int m_workingFramebuffer = 0;
+    bool m_managedFrame = false;
+    bool m_frameFailed = false;
+    // Scratch only, never per-output content history. Bound the number and
+    // size of cached buffers for sessions with several dissimilar outputs.
+    struct WorkingFrame {
+        base::Size size;
+        unsigned int texture = 0;
+        unsigned int framebuffer = 0;
+    };
+    std::vector<WorkingFrame> m_spareWorkingFrames; // MRU first
+    ColorTransform m_managedTint;
     // Reused by drawTextureGrid() from frame to frame.
     std::vector<float> m_gridVertices;
     std::vector<float> m_gridTexCoords;

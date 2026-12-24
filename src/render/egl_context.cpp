@@ -67,6 +67,37 @@ std::string eglString(EGLDisplay display, EGLint name)
     return value ? value : "";
 }
 
+EGLConfig selectConfig(EGLDisplay display, uint32_t format, int alphaSize)
+{
+    const EGLint attributes[] = {EGL_SURFACE_TYPE,
+                                 alphaSize < 0 ? EGL_WINDOW_BIT : EGL_PBUFFER_BIT,
+                                 EGL_RENDERABLE_TYPE,
+                                 EGL_OPENGL_ES2_BIT,
+                                 EGL_RED_SIZE,
+                                 8,
+                                 EGL_GREEN_SIZE,
+                                 8,
+                                 EGL_BLUE_SIZE,
+                                 8,
+                                 EGL_ALPHA_SIZE,
+                                 std::max(0, alphaSize),
+                                 EGL_NONE};
+    EGLint count = 0;
+    if (!eglChooseConfig(display, attributes, nullptr, 0, &count) || !count)
+        return nullptr;
+    std::vector<EGLConfig> configs(count);
+    if (!eglChooseConfig(display, attributes, configs.data(), count, &count))
+        return nullptr;
+    for (int i = 0; i < count; ++i) {
+        EGLint value = 0;
+        if (eglGetConfigAttrib(display, configs[i],
+                               alphaSize < 0 ? EGL_NATIVE_VISUAL_ID : EGL_ALPHA_SIZE, &value)
+            && (alphaSize < 0 ? uint32_t(value) == format : value == alphaSize))
+            return configs[i];
+    }
+    return nullptr;
+}
+
 std::string glString(GLenum name)
 {
     const auto *value = glGetString(name);
@@ -88,14 +119,16 @@ bool hasExtension(std::string_view list, std::string_view extension)
     return false;
 }
 
-std::shared_ptr<EglContext> EglContext::create(gbm_device *device, uint32_t format)
+std::shared_ptr<EglContext> EglContext::create(gbm_device *device, uint32_t format,
+                                               bool alternateFormats)
 {
     auto getDisplay = reinterpret_cast<PFNEGLGETPLATFORMDISPLAYEXTPROC>(
             eglGetProcAddress("eglGetPlatformDisplayEXT"));
     if (!getDisplay)
         return nullptr;
     auto context = std::shared_ptr<EglContext>(new EglContext);
-    if (!context->initialize(getDisplay(EGL_PLATFORM_GBM_KHR, device, nullptr), format, -1))
+    if (!context->initialize(getDisplay(EGL_PLATFORM_GBM_KHR, device, nullptr), format, -1,
+                             alternateFormats))
         return nullptr;
     return context;
 }
@@ -111,7 +144,8 @@ std::shared_ptr<EglContext> EglContext::createSurfaceless(int alphaSize)
     return context;
 }
 
-bool EglContext::initialize(EGLDisplay display, uint32_t format, int alphaSize)
+bool EglContext::initialize(EGLDisplay display, uint32_t format, int alphaSize,
+                            bool alternateFormats)
 {
     m_displayOwner = EglDisplay::acquire(display);
     if (!m_displayOwner)
@@ -119,41 +153,36 @@ bool EglContext::initialize(EGLDisplay display, uint32_t format, int alphaSize)
     m_display = display;
     if (!eglBindAPI(EGL_OPENGL_ES_API))
         return false;
-    const EGLint attributes[] = {EGL_SURFACE_TYPE,
-                                 alphaSize < 0 ? EGL_WINDOW_BIT : EGL_PBUFFER_BIT,
-                                 EGL_RENDERABLE_TYPE,
-                                 EGL_OPENGL_ES2_BIT,
-                                 EGL_RED_SIZE,
-                                 8,
-                                 EGL_GREEN_SIZE,
-                                 8,
-                                 EGL_BLUE_SIZE,
-                                 8,
-                                 EGL_ALPHA_SIZE,
-                                 std::max(0, alphaSize),
-                                 EGL_NONE};
-    EGLint count = 0;
-    if (!eglChooseConfig(m_display, attributes, nullptr, 0, &count) || !count)
-        return false;
-    std::vector<EGLConfig> configs(count);
-    if (!eglChooseConfig(m_display, attributes, configs.data(), count, &count))
-        return false;
-    for (int i = 0; i < count; ++i) {
-        EGLint value = 0;
-        if (eglGetConfigAttrib(m_display, configs[i],
-                               alphaSize < 0 ? EGL_NATIVE_VISUAL_ID : EGL_ALPHA_SIZE, &value)
-            && (alphaSize < 0 ? uint32_t(value) == format : value == alphaSize)) {
-            m_config = configs[i];
-            break;
-        }
-    }
+    m_config = selectConfig(m_display, format, alphaSize);
     if (!m_config)
         return false;
+    m_windowFormat = format;
+    m_extensions = eglString(m_display, EGL_EXTENSIONS);
     const EGLint contextAttributes[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
-    m_context = eglCreateContext(m_display, m_config, EGL_NO_CONTEXT, contextAttributes);
+    if (alternateFormats && format && supports("EGL_KHR_surfaceless_context")
+        && (supports("EGL_KHR_no_config_context") || supports("EGL_MESA_configless_context"))) {
+        // Managed HDR needs GLES3; do not rely on drivers upgrading an ES2
+        // request to their latest supported context. Ordinary SDR keeps ES2.
+        for (const EGLint clientVersion : {3, 2}) {
+            const EGLint alternateAttributes[] = {EGL_CONTEXT_CLIENT_VERSION, clientVersion,
+                                                   EGL_NONE};
+            m_context = eglCreateContext(m_display, EGL_NO_CONFIG_KHR, EGL_NO_CONTEXT,
+                                         alternateAttributes);
+            if (m_context == EGL_NO_CONTEXT)
+                continue;
+            const ScopedEglCurrent current(*this);
+            if (current.valid()) {
+                m_configless = true;
+                break;
+            }
+            eglDestroyContext(m_display, m_context);
+            m_context = EGL_NO_CONTEXT;
+        }
+    }
+    if (m_context == EGL_NO_CONTEXT)
+        m_context = eglCreateContext(m_display, m_config, EGL_NO_CONTEXT, contextAttributes);
     if (m_context == EGL_NO_CONTEXT)
         return false;
-    m_extensions = eglString(m_display, EGL_EXTENSIONS);
     m_eglVendor = eglString(m_display, EGL_VENDOR);
     m_eglVersion = eglString(m_display, EGL_VERSION);
     CF_INFO(cfRender).printf("EGL vendor: %s", m_eglVendor.c_str());
@@ -197,6 +226,17 @@ bool EglContext::makeCurrent(EGLSurface surface)
 bool EglContext::isCurrent() const
 {
     return m_context != EGL_NO_CONTEXT && eglGetCurrentContext() == m_context;
+}
+
+EGLConfig EglContext::windowConfig(uint32_t format) const
+{
+    if (!format || format == m_windowFormat)
+        return m_config;
+    if (!m_configless || !m_windowFormat)
+        return nullptr;
+    if (const auto existing = m_windowConfigs.find(format); existing != m_windowConfigs.end())
+        return existing->second;
+    return m_windowConfigs.emplace(format, selectConfig(m_display, format, -1)).first->second;
 }
 
 bool EglContext::supports(const char *extension) const

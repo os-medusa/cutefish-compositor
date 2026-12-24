@@ -130,6 +130,18 @@ struct Placement {
     auto tie() { return std::tie(displayId, parentId, edge, offset); }
 };
 
+// Kept separate from PhysicalDisplay so GetState retains its original signature.
+struct HdrState {
+    std::string id;
+    bool supported = false;
+    bool requested = false;
+    bool active = false;
+    std::string status;
+    std::string detail;
+
+    auto tie() { return std::tie(id, supported, requested, active, status, detail); }
+};
+
 using MirrorGroups = std::vector<std::vector<std::string>>;
 
 DisplayConfiguration fromWire(const std::string& instanceId, uint64_t topologyGeneration,
@@ -179,5 +191,6 @@ template<> struct Type<display::ipc::PhysicalDisplay> : TiedDisplayType<display:
 template<> struct Type<display::ipc::LogicalDisplay> : TiedDisplayType<display::ipc::LogicalDisplay> {};
 template<> struct Type<display::ipc::DisplayRequest> : TiedDisplayType<display::ipc::DisplayRequest> {};
 template<> struct Type<display::ipc::Placement> : TiedDisplayType<display::ipc::Placement> {};
+template<> struct Type<display::ipc::HdrState> : TiedDisplayType<display::ipc::HdrState> {};
 
 } // namespace cutefish::base::dbus

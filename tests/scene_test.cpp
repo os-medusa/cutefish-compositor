@@ -4,6 +4,7 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
 #include <string>
 #include <vector>
 
@@ -43,6 +44,65 @@ NamedNode* addNamed(Node* parent, const std::string& name, std::vector<std::stri
 }
 
 } // namespace
+
+TEST(SceneColor, DetectsColorManagedContentPerViewport)
+{
+    Scene scene;
+    scene.setSize(base::Size(200, 100));
+    auto *node = static_cast<SurfaceNode *>(
+            scene.root()->addChild(std::make_unique<SurfaceNode>("PQ")));
+    node->setGeometry(base::Rect(100, 0, 100, 100));
+    EXPECT_FALSE(scene.hasColorManagedContent());
+
+    node->setColorDescription({render::ColorPrimaries::Bt2020, render::ColorTransfer::Pq});
+    EXPECT_TRUE(scene.hasColorManagedContent());
+    EXPECT_TRUE(scene.hasColorManagedContent(base::Rect(100, 0, 100, 100)));
+    EXPECT_FALSE(scene.hasColorManagedContent(base::Rect(0, 0, 100, 100)));
+
+    node->setVisible(false); // A capture or animation can still reveal it.
+    EXPECT_TRUE(scene.hasColorManagedContent());
+    node->setColorDescription({});
+    EXPECT_FALSE(scene.hasColorManagedContent());
+}
+
+TEST(SceneColor, AColorTagDoesNotLeakAcrossDrawsOfASharedTexture)
+{
+    class TestRenderer : public RecordingRenderer
+    {
+    public:
+        void drawTextureMapped(render::Texture *texture, const base::Rect &target, float alpha,
+                               const base::AffineTransform &mapping) override
+        {
+            descriptions.push_back(sourceColorDescription());
+            RecordingRenderer::drawTextureMapped(texture, target, alpha, mapping);
+        }
+
+        std::vector<render::ColorDescription> descriptions;
+    } renderer;
+
+    std::array<uint8_t, 4> pixel {0xff, 0xff, 0xff, 0xff};
+    std::shared_ptr<render::Texture> shared =
+            renderer.createTexture(base::Size(1, 1), pixel.data(), 4, render::PixelFormat::Rgba8888);
+    ASSERT_TRUE(shared);
+
+    SurfaceNode hdr;
+    SurfaceNode sdr;
+    const render::ColorDescription pq {render::ColorPrimaries::Bt2020, render::ColorTransfer::Pq};
+    const render::ColorDescription prior {render::ColorPrimaries::Srgb, render::ColorTransfer::Linear};
+    hdr.setGeometry(base::Rect(0, 0, 1, 1));
+    sdr.setGeometry(base::Rect(0, 0, 1, 1));
+    hdr.setColorDescription(pq);
+    hdr.setTexture(shared);
+    sdr.setTexture(shared);
+    renderer.setSourceColorDescription(prior);
+
+    hdr.render(renderer);
+    sdr.render(renderer);
+    ASSERT_EQ(renderer.descriptions.size(), 2u);
+    EXPECT_EQ(renderer.descriptions[0], pq);
+    EXPECT_EQ(renderer.descriptions[1], render::ColorDescription{});
+    EXPECT_EQ(renderer.sourceColorDescription(), prior);
+}
 
 TEST(SceneNode, TracksParentAndChildren)
 {
@@ -379,4 +439,40 @@ TEST(SceneContentGlass, SpansItsVisibleLenses)
     item.opacity = 0;
     node.setContentGlass({item});
     EXPECT_FALSE(node.readsContentGlass());
+}
+
+TEST(SceneColor, AnimatedSubtreeKeepsOnlyCoveredDestinationsManaged)
+{
+    class MappedNode : public Node {
+    public:
+        using Node::Node;
+        bool paintsSubtree() const override { return true; }
+        base::Rect absolutePaintBounds() const override { return {0, 0, 190, 90}; }
+    };
+    Scene scene;
+    scene.setSize({300,100});
+    auto *group = scene.root()->addChild(std::make_unique<MappedNode>("animation"));
+    auto *surface = static_cast<SurfaceNode *>(group->addChild(std::make_unique<SurfaceNode>("PQ")));
+    surface->setGeometry({135, 0, 50, 50});
+    surface->setColorDescription({render::ColorPrimaries::Bt2020, render::ColorTransfer::Pq});
+    EXPECT_TRUE(scene.hasColorManagedContent({0,0,100,100}));
+    EXPECT_TRUE(scene.hasColorManagedContent({100,0,100,100}));
+    EXPECT_FALSE(scene.hasColorManagedContent({200,0,100,100}));
+}
+
+TEST(SceneColor, ReparentedTaggedSurfaceMovesBetweenRootsWithoutStaleCounts)
+{
+    Scene first, second;
+    auto group = std::make_unique<Node>("group");
+    auto surface = std::make_unique<SurfaceNode>("tagged");
+    auto *content = surface.get();
+    content->setColorDescription({render::ColorPrimaries::Bt2020, render::ColorTransfer::Pq});
+    group->addChild(std::move(surface));
+    auto *child = first.root()->addChild(std::move(group));
+    EXPECT_TRUE(first.hasColorManagedContent());
+    second.root()->addChild(first.root()->removeChild(child));
+    EXPECT_FALSE(first.hasColorManagedContent());
+    EXPECT_TRUE(second.hasColorManagedContent());
+    content->setColorDescription({});
+    EXPECT_FALSE(second.hasColorManagedContent());
 }

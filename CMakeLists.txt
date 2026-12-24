@@ -79,6 +79,15 @@ cutefish_wayland_protocol(keyboard-shortcuts-inhibit-unstable-v1
 
 cutefish_wayland_protocol(presentation-time
     ${WAYLAND_PROTOCOLS_DATADIR}/stable/presentation-time/presentation-time.xml)
+# color-management-v1 was introduced in wayland-protocols 1.41. Older
+# installations still build normally, without the experimental color global.
+set(CUTEFISH_COLOR_MANAGEMENT_XML
+    ${WAYLAND_PROTOCOLS_DATADIR}/staging/color-management/color-management-v1.xml)
+option(CUTEFISH_ENABLE_COLOR_MANAGEMENT "Build optional Wayland color-management support" ON)
+if(CUTEFISH_ENABLE_COLOR_MANAGEMENT AND EXISTS "${CUTEFISH_COLOR_MANAGEMENT_XML}")
+    set(CUTEFISH_HAVE_COLOR_MANAGEMENT ON)
+    cutefish_wayland_protocol(color-management-v1 ${CUTEFISH_COLOR_MANAGEMENT_XML})
+endif()
 cutefish_wayland_protocol(fractional-scale-v1
     ${WAYLAND_PROTOCOLS_DATADIR}/staging/fractional-scale/fractional-scale-v1.xml)
 cutefish_wayland_protocol(xdg-output-unstable-v1
@@ -170,6 +179,7 @@ add_library(cutefish-protocols STATIC
     ${gtk-shell_SOURCES}
     ${primary-selection-unstable-v1_SOURCES}
     ${presentation-time_SOURCES}
+    ${color-management-v1_SOURCES}
     ${viewporter_SOURCES}
     ${fractional-scale-v1_SOURCES}
     ${xdg-output-unstable-v1_SOURCES}
@@ -186,6 +196,10 @@ add_library(cutefish-protocols STATIC
     ${linux-drm-syncobj-v1_SOURCES} ${cutefish-shell-v1_SOURCES}
     ${cutefish-computer-control-v1_SOURCES})
 target_include_directories(cutefish-protocols PUBLIC ${CUTEFISH_PROTOCOL_DIR})
+if(CUTEFISH_HAVE_COLOR_MANAGEMENT)
+    set_source_files_properties(src/wayland/protocols/color_management.cpp
+        PROPERTIES COMPILE_DEFINITIONS CUTEFISH_HAVE_COLOR_MANAGEMENT)
+endif()
 target_link_libraries(cutefish-protocols PUBLIC PkgConfig::WaylandServer)
 set_target_properties(cutefish-protocols PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
@@ -354,6 +368,8 @@ add_library(cutefish-compositor-core STATIC
     src/wayland/protocols/wl_output.h
     src/wayland/protocols/wp_viewporter.cpp
     src/wayland/protocols/wp_viewporter.h
+    src/wayland/protocols/color_management.cpp
+    src/wayland/protocols/color_management.h
     src/compositor/surface.cpp
     src/compositor/surface.h
     src/compositor/menu_model.h
@@ -753,6 +769,7 @@ set(CUTEFISH_SHADER_NAMES
     texture_vertex_shader texture_fragment_shader crossfade_fragment_shader
     blur_fragment_shader blur_mask_fragment_shader glass_fragment_shader
     external_fragment_shader external_extension
+    hdr_color hdr_resolve_fragment_shader
     rounded_clip clipped_precision clipped_main)
 set(CUTEFISH_SHADER_FILES)
 foreach(name IN LISTS CUTEFISH_SHADER_NAMES)
@@ -850,7 +867,7 @@ add_library(cutefish-backend STATIC
 )
 target_link_libraries(cutefish-backend
     PUBLIC cutefish-core cutefish-render cutefish-input cutefish-mouse-settings PkgConfig::Libdrm
-    PRIVATE PkgConfig::Libseat PkgConfig::Gbm PkgConfig::Libinput PkgConfig::Libudev
+    PRIVATE cutefish-display PkgConfig::Libseat PkgConfig::Gbm PkgConfig::Libinput PkgConfig::Libudev
 )
 set_target_properties(cutefish-backend PROPERTIES POSITION_INDEPENDENT_CODE ON)
 

@@ -47,6 +47,13 @@ public:
 
     bool busy() const { return m_operationActive; }
 
+    bool canChangeOutputColorMode() const
+    {
+        return !m_operationActive && !m_preview && !m_topologyPending
+                && !m_manager->isPublishing();
+    }
+
+    std::optional<DisplayConfiguration> currentRequest() const;
     std::string previewToken() const;
 
     int64_t previewDeadlineMs() const { return m_preview ? m_preview->deadlineMs : 0; }

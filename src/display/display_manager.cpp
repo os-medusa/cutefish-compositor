@@ -102,6 +102,21 @@ bool DisplayManager::installHardware(HardwareSnapshot snapshot, DisplayError *er
     return true;
 }
 
+void DisplayManager::recordHdrPreference(const DisplayId &id, bool enabled)
+{
+    if (!m_applied)
+        return;
+    for (auto &display : m_applied->physicalDisplays) {
+        if (display.sessionId != id || display.color.hdr == enabled)
+            continue;
+        base::AutoReset<bool> publishing(m_publishing, true);
+        display.color.hdr = enabled;
+        ++m_applied->revision;
+        displaysChanged(m_applied->topologyGeneration, m_applied->revision);
+        return;
+    }
+}
+
 bool DisplayManager::installApplied(AppliedConfiguration configuration, DisplayError *error)
 {
     if (m_publishing) {

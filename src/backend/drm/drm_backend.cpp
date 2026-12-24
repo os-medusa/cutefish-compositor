@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <cerrno>
+#include <cstdlib>
 #include <cstring>
 #include <drm_fourcc.h>
 #include <filesystem>
@@ -41,6 +42,13 @@ namespace cutefish::backend {
 namespace {
 
 constexpr uint32_t kScanoutFormat = DRM_FORMAT_XRGB8888;
+
+bool allowManagedColor()
+{
+    // This only permits probing. A connector is never switched to HDR by this flag.
+    const char *value = std::getenv("CUTEFISH_EXPERIMENTAL_HDR");
+    return !value || std::string_view(value) == "1";
+}
 
 std::string readDriverName(int fd)
 {
@@ -467,8 +475,20 @@ bool DrmBackend::createOutputs()
                 config.physicalSizeMm = base::Size(int(connector.connector->mmWidth),
                                                    int(connector.connector->mmHeight));
                 config.subpixel = connector.connector->subpixel;
+                config.allowHdr = !m_renderBackend && allowManagedColor();
                 config.connectorProperties = DrmPropertyMap::fromObject(
                         m_fd, connector.connector->connector_id, DRM_MODE_OBJECT_CONNECTOR);
+                // Probing happens before the old routes retire. The value read
+                // from a live HDR route is its temporary cap, not its SDR cap.
+                if (const auto previous = existing.find(config.connectorId);
+                    previous != existing.end()) {
+                    const auto savedBpc = previous->second->hdrOriginalMaxBpc();
+                    auto bpc = config.connectorProperties.find("max bpc");
+                    if (savedBpc && bpc) {
+                        bpc->value = *savedBpc;
+                        config.connectorProperties.insert("max bpc", std::move(*bpc));
+                    }
+                }
                 const auto edidBlob = config.connectorProperties.value("EDID");
                 if (edidBlob) {
                     if (auto *blob = drmModeGetPropertyBlob(m_fd, edidBlob)) {
@@ -605,17 +625,31 @@ bool DrmBackend::reprobe()
     return true;
 }
 
-bool DrmBackend::initRenderer()
+bool DrmBackend::initRenderer(bool allowManaged)
 {
-    if (!m_renderBackend)
-        m_renderer = render::EglRenderer::create(m_gbm, m_format);
-    if (!renderer())
-        return false;
-    for (const auto &output : m_outputs) {
-        if (!output->init(renderer()))
+    const bool alternateFormats = !m_renderBackend && allowManaged && allowManagedColor();
+    const auto initialize = [&](bool alternates) {
+        if (!m_renderBackend)
+            m_renderer = render::EglRenderer::create(m_gbm, m_format, alternates);
+        if (!renderer())
             return false;
-    }
-    return true;
+        return std::all_of(m_outputs.begin(), m_outputs.end(), [&](const auto &output) {
+            return output->init(renderer());
+        });
+    };
+    if (initialize(alternateFormats))
+        return true;
+    if (!alternateFormats)
+        return false;
+
+    // A successful surfaceless/configless context probe does not prove that
+    // this driver can bind all our ordinary SDR window surfaces. No modeset
+    // has run yet. Destroy partial targets before their renderer, then retry
+    // exactly the baseline SDR path rather than preventing the session starting.
+    CF_WARNING(cfDrm) << "Managed renderer initialization failed; retrying the native SDR context";
+    m_outputs.clear();
+    m_renderer.reset();
+    return createOutputs() && initialize(false);
 }
 
 bool DrmBackend::tryNextConfigurationResources()

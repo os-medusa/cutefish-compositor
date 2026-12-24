@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <gtest/gtest.h>
+#include "base/json.h"
 
 #include <chrono>
 #include <cmath>
@@ -68,6 +69,29 @@ protected:
 
     std::unique_ptr<dbus::Connection> client =
             dbus::Connection::open(dbus::Connection::Bus::Session, core::mainLoop());
+};
+
+struct HdrService {
+    const display::DisplayId id {"external"};
+    display::DisplayManager manager;
+    test::FakeNativeDisplayDelegate delegate;
+    display::DisplayConfigurationController controller {&manager, &delegate};
+    display::ipc::DisplayConfigService service {&manager, &controller,
+                                                dbus::Connection::session(core::mainLoop()),
+                                                [] { return true; }};
+
+    bool installDisplay()
+    {
+        display::DisplaySnapshot output;
+        output.sessionId = id;
+        output.persistentKey = "edid-external";
+        output.portKey = "port-external";
+        output.connectorName = "DP-1";
+        output.devicePath = "/dev/dri/card0";
+        output.physicalSizeMm = {600, 340};
+        output.modes = {{{1920, 1080}, 60000, 148500, 2200, 1125, 0, "mode", true}};
+        return manager.installHardware({"instance", "seat0", 1, {output}});
+    }
 };
 
 } // namespace
@@ -150,4 +174,83 @@ TEST_F(DisplayConfigServiceTest, IntrospectionNamesTheArguments)
           R"x(type="d" name="strength" direction="in")x",
           R"x(type="as" name="affectedDisplayIds")x", R"x(type="t" name="deadlineMs")x"})
         EXPECT_NE(xml.find(argument), std::string::npos) << argument;
+}
+
+TEST_F(DisplayConfigServiceTest, HdrStateDoesNotClaimARequestIsActive)
+{
+    HdrService hdr;
+    ASSERT_TRUE(hdr.installDisplay());
+    display::HdrOutputState state {true, false, false, display::HdrStatus::Off, ""};
+    int writes = 0;
+    hdr.service.setHdrHandlers(
+            [&](const auto &) { return state; },
+            [&](const auto &, bool enabled) {
+                ++writes;
+                state.requested = enabled;
+                state.status = enabled ? display::HdrStatus::Requested : display::HdrStatus::Off;
+                state.detail = enabled ? "Waiting for verified output" : "";
+                return display::HdrRequestResult {true, state};
+            });
+    ASSERT_TRUE(hdr.service.registerService(kService));
+
+    auto reply = call("SetHdrEnabled", hdr.id.value(), true);
+    EXPECT_EQ(reply.message().signature(), "b(sbbbss)");
+    bool accepted = false;
+    display::ipc::HdrState row;
+    ASSERT_TRUE(reply.read(accepted, row)) << reply.error().name;
+    EXPECT_TRUE(accepted);
+    EXPECT_EQ(row.id, hdr.id.value());
+    EXPECT_TRUE(row.supported);
+    EXPECT_TRUE(row.requested);
+    EXPECT_FALSE(row.active);
+    EXPECT_EQ(row.status, "requested");
+
+    std::vector<display::ipc::HdrState> rows;
+    reply = call("GetHdrState");
+    EXPECT_EQ(reply.message().signature(), "a(sbbbss)");
+    ASSERT_TRUE(reply.read(rows)) << reply.error().name;
+    ASSERT_EQ(rows.size(), 1u);
+    EXPECT_EQ(rows.front().status, row.status);
+    EXPECT_EQ(rows.front().detail, "Waiting for verified output");
+
+    hdr.controller.setTopologyPending(true);
+    ASSERT_TRUE(call("SetHdrEnabled", hdr.id.value(), false).read(accepted, row));
+    EXPECT_FALSE(accepted);
+    EXPECT_EQ(writes, 1);
+    hdr.controller.setTopologyPending(false);
+
+    ASSERT_TRUE(call("SetHdrEnabled", hdr.id.value(), false).read(accepted, row));
+    EXPECT_TRUE(accepted);
+    EXPECT_FALSE(row.requested);
+    EXPECT_FALSE(row.active);
+    EXPECT_EQ(row.status, "off");
+    EXPECT_EQ(writes, 2);
+
+    EXPECT_TRUE(call("SetHdrEnabled", std::string(), true).isError());
+    EXPECT_TRUE(call("SetHdrEnabled", std::string("not-a-display"), true).isError());
+    EXPECT_EQ(writes, 2);
+}
+
+TEST_F(DisplayConfigServiceTest, ColorDiagnosticsNeverInventPhysicalLinkDepth)
+{
+    HdrService hdr;
+    ASSERT_TRUE(hdr.installDisplay());
+    display::HdrOutputState state {true, true, false, display::HdrStatus::Requested, "waiting"};
+    state.peakLuminance = 1000; // Renderer target, not a measurement of the display.
+    hdr.service.setHdrHandlers([&](const auto &) { return state; }, {});
+    ASSERT_TRUE(hdr.service.registerService(kService));
+    const auto doc = base::json::Value::parse(call("GetOutputColorState").value<std::string>().value_or(""));
+    ASSERT_TRUE(doc);
+    ASSERT_EQ((*doc)["outputs"].size(), 1u);
+    const auto row = (*doc)["outputs"].toArray().front();
+    EXPECT_TRUE(row["requested"].toBool());
+    EXPECT_FALSE(row["active"].toBool());
+    EXPECT_TRUE(row["linkBitsPerChannel"].isNull());
+    EXPECT_TRUE(row["scanoutBitsPerChannel"].isNull());
+    EXPECT_TRUE(row["effectiveReferenceWhite"].isNull());
+    EXPECT_EQ(row["targetPeakLuminance"].toInt(), 1000);
+    EXPECT_TRUE(call("PreviewOutputColor", std::string("stale"), uint64_t(1), uint64_t(0),
+                     hdr.id.value(), true, int32_t(203)).isError());
+    EXPECT_TRUE(call("PreviewOutputColor", std::string("instance"), uint64_t(1), uint64_t(0),
+                     hdr.id.value(), true, int32_t(401)).isError());
 }

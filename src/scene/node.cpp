@@ -27,12 +27,28 @@ uint64_t Node::nextDamageId()
     return ++next;
 }
 
+void Node::adjustColorTags(std::ptrdiff_t delta)
+{
+    if (delta)
+        for (auto *node = this; node; node = node->m_parent)
+            node->m_colorTagCount += delta;
+}
+
+void Node::setColorTagged(bool tagged)
+{
+    if (tagged != m_colorTagged) {
+        m_colorTagged = tagged;
+        adjustColorTags(tagged ? 1 : -1);
+    }
+}
+
 Node *Node::addChild(std::unique_ptr<Node> child)
 {
     if (!child)
         return nullptr;
 
     Node *raw = child.get();
+    adjustColorTags(raw->m_colorTagCount);
     raw->m_parent = this;
     m_children.push_back(std::move(child));
     m_childOrder.push_back(raw);
@@ -55,6 +71,7 @@ std::unique_ptr<Node> Node::removeChild(Node *child)
     std::unique_ptr<Node> result = std::move(*owned);
     m_children.erase(owned);
     result->notifyChanged();
+    adjustColorTags(-result->m_colorTagCount);
     result->m_parent = nullptr;
     return result;
 }
