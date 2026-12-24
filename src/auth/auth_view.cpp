@@ -1458,6 +1458,10 @@ AuthScreen::AuthScreen(ui::Window *window, AuthController *controller)
             focusPassword();
     }));
     m_subscriptions.push_back(m_controller->fingerprintChanged.connect([this] { updateFingerprint(); }));
+    // The clock's timer was set for the next minute before the machine slept,
+    // and stood still with the monotonic clock while it did: without this the
+    // time at which it went to sleep stays up for most of a minute after waking.
+    m_subscriptions.push_back(m_controller->systemWoke.connect([this] { tick(); }));
     m_subscriptions.push_back(m_controller->passwordAsked.connect([this] {
         revealPassword();
         m_password->shake();

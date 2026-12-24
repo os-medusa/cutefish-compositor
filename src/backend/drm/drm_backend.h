@@ -92,6 +92,7 @@ public:
 
     void expectAnimation();
     void setPerformanceProfile(bool performance);
+    void setSleeping(bool sleeping);
 
     base::Signal<> outputsInvalidated;
     void invalidateOutputsLater();
