@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include <algorithm>
+#include <map>
 #include <tuple>
 
 #include <gtest/gtest.h>
@@ -17,6 +18,7 @@
 #include "shell/menubar/app_menu_registrar.h"
 #include "shell/menubar/application_menu.h"
 #include "shell/menubar/battery.h"
+#include "shell/menubar/brightness.h"
 #include "shell/menubar/clock_format.h"
 #include "shell/menubar/dbus_menu.h"
 #include "shell/menubar/gtk_menu.h"
@@ -765,6 +767,75 @@ TEST(ClockFormatTest, DateAndSecondsRespectTheRegionalClock)
     EXPECT_EQ(format("en_US", false, false, true), "1:40:07\u202fPM");
     EXPECT_EQ(format("en_US", true, false, true), "13:40:07");
     EXPECT_EQ(format("zh_CN", false, true, true), format("zh_CN", false, true, false) + ":07");
+}
+
+TEST(BrightnessTest, LoadsEachDisplayAndTargetsItsConnector)
+{
+    shell::Brightness brightness(sessionBus());
+    EXPECT_TRUE(brightness.displayBrightnesses().empty());
+    test::DBusTestClient services;
+    dbus::Object object(services.connection.get(), "/org/cutefish/Services/Brightness",
+                        "org.cutefish.Services.Brightness");
+    std::vector<std::string> displays {"card0-eDP-1", "card0-HDMI-A-1"};
+    std::map<std::string, int32_t> values {{displays[0], 50}, {displays[1], 80}};
+    std::vector<std::pair<std::string, int32_t>> writes;
+    object.addProperty("brightnessEnabled", [&] { return !displays.empty(); });
+    object.addProperty("brightness", [&] { return displays.empty() ? -1 : values.at(displays.front()); });
+    object.addMethod("displays", [&] { return displays; });
+    object.addMethod("displayBrightness", [&](const std::string &id) {
+        return values.contains(id) ? values.at(id) : int32_t(-1);
+    });
+    object.addMethod("setDisplayBrightness", [&](const std::string &id, int32_t value) {
+        writes.emplace_back(id, value);
+    });
+    object.addSignal("brightnessChanged", "");
+    object.addSignal("displaysChanged", "");
+    object.addSignal("displayBrightnessChanged", "si");
+    ASSERT_TRUE(object.publish());
+    ASSERT_TRUE(services.connection->requestName("org.cutefish.Services"));
+    ASSERT_TRUE(test::runUntil([&] {
+        const auto levels = brightness.displayBrightnesses();
+        return levels.size() == 2 && levels[0].value == 50 && levels[1].value == 80;
+    }));
+    brightness.setDisplayBrightness("card0-HDMI-A-1", 62);
+    ASSERT_TRUE(test::runUntil([&] { return writes.size() == 1; }));
+    EXPECT_EQ((std::pair<std::string, int32_t>{"card0-HDMI-A-1", 62}), writes.front());
+
+    values["card0-HDMI-A-1"] = 42;
+    object.emitSignal("displayBrightnessChanged", std::string("card0-HDMI-A-1"), int32_t(42));
+    ASSERT_TRUE(test::runUntil([&] {
+        const auto levels = brightness.displayBrightnesses();
+        return levels.size() == 2 && levels[1].value == 42;
+    }));
+    displays.erase(displays.begin() + 1);
+    object.emitSignal("displaysChanged");
+    ASSERT_TRUE(test::runUntil([&] { return brightness.displayBrightnesses().size() == 1; }));
+    brightness.setDisplayBrightness("card0-HDMI-A-1", 1);
+    test::runFor(std::chrono::milliseconds(50));
+    EXPECT_EQ(1u, writes.size());
+    services.connection->releaseName("org.cutefish.Services");
+    EXPECT_TRUE(test::runUntil([&] { return brightness.displayBrightnesses().empty(); }));
+}
+
+TEST(BrightnessTest, FallsBackToLegacySingleDisplayAPI)
+{
+    shell::Brightness brightness(sessionBus());
+    test::DBusTestClient services;
+    dbus::Object object(services.connection.get(), "/org/cutefish/Services/Brightness",
+                        "org.cutefish.Services.Brightness");
+    int32_t value = 45;
+    object.addProperty("brightnessEnabled", [] { return true; });
+    object.addProperty("brightness", [&] { return value; });
+    object.addMethod("setValue", [&](int32_t requested) { value = requested; });
+    object.addSignal("brightnessChanged", "");
+    ASSERT_TRUE(object.publish());
+    ASSERT_TRUE(services.connection->requestName("org.cutefish.Services"));
+    ASSERT_TRUE(test::runUntil([&] {
+        const auto levels = brightness.displayBrightnesses();
+        return levels.size() == 1 && levels.front().connector.empty() && levels.front().value == 45;
+    }));
+    brightness.setDisplayBrightness({}, 70);
+    EXPECT_TRUE(test::runUntil([&] { return value == 70; }));
 }
 
 TEST(BatteryTest, PicksTheIconForTheLevel)

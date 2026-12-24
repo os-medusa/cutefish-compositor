@@ -199,6 +199,10 @@ msgid "Hotspot"
 msgstr "Точка доступа"
 
 #: src/shell/controlcenter/status_panels.cpp
+msgid "Display Settings"
+msgstr "Настройки экрана"
+
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Sound Settings"
 msgstr "Настройки звука"
 

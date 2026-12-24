@@ -11,6 +11,7 @@
 #include <vector>
 
 #include "base/signal.h"
+#include "shell/common/display_brightness.h"
 
 namespace cutefish::shell {
 
@@ -150,6 +151,16 @@ public:
     virtual bool brightnessEnabled() const = 0;
     virtual int brightness() const = 0;
     virtual void setBrightness(int value) = 0;
+    virtual std::vector<DisplayBrightness> displayBrightnesses() const
+    {
+        return brightnessEnabled() ? std::vector<DisplayBrightness>{{{}, brightness()}}
+                                   : std::vector<DisplayBrightness>{};
+    }
+    virtual void setDisplayBrightness(const std::string &connector, int value)
+    {
+        if (connector.empty())
+            setBrightness(value);
+    }
 
     // Volume on PipeWire's cubic scale, 1 being normal.
     virtual bool hasSink() const = 0;

@@ -62,6 +62,25 @@ public:
     bool brightnessEnabled() const override { return adjustable; }
     int brightness() const override { return brightnessValue; }
     void setBrightness(int value) override { brightnessValue = value; ++brightnessWrites; }
+    std::vector<shell::DisplayBrightness> displayBrightnesses() const override
+    {
+        return perMonitorBrightness ? monitorBrightness : ControlCenterServices::displayBrightnesses();
+    }
+    void setDisplayBrightness(const std::string &connector, int value) override
+    {
+        if (!perMonitorBrightness) {
+            ControlCenterServices::setDisplayBrightness(connector, value);
+            return;
+        }
+        for (auto &display : monitorBrightness) {
+            if (display.connector == connector) {
+                display.value = value;
+                monitorWrites.emplace_back(connector, value);
+                changed();
+                return;
+            }
+        }
+    }
     bool hasSink() const override { return sink; }
     double volume() const override { return volumeValue; }
     bool muted() const override { return mutedValue; }
@@ -95,6 +114,9 @@ public:
     int brightnessValue = 63;
     int brightnessWrites = 0;
     bool adjustable = true;
+    bool perMonitorBrightness = false;
+    std::vector<shell::DisplayBrightness> monitorBrightness;
+    std::vector<std::pair<std::string, int>> monitorWrites;
     bool sink = true;
     double volumeValue = 0.36;
     bool mutedValue = false;

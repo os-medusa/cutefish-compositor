@@ -202,6 +202,10 @@ msgid "Hotspot"
 msgstr ""
 
 #: src/shell/controlcenter/status_panels.cpp
+msgid "Display Settings"
+msgstr ""
+
+#: src/shell/controlcenter/status_panels.cpp
 msgid "Sound Settings"
 msgstr ""
 

@@ -99,7 +99,12 @@ ControlCenterView::ControlCenterView(ControlCenterServices &services)
     m_brightness->slider()->setIcon(panel::artwork("brightness", false));
     m_brightness->setIcons(panel::artwork("brightness", true), panel::artwork("brightness", true));
     m_brightness->slider()->onMoved = [this](double value) {
-        m_services.setBrightness(int(std::lround(value)));
+        m_services.setDisplayBrightness(m_brightnessConnector, int(std::lround(value)));
+    };
+    m_brightness->onDetail = [this] {
+        m_detailSource = m_brightness;
+        if (onBrightnessDetail)
+            onBrightnessDetail();
     };
 
     m_sound = addChild<TileSlider>(tr("Sound"));
@@ -177,8 +182,15 @@ void ControlCenterView::refresh()
 
     m_media->setState(m_services.media());
 
-    m_brightness->setVisible(m_services.brightnessEnabled());
-    m_brightness->slider()->setValue(m_services.brightness());
+    const auto displays = m_services.displayBrightnesses();
+    const std::string connector = displays.empty() ? std::string() : displays.front().connector;
+    if (m_brightnessConnector != connector || displays.empty())
+        m_brightness->slider()->cancelPress();
+    m_brightnessConnector = connector;
+    m_brightness->setVisible(!displays.empty());
+    m_brightness->setHasDetail(displays.size() > 1);
+    if (!displays.empty())
+        m_brightness->slider()->setValue(displays.front().value);
 
     const bool sink = m_services.hasSink();
     m_sound->setVisible(sink);

@@ -264,6 +264,80 @@ void NetworkPanel::layoutBody(double top)
     m_scroll->setGeometry({0, top + listLead(), panelWidth(), height});
 }
 
+BrightnessPanel::BrightnessPanel(ControlCenterServices &services)
+    : StatusPanelView(tr("Display"), tr("Display Settings"), "display", services)
+{
+    m_scroll = body()->addChild<ui::ScrollView>();
+    m_scroll->setScrollDirections(false, true);
+    m_list = m_scroll->setContent<PanelRowList>();
+    refresh();
+}
+
+BrightnessPanel::~BrightnessPanel() = default;
+
+TileSlider *BrightnessPanel::sliderFor(const std::string &connector) const
+{
+    for (const auto &row : m_rows) {
+        if (row.connector == connector)
+            return row.slider;
+    }
+    return nullptr;
+}
+
+void BrightnessPanel::retranslate()
+{
+    setTitles(tr("Display"), tr("Display Settings"));
+    refresh();
+}
+
+void BrightnessPanel::refresh()
+{
+    const auto displays = services().displayBrightnesses();
+    for (auto it = m_rows.begin(); it != m_rows.end();) {
+        if (std::none_of(displays.begin(), displays.end(), [&](const auto &display) {
+                return display.connector == it->connector;
+            })) {
+            it->slider->slider()->cancelPress();
+            m_list->takeChild(it->slider);
+            it = m_rows.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    for (const auto &display : displays) {
+        TileSlider *row = sliderFor(display.connector);
+        if (!row) {
+            row = m_list->addChild<TileSlider>(std::string());
+            row->slider()->setRange(1, 100, 1);
+            row->slider()->setIcon(panel::artwork("brightness", false));
+            row->slider()->onMoved = [this, connector = display.connector](double value) {
+                this->services().setDisplayBrightness(connector, int(std::lround(value)));
+            };
+            m_rows.push_back({display.connector, row});
+        }
+        row->setTitle(!display.label.empty() ? display.label
+                      : display.connector.empty() ? tr("Display") : display.connector);
+        row->slider()->setValue(display.value);
+    }
+    setBodyVisible(!m_rows.empty());
+    contentChanged();
+}
+
+double BrightnessPanel::bodyHeight() const
+{
+    return std::min(m_list->heightForWidth(panelWidth()), std::max(0.0, bodyMaximumHeight()));
+}
+
+double BrightnessPanel::bodyInkInset() const
+{
+    return kBackgroundMargin;
+}
+
+void BrightnessPanel::layoutBody(double top)
+{
+    m_scroll->setGeometry({0, top, panelWidth(), bodyHeight()});
+}
+
 VolumePanel::VolumePanel(ControlCenterServices &services)
     : StatusPanelView(tr("Sound"), tr("Sound Settings"), "sound", services)
 {
