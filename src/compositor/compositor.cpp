@@ -141,8 +141,20 @@ void Compositor::updateTextures(render::Renderer &renderer)
 {
     if (m_contentProducer)
         m_contentProducer->produceContent(renderer);
-    for (Surface *surface : m_surfaces)
+    updateSurfaceTextures(renderer);
+}
+
+void Compositor::updateSurfaceTextures(render::Renderer &renderer)
+{
+    for (Surface *surface : m_surfaces) {
+        if (surface->canDeferTextureUpload()
+            && (!m_extraVisibility
+                || !m_extraVisibility(*surface->node(), VisibilityUse::TextureUpload))) {
+            surface->deferTextureUpload();
+            continue;
+        }
         surface->updateTexture(renderer);
+    }
 }
 
 void Compositor::frameSubmitted(uint64_t generation)

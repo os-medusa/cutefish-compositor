@@ -414,6 +414,10 @@ public:
 
 private:
     friend class SubSurface;
+    friend class Compositor;
+
+    bool canDeferTextureUpload() const;
+    void deferTextureUpload();
     struct CommitRequest;
 
     void addSubSurface(Surface *child);

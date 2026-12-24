@@ -564,6 +564,163 @@ TEST_F(SurfaceTest, TheTextureIsUploadedOnlyWhenTheContentsChanged)
     EXPECT_EQ(2, m_renderer.createdTextures);
 }
 
+TEST_F(SurfaceTest, HiddenSoftwareUploadsAreCoalescedUntilReveal)
+{
+    const base::Size size(16, 16);
+    auto initial = makeBuffer(size);
+    auto intermediate = makeBuffer(size);
+    auto latest = makeBuffer(size);
+    const std::vector<uint8_t> newPixels(size.width() * size.height() * 4, 127);
+    ASSERT_TRUE(m_pool->write(latest->offset(), newPixels.data(), newPixels.size()));
+    m_surface->attach(initial, {});
+    m_surface->commit();
+    m_compositor.updateTextures(m_renderer);
+    auto *texture = dynamic_cast<testsupport::FakeTexture *>(m_surface->node()->texture());
+    ASSERT_NE(nullptr, texture);
+    ASSERT_EQ(1, texture->uploadCount);
+    ASSERT_TRUE(initial->isReleased());
+
+    m_surface->setHidden(true);
+    m_surface->attach(intermediate, {});
+    m_surface->damageBuffer({0, 0, 1, 1});
+    m_surface->commit();
+    m_compositor.updateTextures(m_renderer);
+    EXPECT_EQ(1, texture->uploadCount);
+    EXPECT_FALSE(intermediate->isReleased());
+
+    m_surface->attach(latest, {});
+    m_surface->damageBuffer({10, 10, 2, 2});
+    m_surface->commit();
+    EXPECT_TRUE(intermediate->isReleased());
+    for (int frame = 0; frame < 10; ++frame)
+        m_compositor.updateTextures(m_renderer);
+    EXPECT_EQ(1, texture->uploadCount);
+    EXPECT_FALSE(latest->isReleased());
+
+    m_surface->setHidden(false);
+    // The synchronous capture path uses the same upload pass.
+    m_compositor.updateSurfaceTextures(m_renderer);
+    ASSERT_EQ(texture, m_surface->node()->texture());
+    EXPECT_EQ(2, texture->uploadCount);
+    EXPECT_EQ(newPixels, texture->pixels());
+    EXPECT_EQ(base::Region(base::Rect(base::Point(), size)), m_renderer.lastUploadDamage);
+    EXPECT_TRUE(latest->isReleased());
+    m_compositor.updateTextures(m_renderer);
+    EXPECT_EQ(2, texture->uploadCount);
+}
+
+TEST_F(SurfaceTest, HiddenChildInheritsItsParentsVisibility)
+{
+    auto child = m_compositor.createSurface();
+    auto sub = SubSurface::create(child.get(), m_surface.get());
+    ASSERT_NE(nullptr, sub);
+    m_surface->setHidden(true);
+    auto parentBuffer = makeBuffer({16, 16});
+    auto childBuffer = makeBuffer({8, 8});
+    child->attach(childBuffer, {});
+    child->commit();
+    m_surface->attach(parentBuffer, {});
+    m_surface->commit();
+    m_compositor.updateTextures(m_renderer);
+    EXPECT_EQ(0, m_renderer.createdTextures);
+    EXPECT_FALSE(childBuffer->isReleased());
+    EXPECT_FALSE(parentBuffer->isReleased());
+
+    m_surface->setHidden(false);
+    m_compositor.updateTextures(m_renderer);
+    EXPECT_EQ(2, m_renderer.createdTextures);
+    EXPECT_TRUE(childBuffer->isReleased());
+    EXPECT_TRUE(parentBuffer->isReleased());
+}
+
+TEST_F(SurfaceTest, PreviewCanDemandHiddenTextureWithoutShowingTheWindow)
+{
+    auto buffer = makeBuffer({16, 16});
+    m_surface->setHidden(true);
+    m_surface->attach(buffer, {});
+    m_surface->commit();
+    m_compositor.updateTextures(m_renderer);
+    EXPECT_EQ(nullptr, m_surface->node()->texture());
+
+    m_compositor.setExtraVisibility([](const scene::Node &, Compositor::VisibilityUse use) {
+        return use == Compositor::VisibilityUse::TextureUpload;
+    });
+    m_compositor.updateTextures(m_renderer);
+    EXPECT_NE(nullptr, m_surface->node()->texture());
+    EXPECT_TRUE(buffer->isReleased());
+    EXPECT_FALSE(m_surface->node()->isEffectivelyVisible());
+    EXPECT_FALSE(m_surface->isShownOnAnyOutput());
+}
+
+TEST_F(SurfaceTest, HiddenNullAttachDiscardsThePreviouslyUploadedTexture)
+{
+    auto initial = makeBuffer({16, 16});
+    m_surface->attach(initial, {});
+    m_surface->commit();
+    m_compositor.updateTextures(m_renderer);
+    ASSERT_NE(nullptr, m_surface->node()->texture());
+
+    auto pending = makeBuffer({16, 16});
+    m_surface->setHidden(true);
+    m_surface->attach(pending, {});
+    m_surface->commit();
+    m_compositor.updateTextures(m_renderer);
+    EXPECT_FALSE(pending->isReleased());
+
+    m_surface->attach(nullptr, {});
+    m_surface->commit();
+    EXPECT_TRUE(pending->isReleased());
+    m_compositor.updateTextures(m_renderer);
+    EXPECT_EQ(nullptr, m_surface->node()->texture());
+}
+
+TEST_F(SurfaceTest, SharedSoftwareBufferDoesNotWaitForHiddenSurface)
+{
+    auto second = m_compositor.createSurface();
+    auto buffer = makeBuffer({16, 16});
+    m_surface->setHidden(true);
+    m_surface->attach(buffer, {});
+    m_surface->commit();
+    m_compositor.updateTextures(m_renderer);
+    ASSERT_EQ(nullptr, m_surface->node()->texture());
+
+    second->attach(buffer, {});
+    second->commit();
+    // Both copies must precede release, even if the client immediately reuses it.
+    int releases = 0;
+    buffer->setReleaseCallback([&] {
+        ++releases;
+        EXPECT_NE(nullptr, m_surface->node()->texture());
+        EXPECT_NE(nullptr, second->node()->texture());
+    });
+    m_compositor.updateTextures(m_renderer);
+    EXPECT_EQ(1, releases);
+    EXPECT_TRUE(buffer->isReleased());
+    EXPECT_EQ(2, m_renderer.createdTextures);
+    buffer->setReleaseCallback({});
+}
+
+TEST_F(SurfaceTest, DestroyedHiddenBufferSurvivesUntilReveal)
+{
+    auto buffer = makeBuffer({16, 16});
+    const std::vector<uint8_t> pixels(16 * 16 * 4, 52);
+    ASSERT_TRUE(m_pool->write(buffer->offset(), pixels.data(), pixels.size()));
+    m_surface->setHidden(true);
+    m_surface->attach(buffer, {});
+    m_surface->commit();
+    std::weak_ptr<Buffer> lifetime = buffer;
+    buffer.reset();
+    m_compositor.updateTextures(m_renderer);
+    ASSERT_FALSE(lifetime.expired());
+    EXPECT_EQ(nullptr, m_surface->node()->texture());
+    m_surface->setHidden(false);
+    m_compositor.updateTextures(m_renderer);
+    EXPECT_TRUE(lifetime.expired());
+    auto *texture = dynamic_cast<testsupport::FakeTexture *>(m_surface->node()->texture());
+    ASSERT_NE(nullptr, texture);
+    EXPECT_EQ(pixels, texture->pixels());
+}
+
 TEST_F(SurfaceTest, TheUploadedPixelsCarryTheBufferFormat)
 {
     std::shared_ptr<ShmBuffer> buffer = makeBuffer(base::Size(2, 2), render::PixelFormat::Bgrx8888);

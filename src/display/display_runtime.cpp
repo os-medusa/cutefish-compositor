@@ -686,7 +686,10 @@ DisplayRuntime::captureOutputs(const std::function<void(render::Renderer &)> &pa
         auto context = renderContext(*model, 0);
         context.hasHdrContent = experimentalHdrEnabled
                 && scene.hasColorManagedContent(context.logicalViewport);
-        auto texture = outputs[index]->renderOffscreen(std::move(context), paint);
+        auto texture = outputs[index]->renderOffscreen(std::move(context), [&](render::Renderer &renderer) {
+            compositor.updateSurfaceTextures(renderer);
+            paint(renderer);
+        });
         if (texture)
             frames[model->name] = std::move(texture);
     }
@@ -700,6 +703,7 @@ void DisplayRuntime::captureOutgoingFrames()
     screenTransition->stopAnimating();
     const auto &applied = *displayManager.applied();
     const auto paintOutgoing = [this](render::Renderer &renderer) {
+        compositor.updateSurfaceTextures(renderer);
         renderer.clear(scene.background());
         for (auto *layer : transitionLayers)
             layer->render(renderer);

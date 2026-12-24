@@ -981,7 +981,7 @@ bool CompositorShell::initWayland()
         // These effects draw windows separately from their normal scene position.
         if (m_overviewNode->isActive() || m_deskSwitchNode->isActive() || m_windowMoveNode->isActive())
             return true;
-        return use == compositor::Compositor::VisibilityUse::FrameCallbacks
+        return use != compositor::Compositor::VisibilityUse::OnScreen
                 && imageCapture->needsSurfaceFrames(node);
     });
     m_compositorSubscriptions.push_back(m_compositor.outputVisibilityChanged.connect([this] {

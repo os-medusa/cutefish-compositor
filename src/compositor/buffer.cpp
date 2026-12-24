@@ -69,6 +69,21 @@ void Buffer::onContentsConsumed(render::SyncFence fence)
     maybeRelease();
 }
 
+void Buffer::onCopyQueued()
+{
+    ++m_pendingCopies;
+}
+
+void Buffer::onCopyFinished()
+{
+    if (m_pendingCopies == 0) {
+        CF_WARNING(cfCompositor) << "Buffer copy finished without a queued copy";
+        return;
+    }
+    --m_pendingCopies;
+    maybeRelease();
+}
+
 void Buffer::addRelease(std::shared_ptr<BufferRelease> release)
 {
     if (!release)
@@ -132,7 +147,7 @@ void Buffer::addConsumedFence(render::SyncFence fence)
 
 void Buffer::maybeRelease()
 {
-    if (m_released || m_contentsInUse || m_cachedAttachCount || m_scanoutCount)
+    if (m_released || m_contentsInUse || m_cachedAttachCount || m_scanoutCount || m_pendingCopies)
         return;
     if (m_attachCount > 0 && retainsClientStorage())
         return;

@@ -89,6 +89,11 @@ public:
     // the read.
     void onContentsConsumed(render::SyncFence fence = render::SyncFence());
 
+    // Each pending software upload pins the client pixels independently of
+    // other surfaces using the same wl_buffer. Finish also on supersession.
+    void onCopyQueued();
+    void onCopyFinished();
+
     // Invalid means the buffer is ready now, which is also the implicit-sync
     // case.
     const render::SyncFence& acquireFence() const { return m_acquireFence; }
@@ -131,6 +136,7 @@ private:
     uint32_t m_scanoutCount = 0;
     uint32_t m_attachCount = 0;
     uint32_t m_cachedAttachCount = 0;
+    uint32_t m_pendingCopies = 0;
     bool m_contentsInUse = false;
     bool m_released = true;
 };

@@ -192,6 +192,35 @@ TEST_F(BufferTest, TheSameBufferOnTwoSurfaces)
     EXPECT_EQ(1, releases);
 }
 
+TEST_F(BufferTest, SharedSoftwareBufferWaitsForEveryPendingCopyOrDetach)
+{
+    auto buffer = makeBuffer();
+    int &releases = counter();
+    buffer->setReleaseCallback([&releases] { ++releases; });
+    Surface *first = makeSurface();
+    Surface *second = makeSurface();
+    first->attach(buffer, {});
+    first->commit();
+    second->attach(buffer, {});
+    second->commit();
+
+    EXPECT_TRUE(first->updateTexture(m_renderer));
+    EXPECT_EQ(0, releases);
+    EXPECT_FALSE(buffer->isReleased());
+    EXPECT_TRUE(second->updateTexture(m_renderer));
+    EXPECT_EQ(1, releases);
+
+    first->attach(buffer, {});
+    first->commit();
+    second->attach(buffer, {});
+    second->commit();
+    EXPECT_TRUE(first->updateTexture(m_renderer));
+    EXPECT_EQ(1, releases);
+    second->attach(nullptr, {});
+    second->commit();
+    EXPECT_EQ(2, releases);
+}
+
 TEST_F(BufferTest, DestroyingTheBufferLeavesTheSurfaceUsable)
 {
     std::shared_ptr<ShmBuffer> buffer = makeBuffer(base::Size(32, 24));

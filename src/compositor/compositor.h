@@ -102,7 +102,7 @@ public:
 
     bool awaitsFrame(const base::Rect &viewport) const;
 
-    enum class VisibilityUse { OnScreen, FrameCallbacks };
+    enum class VisibilityUse { OnScreen, FrameCallbacks, TextureUpload };
     // Overview/transition previews and window capture can sample windows outside
     // normal stacking. Capturing a window is not itself grounds to inhibit idle.
     using ExtraVisibility = std::function<bool(const scene::Node &, VisibilityUse)>;
@@ -127,6 +127,9 @@ public:
     ContentProducer *contentProducer() const { return m_contentProducer; }
 
     void updateTextures(render::Renderer &renderer);
+    // Synchronous snapshots can run before the next scheduled output frame.
+    // Refresh required client textures without producing new shell content.
+    void updateSurfaceTextures(render::Renderer &renderer);
 
     // Snapshot callbacks immediately before composition. Roll back on failed
     // submission or suspension; only the matching completion may finish them.

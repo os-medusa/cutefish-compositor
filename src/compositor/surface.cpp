@@ -240,6 +240,9 @@ Surface::~Surface()
             buffer->onDetach();
     }
 
+    if (m_uploadBuffer && !m_uploadBuffer->retainsClientStorage())
+        m_uploadBuffer->onCopyFinished();
+
     // Releases that never reached a buffer are signalled, or the client would
     // wait forever.
     for (auto *state : {&m_pending, &m_cached, &m_state}) {
@@ -692,14 +695,22 @@ void Surface::applyCachedState()
         // Transfer the cached attachment's reference without releasing it.
         m_state.buffer = std::move(m_cached.buffer);
         m_cached.buffer.reset();
-        m_uploadBuffer = std::move(incoming);
+        if (incoming && !incoming->retainsClientStorage())
+            incoming->onCopyQueued();
+        auto replacedUpload = std::exchange(m_uploadBuffer, std::move(incoming));
         m_textureDirty = true;
         m_movedAheadOfContent = false;
+        if (replacedUpload && !replacedUpload->retainsClientStorage()) {
+            const auto alive = m_lifetime;
+            replacedUpload->onCopyFinished();
+            if (!*alive)
+                return;
+        }
     }
     // A new attachment is required before uploading released storage again.
     if (mappingChanged || m_cached.fullDamage) {
         m_uploadAll = true;
-    } else {
+    } else if (!m_uploadAll) {
         m_uploadDamage += m_cached.bufferDamage;
         for (const base::Rect &rect : m_cached.damage)
             m_uploadDamage += surfaceRectToBuffer(rect);
@@ -1187,6 +1198,29 @@ void Surface::setPosition(const base::Point &position)
     }
 }
 
+bool Surface::canDeferTextureUpload() const
+{
+    // Only defer the expensive software upload of an actual hidden, mapped
+    // surface. Null attachments and DMA-BUFs still update their texture/scanout
+    // ownership immediately. A shared buffer must not hold a visible client
+    // hostage while a different surface remains hidden.
+    return m_textureDirty && m_uploadBuffer && !m_uploadBuffer->retainsClientStorage()
+            && m_uploadBuffer->attachCount() == 1 && !m_uploadBuffer->isReleased()
+            && m_node && m_node->parent() && isMapped() && !m_node->isEffectivelyVisible();
+}
+
+void Surface::deferTextureUpload()
+{
+    // Keep the newest attachment pinned (including if wl_buffer is destroyed)
+    // and upload it once when needed. A complete copy then is necessary even
+    // if the client changed buffer size or mapping several times while hidden.
+    // Scene damage has already been recorded on the node at commit.
+    m_uploadAll = true;
+    m_uploadDamage = {};
+    m_state.damage = {};
+    m_state.bufferDamage = {};
+}
+
 bool Surface::updateTexture(render::Renderer &renderer)
 {
     if (!m_textureDirty || !m_node)
@@ -1198,6 +1232,14 @@ bool Surface::updateTexture(render::Renderer &renderer)
 
     // Texture uploads run after protocol dispatch, which may destroy wl_buffer.
     auto uploadBuffer = std::move(m_uploadBuffer);
+    struct FinishCopy {
+        Buffer *buffer; // Owned by uploadBuffer for the lifetime of this guard.
+        ~FinishCopy()
+        {
+            if (buffer && !buffer->retainsClientStorage())
+                buffer->onCopyFinished();
+        }
+    } finishCopy {uploadBuffer.get()};
     std::shared_ptr<Buffer> buffer = uploadBuffer ? uploadBuffer : this->buffer();
     // Resource destruction is not a null attachment; the last uploaded contents
     // stay.
