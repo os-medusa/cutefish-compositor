@@ -425,6 +425,62 @@ TEST_F(ControlCenterTest, TheWifiBluetoothAndSoundTilesOpenTheirPanelsAsDetailPa
     EXPECT_EQ((std::vector<std::string> {"-m", "bluetooth"}), services->settings.back());
 }
 
+TEST_F(ControlCenterTest, BrightnessDetailsControlEachMonitorAndFollowHotplug)
+{
+    services->perMonitorBrightness = true;
+    services->monitorBrightness = {{"card0-eDP-1", 60, "Laptop"},
+                                   {"card0-DP-1", 35, "External DP"},
+                                   {"card0-HDMI-A-1", 75, "External HDMI"}};
+    center->openPanel(Panel::ControlCenter, bar.get(), item(178));
+    frame();
+    auto *view = center->controlCenterView();
+    ASSERT_TRUE(view->brightnessSlider()->hasDetail());
+    EXPECT_NEAR(view->brightnessSlider()->slider()->position(), 59.0 / 99, 1e-9);
+
+    clickView(Panel::ControlCenter, view->brightnessSlider()->titleLabel());
+    frames(std::chrono::milliseconds(420));
+    auto *details = dynamic_cast<shell::BrightnessPanel *>(center->controlCenterPager()->detailPage());
+    ASSERT_NE(nullptr, details);
+    auto *internal = details->sliderFor("card0-eDP-1");
+    auto *external = details->sliderFor("card0-DP-1");
+    auto *hdmi = details->sliderFor("card0-HDMI-A-1");
+    ASSERT_NE(nullptr, internal);
+    ASSERT_NE(nullptr, external);
+    ASSERT_NE(nullptr, hdmi);
+    EXPECT_NEAR(external->slider()->position(), 34.0 / 99, 1e-9);
+    EXPECT_NEAR(hdmi->slider()->position(), 74.0 / 99, 1e-9);
+
+    clickView(Panel::ControlCenter, external->slider());
+    ASSERT_EQ(1u, services->monitorWrites.size());
+    EXPECT_EQ("card0-DP-1", services->monitorWrites.front().first);
+    EXPECT_EQ(60, services->monitorBrightness[0].value);
+    EXPECT_EQ(75, services->monitorBrightness[2].value);
+    EXPECT_EQ(0, services->brightnessWrites);
+
+    // The DP screen disappears and another screen is connected. The HDMI
+    // widget must continue targeting its original connector.
+    services->monitorBrightness.erase(services->monitorBrightness.begin() + 1);
+    services->monitorBrightness.push_back({"card1-DP-2", 20, "New monitor"});
+    services->changed();
+    frames(std::chrono::milliseconds(420));
+    EXPECT_EQ(nullptr, details->sliderFor("card0-DP-1"));
+    ASSERT_EQ(hdmi, details->sliderFor("card0-HDMI-A-1"));
+    ASSERT_NE(nullptr, details->sliderFor("card1-DP-2"));
+    clickView(Panel::ControlCenter, hdmi->slider());
+    ASSERT_EQ(2u, services->monitorWrites.size());
+    EXPECT_EQ("card0-HDMI-A-1", services->monitorWrites.back().first);
+
+    services->monitorBrightness.clear();
+    services->changed();
+    frames(std::chrono::milliseconds(420));
+    EXPECT_EQ(nullptr, details->sliderFor("card0-eDP-1"));
+    EXPECT_EQ(nullptr, details->sliderFor("card0-HDMI-A-1"));
+    EXPECT_EQ(nullptr, details->sliderFor("card1-DP-2"));
+    key(KEY_ESC);
+    frames(std::chrono::milliseconds(420));
+    EXPECT_FALSE(view->brightnessSlider()->isVisible());
+}
+
 TEST_F(ControlCenterTest, SlidersMoveTheLevelsAndTheMediaCardControlsThePlayer)
 {
     center->openPanel(Panel::ControlCenter, bar.get(), item(178));

@@ -28,6 +28,7 @@ namespace cutefish::shell {
 
 class LevelSlider;
 class PanelRowList;
+class TileSlider;
 class SvgIcon;
 
 namespace status_panel {
@@ -268,6 +269,32 @@ private:
     std::vector<BluetoothDevice> m_devices;
     std::optional<bool> m_requested;
     base::Timer m_requestTimer;
+};
+
+// Per-output controls use immutable connector ids, even while monitors hotplug.
+class BrightnessPanel : public StatusPanelView
+{
+public:
+    explicit BrightnessPanel(ControlCenterServices &services);
+    ~BrightnessPanel() override;
+
+    void refresh() override;
+    void retranslate() override;
+    TileSlider *sliderFor(const std::string &connector) const;
+
+protected:
+    double bodyHeight() const override;
+    void layoutBody(double top) override;
+    double bodyInkInset() const override;
+
+private:
+    struct Row {
+        std::string connector;
+        TileSlider *slider;
+    };
+    ui::ScrollView *m_scroll;
+    PanelRowList *m_list;
+    std::vector<Row> m_rows;
 };
 
 class VolumePanel : public StatusPanelView

@@ -13,6 +13,7 @@
 #include "base/logging.h"
 #include "base/thread_pool.h"
 #include "base/timer.h"
+#include "display/display_manager.h"
 #include "cutefish/audio/audio_model.h"
 #include "cutefish/audio/backend.h"
 #include "cutefish/bluez/devices_model.h"
@@ -103,6 +104,7 @@ public:
         m_subscriptions.push_back(m_menuBar.mpris().currentPlayerChanged.connect(notify));
         m_subscriptions.push_back(m_menuBar.brightness().valueChanged.connect(notify));
         m_subscriptions.push_back(m_menuBar.brightness().enabledChanged.connect(notify));
+        m_subscriptions.push_back(m_menuBar.brightness().displaysChanged.connect(notify));
         m_subscriptions.push_back(m_menuBar.battery().changed.connect(notify));
         m_subscriptions.push_back(m_menuBar.powerProfiles().profilesChanged.connect(notify));
         m_subscriptions.push_back(m_menuBar.powerProfiles().activeProfileChanged.connect(notify));
@@ -397,6 +399,29 @@ public:
     bool brightnessEnabled() const override { return m_menuBar.brightness().isEnabled(); }
     int brightness() const override { return m_menuBar.brightness().value(); }
     void setBrightness(int value) override { m_menuBar.brightness().setValue(value); }
+    std::vector<DisplayBrightness> displayBrightnesses() const override
+    {
+        auto levels = m_menuBar.brightness().displayBrightnesses();
+        const auto *manager = m_shell->displayManager();
+        if (!manager || !manager->hardware())
+            return levels;
+        for (auto &level : levels) {
+            for (const auto &display : manager->hardware()->displays) {
+                const std::string id = std::filesystem::path(display.devicePath).filename().string()
+                        + "-" + display.connectorName;
+                if ((id == level.connector || display.connectorName == level.connector)
+                    && !display.model.empty()) {
+                    level.label = display.model + " (" + level.connector + ")";
+                    break;
+                }
+            }
+        }
+        return levels;
+    }
+    void setDisplayBrightness(const std::string &connector, int value) override
+    {
+        m_menuBar.brightness().setDisplayBrightness(connector, value);
+    }
 
     std::shared_ptr<audio::AudioObject> sink() const { return m_audio->defaultNode(); }
     bool hasSink() const override { return sink() != nullptr; }

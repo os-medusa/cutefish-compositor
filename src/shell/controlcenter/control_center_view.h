@@ -7,6 +7,7 @@
 
 #include <functional>
 #include <memory>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -73,6 +74,7 @@ public:
     std::function<void()> onEthernetDetail;
     std::function<void()> onBluetoothDetail;
     std::function<void()> onSoundDetail;
+    std::function<void()> onBrightnessDetail;
     std::function<void()> onHeightChanged;
 
 protected:
@@ -101,6 +103,7 @@ private:
     CardItem *m_microphone;
     MediaTile *m_media;
     TileSlider *m_brightness;
+    std::string m_brightnessConnector;
     TileSlider *m_sound;
     std::vector<CardItem *> m_connections;
     double m_connectionExtent = 0;
