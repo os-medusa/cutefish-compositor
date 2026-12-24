@@ -9,7 +9,7 @@
 #include "base/timer.h"
 #include "core/main_loop.h"
 #include "display/native_display_delegate.h"
-#include "render/color_transform.h"
+#include "render/output_color_pipeline.h"
 #include <functional>
 #include <map>
 #include <memory>
@@ -106,7 +106,7 @@ public:
     void withdrawSecurePresentation();
 
     // For every output and the ones that appear later.
-    void setColorTransform(const render::ColorTransform &transform);
+    void setOutputColorRequest(const render::OutputColorRequest &request);
 
     bool isSecureScanout() const { return secureScanout; }
 
@@ -159,7 +159,7 @@ private:
         base::Subscription repaint;
     };
     std::map<backend::DrmOutput *, OutputBinding> boundOutputs;
-    render::ColorTransform colorTransform;
+    render::OutputColorRequest outputColorRequest;
 
     DisplayManager &displayManager;
     backend::DrmBackend *backend;

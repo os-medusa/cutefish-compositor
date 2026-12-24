@@ -13,7 +13,7 @@
 #include <functional>
 
 #include "base/timer.h"
-#include "render/color_transform.h"
+#include "render/output_color_pipeline.h"
 
 namespace cutefish::display {
 
@@ -22,7 +22,7 @@ class NightLight
 {
 public:
     using Clock = std::function<std::chrono::steady_clock::time_point()>;
-    using Apply = std::function<void(const render::ColorTransform &)>;
+    using Apply = std::function<void(const render::OutputColorRequest &)>;
 
     explicit NightLight(Apply apply, Clock clock = std::chrono::steady_clock::now);
     NightLight(const NightLight &) = delete;
@@ -38,7 +38,7 @@ public:
 
     // Red stays; blue is toned down, and green half as much so the screen does
     // not turn green.
-    static render::ColorTransform transformFor(double strength);
+    static render::OutputColorRequest requestFor(double strength);
 
     void stepForTesting() { step(); }
 
