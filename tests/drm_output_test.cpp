@@ -946,18 +946,18 @@ TEST_F(DrmOutputTest, WithoutColourPropertiesTheTintIsBlendedOverEachFrame)
     recordPixel = true;
     ASSERT_TRUE(drm->enable());
     flip(0);
-    EXPECT_FALSE(drm->supportsColorTransform());
+    EXPECT_TRUE(drm->canApplyOutputColor());
     EXPECT_EQ(lastPixel, (std::array<uint8_t, 3> {204, 204, 204}));
 
-    drm->setColorTransform({1.0f, 0.5f, 0.25f});
-    EXPECT_TRUE(drm->blendsColorTransform());
+    drm->setOutputColorRequest({.gains = {1.0f, 0.5f, 0.25f}});
+    EXPECT_EQ(drm->colorPlan().path, render::OutputColorPath::Compositor);
     ASSERT_TRUE(waitEvents(2));
     EXPECT_EQ(lastPixel, (std::array<uint8_t, 3> {204, 102, 51}));
     EXPECT_FALSE(propertyValue(device.commits.back().request, 7, 24));
     flip(1);
 
-    drm->setColorTransform({});
-    EXPECT_FALSE(drm->blendsColorTransform());
+    drm->setOutputColorRequest({});
+    EXPECT_EQ(drm->colorPlan().path, render::OutputColorPath::Identity);
     ASSERT_TRUE(waitEvents(3));
     EXPECT_EQ(lastPixel, (std::array<uint8_t, 3> {204, 204, 204}));
     flip(2);
@@ -1159,9 +1159,9 @@ TEST_F(DrmOutputTest, ATintFlipsWithNothingNewToDrawAndSurvivesAWake)
     update();
     ASSERT_TRUE(drm->enable());
     flip(0);
-    ASSERT_TRUE(drm->supportsColorTransform());
+    ASSERT_TRUE(drm->canApplyOutputColor());
 
-    drm->setColorTransform({1.0f, 0.75f, 0.5f});
+    drm->setOutputColorRequest({.gains = {1.0f, 0.75f, 0.5f}});
     ASSERT_TRUE(waitEvents(2));
     const auto &tinted = device.commits.back();
     EXPECT_FALSE(tinted.flags & DRM_MODE_ATOMIC_ALLOW_MODESET);
@@ -1170,7 +1170,7 @@ TEST_F(DrmOutputTest, ATintFlipsWithNothingNewToDrawAndSurvivesAWake)
     flip(1);
 
     const size_t commits = device.commits.size();
-    drm->setColorTransform({1.0f, 0.75f, 0.5f});
+    drm->setOutputColorRequest({.gains = {1.0f, 0.75f, 0.5f}});
     settle();
     EXPECT_EQ(device.commits.size(), commits);
 
@@ -1184,6 +1184,56 @@ TEST_F(DrmOutputTest, ATintFlipsWithNothingNewToDrawAndSurvivesAWake)
                                       });
     ASSERT_NE(modeset, device.commits.rend());
     EXPECT_EQ(propertyValue(modeset->request, 7, 24), blob);
+}
+
+TEST_F(DrmOutputTest, ARejectedCtmRepaintsAnIdleSceneOnceWithTheCompositor)
+{
+    drm->setBeginFrameCallback([](double) { return false; });
+    drm->setRenderCallback([](render::Renderer &renderer, uint64_t) {
+        renderer.clear({0.8f, 0.8f, 0.8f, 1});
+    });
+    recordPixel = true;
+    ASSERT_TRUE(drm->enable());
+    flip(0);
+    accept = [](const auto &commit) { return !propertyValue(commit.request, 7, 24); };
+    drm->setOutputColorRequest({.gains = {1, 0.5f, 0.25f}});
+    ASSERT_TRUE(waitEvents(2)); // rejected CTM; frame retained with neutral KMS
+    EXPECT_EQ(drm->colorPlan().path, render::OutputColorPath::Compositor);
+    flip(1);
+    ASSERT_TRUE(waitEvents(3)); // no scene damage; one corrective frame
+    EXPECT_EQ(lastPixel, (std::array<uint8_t, 3> {204, 102, 51}));
+    flip(2);
+    const auto count = device.commits.size();
+    drm->setOutputColorRequest({render::ColorDomain::DisplayLinear, {1, 0.5f, 0.25f}});
+    test::runFor(std::chrono::milliseconds(60));
+    EXPECT_EQ(device.commits.size(), count);
+    EXPECT_EQ(drm->colorPlan().path, render::OutputColorPath::Compositor);
+}
+
+TEST_F(DrmOutputTest, RetainedSoftwarePixelsResumeBeforeTheNewHardwareTint)
+{
+    drm->setRenderCallback([](render::Renderer &renderer, uint64_t) {
+        renderer.clear({0.8f, 0.8f, 0.8f, 1});
+    });
+    recordPixel = true;
+    ASSERT_TRUE(drm->enable());
+    flip(0);
+    device.blobFails = true;
+    drm->setOutputColorRequest({.gains = {1, 0.5f, 0.25f}});
+    ASSERT_TRUE(waitEvents(2));
+    EXPECT_EQ(lastPixel, (std::array<uint8_t, 3> {204, 102, 51}));
+    active = false;
+    drm->disable(); // KMS is inactive; keep the in-flight, already tinted FB.
+    device.blobFails = false;
+    drm->setOutputColorRequest({.gains = {1, 0.75f, 0.5f}});
+    ASSERT_EQ(drm->colorPlan().path, render::OutputColorPath::Ctm);
+    active = true;
+    ASSERT_TRUE(drm->enable());
+    EXPECT_EQ(propertyValue(device.commits.back().request, 7, 24), 0u);
+    flip(2);
+    ASSERT_TRUE(waitEvents(4));
+    EXPECT_NE(propertyValue(device.commits.back().request, 7, 24), 0u);
+    EXPECT_EQ(lastPixel, (std::array<uint8_t, 3> {204, 204, 204}));
 }
 
 TEST_F(DrmOutputTest, DisablingDiscardsTheQueuedFrameAndReleasesItsBuffer)
@@ -1669,6 +1719,42 @@ TEST_F(DrmOutputTest, RetirementThatKeepsItsRouteStillTurnsOffAClientBuffer)
     bool found = false;
     EXPECT_EQ(propertyValue(device.commits.back().request, 7, 21, &found), 0u);
     EXPECT_TRUE(found) << "the CRTC was not turned off";
+}
+
+TEST_F(DrmOutputTest, ReprobeBlanksARouteWithPotentiallyBakedPixels)
+{
+    ASSERT_TRUE(drm->enable());
+    flip(0);
+    device.blobFails = true;
+    drm->setOutputColorRequest({.gains = {1, 0.5f, 0.25f}});
+    ASSERT_TRUE(waitEvents(2));
+    ASSERT_EQ(drm->colorPlan().path, render::OutputColorPath::Compositor);
+    const auto before = device.realCommitCount();
+    ASSERT_TRUE(drm->retireForReprobe(true, true));
+    ASSERT_EQ(device.realCommitCount(), before + 1);
+    bool found = false;
+    EXPECT_EQ(propertyValue(device.commits.back().request, 7, 21, &found), 0u);
+    EXPECT_TRUE(found);
+}
+
+TEST_F(DrmOutputTest, ModesetDoesNotCopyBakedPixelsWhileANeutralFlipIsPending)
+{
+    ASSERT_TRUE(drm->enable());
+    flip(0);
+    device.blobFails = true;
+    drm->setOutputColorRequest({.gains = {1, 0.5f, 0.25f}});
+    ASSERT_TRUE(waitEvents(2));
+    ASSERT_EQ(drm->colorPlan().path, render::OutputColorPath::Compositor);
+    flip(1);
+    device.blobFails = false;
+    drm->setOutputColorRequest({.gains = {1, 0.75f, 0.5f}});
+    ASSERT_TRUE(waitEvents(3));
+    ASSERT_EQ(drm->colorPlan().path, render::OutputColorPath::Ctm);
+    // The neutral-buffer flip has not completed. GETCRTC could return the
+    // previous, software-adjusted primary; do not even attempt an export.
+    device.exportedCrtcs.clear();
+    ASSERT_TRUE(Output::configure({{drm.get(), drm->mode(), true}}, false));
+    EXPECT_TRUE(device.exportedCrtcs.empty());
 }
 
 TEST_F(DrmOutputTest, ModesetBufferCarriesOverTheFrameTheCrtcShows)

@@ -41,12 +41,13 @@ void NightLight::animateTo(double strength, std::chrono::milliseconds duration)
     }
     m_timer.stop();
     m_current = m_target;
-    m_apply(transformFor(m_current));
+    m_apply(requestFor(m_current));
 }
 
-render::ColorTransform NightLight::transformFor(double strength)
+render::OutputColorRequest NightLight::requestFor(double strength)
 {
-    return {1.0f, float(1.0 - 0.5 * strength), float(1.0 - strength)};
+    return {render::ColorDomain::OutputEncoded,
+            {1.0f, float(1.0 - 0.5 * strength), float(1.0 - strength)}};
 }
 
 void NightLight::step()
@@ -61,7 +62,7 @@ void NightLight::step()
         m_current = m_target;
         m_timer.stop();
     }
-    m_apply(transformFor(m_current));
+    m_apply(requestFor(m_current));
 }
 
 } // namespace cutefish::display

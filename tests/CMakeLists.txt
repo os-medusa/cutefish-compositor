@@ -240,6 +240,10 @@ target_sources(native_display_delegate_test PRIVATE
 cutefish_add_test(display_configuration_controller_test cutefish-display)
 target_sources(display_configuration_controller_test PRIVATE
     fake_native_display_delegate.cpp fake_native_display_delegate.h)
+add_executable(output_color_pipeline_test output_color_pipeline_test.cpp)
+target_include_directories(output_color_pipeline_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(output_color_pipeline_test PRIVATE GTest::gtest_main)
+add_test(NAME output_color_pipeline_test COMMAND output_color_pipeline_test)
 cutefish_add_test(night_light_test cutefish-display)
 cutefish_add_test(display_config_service_test cutefish-display-ipc)
 target_sources(display_config_service_test PRIVATE

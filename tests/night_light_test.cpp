@@ -18,8 +18,8 @@ class NightLightTest : public ::testing::Test
 protected:
     NightLightTest()
         : m_nightLight(
-                  [this](const render::ColorTransform &transform) {
-                      m_applied.push_back(transform);
+                  [this](const render::OutputColorRequest &request) {
+                      m_applied.push_back(request);
                   },
                   [this] {
                       return m_now;
@@ -34,7 +34,7 @@ protected:
     }
 
     std::chrono::steady_clock::time_point m_now {};
-    std::vector<render::ColorTransform> m_applied;
+    std::vector<render::OutputColorRequest> m_applied;
     display::NightLight m_nightLight;
 };
 
@@ -43,14 +43,15 @@ protected:
 // Red unchanged, blue to 1 - t, green to 1 - t / 2.
 TEST(NightLightScales, BlueGoesFirstAndGreenHalfAsFast)
 {
-    EXPECT_TRUE(display::NightLight::transformFor(0).isIdentity());
-    const auto half = display::NightLight::transformFor(0.5);
-    EXPECT_FLOAT_EQ(half.red, 1.0f);
-    EXPECT_FLOAT_EQ(half.green, 0.75f);
-    EXPECT_FLOAT_EQ(half.blue, 0.5f);
-    const auto full = display::NightLight::transformFor(1);
-    EXPECT_FLOAT_EQ(full.green, 0.5f);
-    EXPECT_FLOAT_EQ(full.blue, 0.0f);
+    EXPECT_TRUE(display::NightLight::requestFor(0).gains.isIdentity());
+    const auto half = display::NightLight::requestFor(0.5);
+    EXPECT_EQ(half.domain, render::ColorDomain::OutputEncoded);
+    EXPECT_FLOAT_EQ(half.gains.red, 1.0f);
+    EXPECT_FLOAT_EQ(half.gains.green, 0.75f);
+    EXPECT_FLOAT_EQ(half.gains.blue, 0.5f);
+    const auto full = display::NightLight::requestFor(1);
+    EXPECT_FLOAT_EQ(full.gains.green, 0.5f);
+    EXPECT_FLOAT_EQ(full.gains.blue, 0.0f);
 }
 
 TEST_F(NightLightTest, WithoutADurationTheTintAppliesAtOnce)
@@ -60,7 +61,7 @@ TEST_F(NightLightTest, WithoutADurationTheTintAppliesAtOnce)
     EXPECT_FALSE(m_nightLight.isAnimating());
     EXPECT_DOUBLE_EQ(m_nightLight.strength(), 0.5);
     ASSERT_EQ(m_applied.size(), 1u);
-    EXPECT_EQ(m_applied.back(), display::NightLight::transformFor(0.5));
+    EXPECT_EQ(m_applied.back(), display::NightLight::requestFor(0.5));
 }
 
 TEST_F(NightLightTest, TheStrengthMovesLinearlyOverTheDuration)
@@ -78,7 +79,7 @@ TEST_F(NightLightTest, TheStrengthMovesLinearlyOverTheDuration)
     advance(300ms);
     EXPECT_DOUBLE_EQ(m_nightLight.strength(), 0.8);
     EXPECT_FALSE(m_nightLight.isAnimating());
-    EXPECT_EQ(m_applied.back(), display::NightLight::transformFor(0.8));
+    EXPECT_EQ(m_applied.back(), display::NightLight::requestFor(0.8));
 }
 
 TEST_F(NightLightTest, ANewTargetStartsFromTheCurrentStrength)
@@ -93,7 +94,7 @@ TEST_F(NightLightTest, ANewTargetStartsFromTheCurrentStrength)
     EXPECT_NEAR(m_nightLight.strength(), 0.25, 1e-9);
     advance(500ms);
     EXPECT_DOUBLE_EQ(m_nightLight.strength(), 0);
-    EXPECT_TRUE(m_applied.back().isIdentity());
+    EXPECT_TRUE(m_applied.back().gains.isIdentity());
 }
 
 TEST_F(NightLightTest, TheStrengthIsClampedToTheRange)
@@ -109,4 +110,19 @@ TEST_F(NightLightTest, AnimatingToTheCurrentStrengthDoesNotTick)
     m_nightLight.animateTo(0.5, 0ms);
     m_nightLight.animateTo(0.5, 1000ms);
     EXPECT_FALSE(m_nightLight.isAnimating());
+}
+
+TEST_F(NightLightTest, EveryStrengthCompilesToTheLegacyEncodedGain)
+{
+    constexpr render::OutputColorCapabilities gpuOnly {.compositor = true};
+    for (int step = 0; step <= 100; ++step) {
+        const double strength = step / 100.0;
+        m_nightLight.animateTo(strength, 0ms);
+        const auto plan = render::compileOutputColor(m_applied.back(), gpuOnly);
+
+        ASSERT_EQ(plan.path, step == 0 ? render::OutputColorPath::Identity
+                                       : render::OutputColorPath::Compositor);
+        EXPECT_EQ(plan.gains, (render::ColorTransform {
+                                  1.0f, float(1.0 - 0.5 * strength), float(1.0 - strength)}));
+    }
 }

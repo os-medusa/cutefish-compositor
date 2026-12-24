@@ -262,33 +262,28 @@ void DrmOutput::setDirectScanoutEnabled(bool enabled)
     scheduleFrame(Reason::Scene);
 }
 
-bool DrmOutput::supportsColorTransform() const
+void DrmOutput::setOutputColorRequest(const render::OutputColorRequest &request)
 {
-    return m_scanout && m_scanout->supportsColorTransform();
+    if (request == m_colorRequest
+        || !render::isSupportedOutputColorRequest(request))
+        return;
+    m_colorRequest = request;
+    prepareOutputColor();
 }
 
-void DrmOutput::setColorTransform(const render::ColorTransform &transform)
+void DrmOutput::prepareOutputColor()
 {
-    const bool changed = transform != m_colorTransform;
-    const bool blended = blendsColorTransform();
-    m_colorTransform = transform;
-    if (m_scanout && m_scanout->setColorTransform(transform)) {
-        if (m_enabled && m_sessionActive && m_sessionActive()) {
-            m_forceFrame = true;
-            scheduleFrame(Reason::Scene);
-        }
+    if (!m_scanout)
+        return; // init() will compile the saved request for this CRTC.
+    const auto plan = m_scanout->prepareColor(m_colorRequest, canApplyOutputColor());
+    if (plan.path == render::OutputColorPath::Unsupported || plan == m_colorPlan)
         return;
-    }
-    if (!changed || supportsColorTransform())
-        return;
-    // The previous frames' buffers hold the old tint, so frames repaint whole
-    // until each is redrawn.
-    if (blended && !blendsColorTransform())
+    if (m_colorPlan.path == render::OutputColorPath::Compositor
+        && plan.path != render::OutputColorPath::Compositor)
         m_untintedRepaints = kSwapBuffers;
-    if (m_enabled && m_sessionActive && m_sessionActive()) {
-        m_forceFrame = true;
-        scheduleFrame(Reason::Scene);
-    }
+    m_colorPlan = plan;
+    if (m_enabled && m_sessionActive && m_sessionActive())
+        warmUp();
 }
 
 void DrmOutput::setSecureScanout(bool secure)
@@ -396,7 +391,7 @@ bool DrmOutput::init(render::EglRenderer *renderer, std::unique_ptr<render::EglR
     scanoutConfig.modeSize = size();
     m_scanout = std::make_unique<ScanoutController>(m_device, std::move(scanoutConfig));
 
-    m_scanout->setColorTransform(m_colorTransform);
+    prepareOutputColor();
 
     m_cursor = DrmCursor::create(m_device, m_config.crtcId);
     m_scanout->setHardwareCursor(m_cursor != nullptr);
@@ -531,9 +526,14 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
                     return false;
                 item->target = output->m_renderer->createTarget(item->surface, size);
             }
+            // A copied primary FB may contain software color already. Never
+            // cache that as an untinted scene or pair it with new KMS gains.
+            // Start black and let the forced frame draw the new target.
+            const bool canCopy = !output->scanoutMayHaveBakedColor()
+                    && output->bakedGains().isIdentity();
             if (!item->target
                 || !output->fillModesetBuffer(item->target.get(), size,
-                                              !item->blanked && !testOnly))
+                                              !item->blanked && !testOnly && canCopy))
                 return false;
             if (output->m_createTarget) {
                 item->buffer = output->m_acquireBuffer();
@@ -564,7 +564,8 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
             oldPlanes.push_back(disabled);
         }
         const auto previous = output->m_scanout->buildRequest(oldPlanes, true, output->m_modeBlobId,
-                                                              !output->m_enabled);
+                                                              !output->m_enabled, false,
+                                                              &output->m_scanout->m_color);
         batch->previous.properties.insert(batch->previous.properties.end(),
                                           previous.properties.begin(), previous.properties.end());
         prepared.push_back(std::move(item));
@@ -659,7 +660,7 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
         output->m_config.mode = item->mode;
         output->m_scanout->m_config.modeSize = output->size();
         output->m_scanout->m_activePlanes = {output->m_config.planeId};
-        output->m_scanout->m_colorPending = false;
+        output->m_scanout->acceptPendingColor();
         output->m_scanoutFrame.planes = {item->buffer->primary};
         output->m_scanoutFrame.composited = std::move(item->buffer);
         output->m_scanoutFrame.secure =
@@ -738,7 +739,11 @@ bool DrmOutput::enable()
         SubmittedFrame &retained = keepPending ? m_pendingFrame : m_scanoutFrame;
         m_scheduler.resume();
         const auto frame = m_scheduler.begin();
-        if (!frame || !commit(retained.planes, true, frame)) {
+        // The retained buffer cannot be repainted until we release one of the
+        // GBM slots. If its baked gains are stale, restore the matching old
+        // hardware state for this modeset; Resume draws the new plan once.
+        const bool keepColor = retained.bakedGains != bakedGains();
+        if (!frame || !commit(retained.planes, true, frame, keepColor)) {
             m_scheduler.suspend();
             return false;
         }
@@ -793,7 +798,11 @@ bool DrmOutput::retireForReprobe(bool connectorExists, bool keepRoute)
                                });
         });
     };
-    if (m_scanout && !(keepRoute && connectorExists && !showsClientBuffer())) {
+    // The replacement has no metadata for these FBs. Don't let it export a
+    // color-adjusted image as if it were an unadjusted desktop.
+    const bool canRetain = keepRoute && connectorExists && !scanoutMayHaveBakedColor()
+            && !showsClientBuffer();
+    if (m_scanout && !canRetain) {
         auto request = m_scanout->buildRequest({}, true, 0, true);
         if (!connectorExists) {
             std::erase_if(request.properties, [this](const auto &property) {
@@ -873,11 +882,18 @@ void DrmOutput::commitQueued()
         return;
     QueuedFrame queued = std::move(*m_queuedFrame);
     m_queuedFrame.reset();
-    if (!m_enabled || m_blanked || !commit(queued.submitted.planes, false, queued.frame)) {
+    // A queued image predates the latest request. Hardware-only changes can
+    // ride its flip, but baked pixels cannot be untinted (or tinted) by that
+    // flip. Recompose rather than applying two different executors.
+    const bool staleColor = queued.submitted.bakedGains != bakedGains();
+    if (!m_enabled || m_blanked || staleColor
+        || !commit(queued.submitted.planes, false, queued.frame)) {
         retire(queued.submitted, render::SyncFence());
         std::erase(m_outstanding, queued.frame);
         frameDiscarded(queued.frame);
         m_scheduler.failed(queued.frame);
+        if (staleColor && m_enabled && !m_blanked)
+            warmUp();
         return;
     }
     m_presentations.submitted(queued.frame, queued.submitted.presentation);
@@ -952,8 +968,10 @@ void DrmOutput::wakeup()
         m_scheduler.skipped(frame);
     } else if (frame) {
         const auto started = m_now();
+        // A rejected KMS color stage may request one corrective frame during
+        // commit. Consume this frame's demand, not the new one.
+        const bool forced = std::exchange(m_forceFrame, false);
         if (renderFrame(frame, false)) {
-            m_forceFrame = false;
             m_scheduler.submitted(frame);
             frameDrawn(frame, aimedNs());
             if (compositorChange && compositorFrameDrawn)
@@ -965,6 +983,7 @@ void DrmOutput::wakeup()
                                 << "ms, longer than its refresh period";
             }
         } else {
+            m_forceFrame = m_forceFrame || forced;
             std::erase(m_outstanding, frame);
             frameDiscarded(frame);
             m_scheduler.failed(frame);
@@ -1029,9 +1048,10 @@ bool DrmOutput::renderAttempt(uint64_t frame, bool modeset, bool allowPromotion,
     std::vector<PlaneContent> planes;
     // A plane the blend cannot reach would show untinted; the cursor's image
     // carries the tint instead.
-    const bool blended = blendsColorTransform();
+    const auto gains = bakedGains();
+    const bool blended = !gains.isIdentity();
     if (m_cursor)
-        m_cursor->setTint(blended ? m_colorTransform : render::ColorTransform());
+        m_cursor->setTint(gains);
     if (allowPromotion && !blended && !m_secureScanout && !modeset && m_scanout
         && m_scanoutPlanner) {
         plan = m_scanoutPlanner(size(), m_scanout->maxOverlays());
@@ -1066,7 +1086,7 @@ bool DrmOutput::renderAttempt(uint64_t frame, bool modeset, bool allowPromotion,
             m_renderCallback(*m_renderer, frame);
         // After the scene and the captures that copy it, which stay untinted.
         if (blended)
-            m_renderer->tintFrame(m_colorTransform);
+            m_renderer->tintFrame(gains);
         if (m_renderer->marksDrawn())
             drawnMark = m_renderer->markDrawn();
         else
@@ -1107,6 +1127,7 @@ bool DrmOutput::renderAttempt(uint64_t frame, bool modeset, bool allowPromotion,
     if (presentationSubmitted)
         presentationSubmitted(presentation);
     SubmittedFrame submitted;
+    submitted.bakedGains = gains;
     submitted.presentation = std::move(presentation);
     if (!queue)
         m_presentations.submitted(frame, submitted.presentation);
@@ -1334,7 +1355,8 @@ std::string DrmOutput::statsLine() const
     return line;
 }
 
-bool DrmOutput::commit(const std::vector<PlaneContent> &planes, bool modeset, uint64_t frame)
+bool DrmOutput::commit(const std::vector<PlaneContent> &planes, bool modeset, uint64_t frame,
+                       bool keepAppliedColor)
 {
     if (!m_scanout)
         return false;
@@ -1348,7 +1370,8 @@ bool DrmOutput::commit(const std::vector<PlaneContent> &planes, bool modeset, ui
 
     render::SyncFence releaseFence;
     const bool ok = m_scanout->commit(planes, modeset, token, m_modeBlobId,
-                                      modeset ? nullptr : &releaseFence, m_secureScanout);
+                                      modeset ? nullptr : &releaseFence, m_secureScanout,
+                                      keepAppliedColor);
     if (!ok) {
         if (frame)
             m_events.erase(frame);
@@ -1356,6 +1379,14 @@ bool DrmOutput::commit(const std::vector<PlaneContent> &planes, bool modeset, ui
                                  strerror(errno));
         return false;
     }
+
+    // The commit may have succeeded only with the previous CRTC color. The
+    // image was prepared for hardware; explicitly schedule exactly one frame
+    // using the next executor, even when the scene is completely idle.
+    const auto caps = m_scanout->colorCapabilities();
+    if ((m_colorPlan.path == render::OutputColorPath::Ctm && !caps.ctm)
+        || (m_colorPlan.path == render::OutputColorPath::GammaLut && !caps.gammaLut))
+        prepareOutputColor();
 
     if (frame && m_cursor)
         m_cursor->setFlipPending(true);
