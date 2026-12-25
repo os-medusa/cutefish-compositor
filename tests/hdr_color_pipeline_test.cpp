@@ -82,6 +82,18 @@ TEST(HdrWorkingColor, HdrMasterWithinPeakIsNotCompressedTwice)
               hdr::sourceShoulder({P::Bt2020,T::Pq,1000,100},400,203).knee);
 }
 
+TEST(HdrWorkingColor, OutOfSignalContentHintsDoNotDistortTheShoulder)
+{
+    for (auto tf : {ColorTransfer::Pq, ColorTransfer::Hlg}) {
+        const uint32_t peak = tf == ColorTransfer::Pq ? 10000 : 1000;
+        const auto absent = hdr::sourceShoulder({ColorPrimaries::Bt2020, tf}, 400, 203);
+        const auto outside = hdr::sourceShoulder(
+                {ColorPrimaries::Bt2020, tf, peak + 1, peak + 1, peak + 1}, 400, 203);
+        EXPECT_EQ(outside.knee, absent.knee);
+        EXPECT_EQ(outside.inverseSpan, absent.inverseSpan);
+    }
+}
+
 TEST(HdrWorkingColor, NightLightWarmsTheD65DisplayVolumeInLinearLight)
 {
     const hdr::Rgba white{2.03, 2.03, 2.03, 1.};

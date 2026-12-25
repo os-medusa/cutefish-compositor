@@ -173,7 +173,8 @@ inline Shoulder sourceShoulder(ColorDescription c, double destNits, double white
     const bool absolute = c.transfer == ColorTransfer::Pq || c.transfer == ColorTransfer::Hlg
                        || c.transfer == ColorTransfer::Scrgb;
     if (!absolute) return {};
-    auto valid=[](uint32_t n){return n > 0 && n <= 10000;};
+    const uint32_t signalPeak = c.transfer == ColorTransfer::Hlg ? 1000 : 10000;
+    const auto valid = [signalPeak](uint32_t n) { return n > 0 && n <= signalPeak; };
     double source = valid(c.maxCll) ? c.maxCll : valid(c.masteringMax) ? c.masteringMax
                     : c.transfer == ColorTransfer::Hlg ? 1000. : 0.;
     if (source > 0 && source <= destNits) return {};
