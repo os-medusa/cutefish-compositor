@@ -273,7 +273,8 @@ HardwareSnapshot DisplayRuntime::discover(backend::DrmBackend *backend,
                 | cutefish::display::DisplayCapability::Power;
         if (backend && index < backend->allOutputs().size()) {
             const auto *output = backend->allOutputs()[index];
-            physical.capabilities |= cutefish::display::DisplayCapability::ColorTransform;
+            if (output->canApplyOutputColor())
+                physical.capabilities |= cutefish::display::DisplayCapability::ColorTransform;
             if (output->supportsHdr())
                 physical.capabilities |= DisplayCapability::HighDynamicRange;
             physical.color = {output->hdrActive(), output->requestedReferenceWhite()};
@@ -405,7 +406,7 @@ void DisplayRuntime::rememberHdrReversions(const std::vector<DisplayId> &outputs
         if (!output || output->hdrActive())
             continue;
         hdrNotes.insert_or_assign(id, HdrNote {HdrStatus::Reverted, reason});
-        output->setColorTransform(colorTransform);
+        output->setOutputColorRequest(outputColorRequest);
     }
 }
 
@@ -443,9 +444,22 @@ std::string DisplayRuntime::hdrEnableBlocker(const DisplayId &id,
         return "Unlock the desktop and wait for startup to finish before enabling HDR";
     if (!output->isEnabled() || output->isBlanked() || isPoweredOff(id))
         return "Wake the display before enabling HDR";
-    if (!colorTransform.isIdentity())
+    if (!outputColorRequest.gains.isIdentity())
         return "Turn off Night Light before enabling HDR";
     return {};
+}
+
+std::optional<SdrIccOutputSnapshot> DisplayRuntime::getSdrIccState(const DisplayId &id) const
+{
+    // A failed multi-GPU reprobe can replace native outputs before a new
+    // model-to-route mapping is published. Do not resolve the stale ID by index.
+    if (!displayManager.applied())
+        return std::nullopt;
+    const auto *output = nativeOutput(id);
+    if (!output)
+        return std::nullopt;
+    return SdrIccOutputSnapshot{output->sdrIccConfigured(), output->sdrIccActive(),
+                       std::string(output->sdrIccStatus())};
 }
 
 HdrOutputState DisplayRuntime::getHdrState(const DisplayId &id) const
@@ -534,7 +548,7 @@ HdrRequestResult DisplayRuntime::changeHdr(const DisplayId &id, backend::DrmOutp
     }
     hdrNotes.erase(id);
     if (!enabled)
-        output.setColorTransform(colorTransform);
+        output.setOutputColorRequest(outputColorRequest);
     updateOutputColorModes();
     updateCursorTargets();
     if (outputColorChanged)
@@ -616,7 +630,7 @@ void DisplayRuntime::setSecureScanout(bool secure)
 
 void DisplayRuntime::restoreSuspendedColor()
 {
-    if (secureScanout || !backend || !colorTransform.isIdentity() || !displayManager.applied()
+    if (secureScanout || !backend || !outputColorRequest.gains.isIdentity() || !displayManager.applied()
         || isStartupCoverShowing())
         return;
     for (const auto &id : std::vector<DisplayId>(suspendedColor.begin(), suspendedColor.end())) {
@@ -639,15 +653,18 @@ void DisplayRuntime::withdrawSecurePresentation()
         output->withdrawSecurePresentation();
 }
 
-void DisplayRuntime::setColorTransform(const render::ColorTransform &transform)
+void DisplayRuntime::setOutputColorRequest(const render::OutputColorRequest &request)
 {
-    const bool wasNeutral = colorTransform.isIdentity();
-    colorTransform = transform;
+    if (outputColorRequest == request
+        || !render::isSupportedOutputColorRequest(request))
+        return;
+    const bool wasNeutral = outputColorRequest.gains.isIdentity();
+    outputColorRequest = request;
     if (!backend)
         return;
     // Never apply an SDR CTM/gamma ramp to a PQ signal. Suspend once when
     // Night Light starts; its animation must not cause a modeset every frame.
-    if (wasNeutral && !transform.isIdentity()) {
+    if (wasNeutral && !request.gains.isIdentity()) {
         for (const auto &id : activeHdrOutputs())
             if (changeHdr(id, *nativeOutput(id), false).accepted) {
                 suspendedColor.insert(id);
@@ -657,11 +674,11 @@ void DisplayRuntime::setColorTransform(const render::ColorTransform &transform)
     }
     for (const auto &output : backend->allOutputs()) {
         if (!output->hdrActive())
-            output->setColorTransform(transform);
+            output->setOutputColorRequest(request);
     }
-    if (!wasNeutral && transform.isIdentity())
+    if (!wasNeutral && request.gains.isIdentity())
         restoreSuspendedColor();
-    if (wasNeutral != transform.isIdentity() && outputColorChanged)
+    if (wasNeutral != request.gains.isIdentity() && outputColorChanged)
         outputColorChanged();
 }
 
@@ -895,6 +912,10 @@ void DisplayRuntime::bindFrames()
             boundOutputs[output].repaint.reset();
             boundOutputs.erase(output);
         }));
+        binding.subscriptions.push_back(output->sdrIccChanged.connect([this] {
+            if (outputColorChanged)
+                outputColorChanged();
+        }));
         binding.subscriptions.push_back(output->hdrRenderFailed.connect([this, output, slot] {
             const DisplayId id((*slot)->displayId);
             if (nativeOutput(id) != output || !output->hdrActive())
@@ -917,7 +938,7 @@ void DisplayRuntime::bindFrames()
         output->setKeepCarriedFrame(startupCoverPending);
         output->setCarryOverWhileSecure(carryOverWhileSecure);
         // Before its first modeset, which carries it.
-        output->setColorTransform(colorTransform);
+        output->setOutputColorRequest(outputColorRequest);
         output->setScanoutPlanner([this, slot, output](const base::Size &size, size_t maxOverlays) {
             const auto *model = *slot;
             const auto &applied = displayManager.applied();
@@ -1336,7 +1357,7 @@ ConfigurationResult DisplayRuntime::configureExact(const DisplayConfiguration &c
                         displayManager.applied()->logicalDisplays.empty();
                 const bool held = color.hdr && (
                         ((suspendedColor.contains(id) || configuration.restoringPreview) && (secureScanout ||
-                         !colorTransform.isIdentity() || starting)) ||
+                         !outputColorRequest.gains.isIdentity() || starting)) ||
                         (starting && restoringLayout && experimentalHdrEnabled && output->supportsHdr()));
                 if (enabled && held)
                     deferredHdr.insert(id);
@@ -1350,7 +1371,7 @@ ConfigurationResult DisplayRuntime::configureExact(const DisplayConfiguration &c
                             : unsafeClone ? "A clone cannot drive independent native color pipelines"
                             : starting ? "Wait for desktop startup to finish"
                             : secureScanout ? "Unlock the session before enabling HDR"
-                            : !colorTransform.isIdentity() ? "Turn off Night Light before enabling HDR"
+                            : !outputColorRequest.gains.isIdentity() ? "Turn off Night Light before enabling HDR"
                             : nullptr;
                     if (blocker)
                         return {false, false, {DisplayErrorCode::UnsupportedProperty, blocker, {id}}, std::nullopt};
@@ -1410,7 +1431,7 @@ ConfigurationResult DisplayRuntime::configureExact(const DisplayConfiguration &c
                 startupColorPending = true;
             for (const auto &change : changes)
                 if (!change.output->hdrActive())
-                    change.output->setColorTransform(colorTransform);
+                    change.output->setOutputColorRequest(outputColorRequest);
         }
     }
     return cutefish::display::ConfigurationResult {true, false, {}, std::nullopt};

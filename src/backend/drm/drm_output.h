@@ -13,6 +13,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 #include <xf86drmMode.h>
@@ -41,6 +42,7 @@ struct gbm_surface;
 namespace cutefish::render {
 
 class EglRenderer;
+class IccDisplayPass;
 class EglRenderTarget;
 class Renderer;
 } // namespace cutefish::render
@@ -102,7 +104,8 @@ public:
     using AcquireBuffer = std::function<std::unique_ptr<CompositedBuffer>()>;
     using CreateTarget = std::function<std::unique_ptr<render::EglRenderTarget>(base::Size)>;
     bool init(render::EglRenderer *renderer, std::unique_ptr<render::EglRenderTarget> target,
-              AcquireBuffer acquire, CreateTarget createTarget = {});
+              AcquireBuffer acquire, CreateTarget createTarget = {},
+              std::function<bool()> hasFreeBuffer = {});
 
     uint32_t connectorId() const { return m_config.connectorId; }
 
@@ -121,7 +124,7 @@ public:
     }
 
     // `keepRoute`: the replacement drives the same connector from the same
-    // CRTC, so the route stays lit until its first commit.
+    // CRTC. Leave it lit only if the replacement can reuse its pixels safely.
     bool retireForReprobe(bool connectorExists, bool keepRoute = false);
 
     const std::string &name() const { return m_config.name; }
@@ -165,6 +168,10 @@ public:
     gbm_surface *createSurface(const base::Size &size, uint32_t format = 0) const;
 
     bool supportsHdr() const;
+    bool sdrIccConfigured() const { return m_iccConfigured; }
+    bool sdrIccActive() const;
+    std::string_view sdrIccStatus() const;
+    base::Signal<> sdrIccChanged;
     bool hdrActive() const { return m_enabled && !m_blanked && m_hdrMetadataBlob; }
     // Carry our saved SDR cap across reprobe while the HDR link is still lit.
     std::optional<uint64_t> hdrOriginalMaxBpc() const
@@ -236,16 +243,10 @@ public:
 
     static bool isSecureConfiguration(const std::vector<PlaneContent> &planes);
 
-    bool supportsColorTransform() const;
-
-    bool blendsColorTransform() const
-    {
-        return !hdrActive() && !m_colorTransform.isIdentity() && !supportsColorTransform();
-    }
-
-    // Applied through KMS from the next frame on; a CRTC with neither CTM nor
-    // gamma LUT gets it blended instead.
-    void setColorTransform(const render::ColorTransform &transform);
+    // SDR output adjustment only; not an ICC/HDR or panel-brightness flag.
+    bool canApplyOutputColor() const { return m_scanout && m_renderer && m_target; }
+    const render::OutputColorPlan &colorPlan() const { return m_colorPlan; }
+    void setOutputColorRequest(const render::OutputColorRequest &request);
 
     bool setCursorImage(const render::CursorImage &image) override;
     void hideCursor() override;
@@ -309,7 +310,9 @@ private:
         render::SyncFence releaseFence;
         render::GpuTimer::Mark drawnMark;
         render::SyncFence drawnFence;
+        render::ColorTransform bakedGains;
         bool secure = false;
+        bool profiled = false;
     };
 
     // KMS holds one flip per CRTC, so this is committed the moment the pending
@@ -321,6 +324,19 @@ private:
 
     std::unique_ptr<CompositedBuffer> acquireComposited(gbm_surface *surface);
     void commitQueued();
+    void prepareOutputColor();
+    render::ColorTransform bakedGains() const
+    {
+        return !hdrActive() && m_colorPlan.path == render::OutputColorPath::Compositor
+                ? m_colorPlan.gains : render::ColorTransform{};
+    }
+    // The kernel can latch a pending flip before we dispatch its event. Either
+    // primary FB might be returned by GETCRTC, or inherited by a new route.
+    bool scanoutMayHaveBakedColor() const
+    {
+        return !m_scanoutFrame.bakedGains.isIdentity()
+                || !m_pendingFrame.bakedGains.isIdentity();
+    }
     // Returns their tokens for frameDiscarded once the caller's state is
     // consistent.
     std::vector<uint64_t> dropOutstandingFrames();
@@ -331,19 +347,22 @@ private:
     void armWakeup();
     // The refresh the frame begun last is drawn for, in monotonic nanoseconds.
     uint64_t aimedNs() const;
-    void finishFlip(uint64_t frame, uint32_t timeMs,
+    enum class FlipEvidence { KernelEvent, Watchdog };
+    void finishFlip(uint64_t frame, uint32_t timeMs, FlipEvidence evidence,
                     std::optional<render::OutputScheduler::Time> presented);
     void onFlipTimeout();
     // The kernel keeps the event's address as its cookie, so it must outlive
     // this output.
     void retireEvent(std::unique_ptr<FlipEvent> event);
-    bool commit(const std::vector<PlaneContent> &planes, bool modeset, uint64_t frame = 0);
+    bool commit(const std::vector<PlaneContent> &planes, bool modeset, uint64_t frame = 0,
+                bool keepAppliedColor = false, bool hasBakedGains = false);
     // Copies the CRTC's current framebuffer when the sizes match and clears it
     // black otherwise.
     bool fillModesetBuffer(render::EglRenderTarget *target, const base::Size &size, bool copyScanout,
                            bool hdr = false, int referenceWhite = 203);
     std::vector<uint32_t> hdrFormats() const;
     void destroyHdrBlob();
+    void notifyIccChange();
     void noteHdrFailure();
     bool createModeBlob();
     void destroyModeBlob();
@@ -360,6 +379,7 @@ private:
     bool m_monotonicClock = false;
     AcquireBuffer m_acquireBuffer;
     CreateTarget m_createTarget;
+    std::function<bool()> m_hasFreeBuffer;
 
     render::EglRenderer *m_renderer = nullptr;
     gbm_surface *m_gbmSurface = nullptr;
@@ -388,6 +408,13 @@ private:
     std::function<scene::OverlayPlan(const base::Size &, size_t)> m_scanoutPlanner;
 
     std::unique_ptr<ScanoutController> m_scanout;
+    // Local SDR profile loaded once per connector incarnation. A reprobe
+    // revalidates the new display identity before any profile is used.
+    std::unique_ptr<render::IccDisplayPass> m_iccPass;
+    std::string m_iccDiagnostic;
+    std::string m_reportedIccStatus = "Not configured";
+    bool m_iccConfigured = false;
+    bool m_reportedIccActive = false;
     std::unique_ptr<DrmCursor> m_cursor;
     // Cleared once the frame is committed, so a later fallback composites them
     // again.
@@ -398,10 +425,16 @@ private:
     PresentationTracker m_presentations;
     SubmittedFrame m_pendingFrame;
     SubmittedFrame m_scanoutFrame;
+    // At most one extra FB owner. After an unproved flip the next submission
+    // is blocking, so a second ambiguous retirement cannot accumulate.
+    std::optional<SubmittedFrame> m_uncertainPrior;
+    bool m_pendingLatchGuaranteed = false;
+    void retireUncertainPrior(const render::SyncFence &fence);
     std::optional<QueuedFrame> m_queuedFrame;
     render::SyncFence m_lastReleaseFence;
     bool m_directScanoutEnabled = true;
-    render::ColorTransform m_colorTransform;
+    render::OutputColorRequest m_colorRequest;
+    render::OutputColorPlan m_colorPlan;
     // Full repaints still owed after a blended tint ends, one per buffer the
     // GBM surface may still hold tinted.
     int m_untintedRepaints = 0;
@@ -411,6 +444,10 @@ private:
     bool m_carryOverWhileSecure = false;
     std::unique_ptr<render::Texture> m_carriedFrame;
     bool m_lastPresentedSecure = false;
+    // KMS accepted a nonblocking commit, but neither its event nor a
+    // successfully signaled CRTC out-fence confirmed what is now visible.
+    bool m_scanoutUncertain = false;
+    bool m_needsRecoveryModeset = false;
     uint64_t m_directScanoutFrames = 0, m_overlayFrames = 0;
 
     bool m_enabled = false;

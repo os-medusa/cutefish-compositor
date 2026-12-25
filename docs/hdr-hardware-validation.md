@@ -18,6 +18,14 @@ monitor's OSD is not a substitute for proving the full display path.
   settings. Record the GPU and driver, kernel, display model, cable/input,
   resolution and refresh rate. Start with one active connector. Keep an SDR
   display available to plug in for the mixed-output / fallback check.
+- Before touching a mode, inspect the advertised capabilities of the chosen
+  connector, for example `cutefish-displayctl edid /sys/class/drm/card1-eDP-1/edid --json`
+  (substitute the real connector). A saved binary EDID works offline too; no
+  running compositor or D-Bus session is needed. Only capability flags and
+  optional CTA desired luminances are printed, not serials or raw EDID.
+  `advertisesRgbHdr10: true` means the sink advertised PQ with static metadata
+  type 1 and BT.2020 RGB; it says nothing about active output, link depth,
+  measured panel luminance or KMS support. A null flag means unknown, not SDR-only.
 - With no confirmed HDR preference, verify SDR first. Start the test
   native session normally; use the physical ID reported by the display CLI
   and run `cutefish-displayctl hdr preview <physical-id> on 203`. Confirm

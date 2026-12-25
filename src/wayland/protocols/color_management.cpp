@@ -55,12 +55,13 @@ constexpr Transfer transfers[] = {
     {WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG, ColorTransfer::Hlg, 50,1000,203},
     {WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_BT1886, ColorTransfer::Bt1886, 100,100,100},
     {WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22, ColorTransfer::Gamma22, 2000,80,80},
+    {WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR, ColorTransfer::Linear, 2000,80,80},
 };
 
 // All parameters, including independent content light levels, affect identity.
 // Records with client-supplied parameters occupy storage only while referenced.
 // The 32-bit v1 identity may be recycled once no resource uses that record.
-using Key = std::tuple<ColorPrimaries, ColorTransfer, uint32_t, uint32_t, uint32_t, uint32_t>;
+using Key = std::tuple<ColorPrimaries, ColorTransfer, uint32_t, uint32_t, uint32_t, uint32_t, uint32_t>;
 struct Record;
 std::map<Key,std::weak_ptr<Record>> &records()
 {
@@ -80,13 +81,13 @@ struct Record {
 };
 std::shared_ptr<Record> recordFor(const ColorDescription &c)
 {
-    Key key{c.primaries, c.transfer, c.maxCll, c.maxFall, c.masteringMax, c.referenceWhite};
+    Key key{c.primaries, c.transfer, c.maxCll, c.maxFall, c.masteringMax, c.referenceWhite, c.powerExponentE4};
     if (auto found = records().find(key); found != records().end())
         if (auto record = found->second.lock())
             return record;
     // Plain named encodings keep stable small IDs even between requests.
     uint32_t id = 1 + 32 * uint32_t(c.primaries) + uint32_t(c.transfer);
-    if (c.maxCll || c.maxFall || c.masteringMax || c.referenceWhite) {
+    if (c.maxCll || c.maxFall || c.masteringMax || c.referenceWhite || c.powerExponentE4) {
         static uint32_t serial = 256;
         do {
             id = serial++;
@@ -110,6 +111,17 @@ struct Description {
     bool information;
 };
 
+// A parameterized power curve has the default primary luminances (0.2/80/80).
+// No named transfer implies this curve: tf_power is the exact wire description.
+constexpr Transfer powerDefaults {0, ColorTransfer::Power, 2000, 80, 80};
+const Transfer *wireTransfer(const ColorDescription &c)
+{
+    if (c.transfer == ColorTransfer::Power && ColorDescription::validPowerExponent(c.powerExponentE4))
+        return &powerDefaults;
+    auto *t = std::ranges::find(transfers, c.transfer, &Transfer::value);
+    return t == std::end(transfers) ? nullptr : t;
+}
+
 void getInformation(wl_client *client, wl_resource *resource, uint32_t id)
 {
     const auto &description = *getUserDataAs<Description>(resource);
@@ -132,17 +144,15 @@ void getInformation(wl_client *client, wl_resource *resource, uint32_t id)
     // Only output/preferred records expose info; source-only Windows-scRGB
     // records have already been rejected above. Never invent unknown TFs.
     const auto *p = std::ranges::find(primaries, description.color.primaries, &Primaries::value);
-    const auto *t = std::ranges::find(transfers, description.color.transfer, &Transfer::value);
-    if (p == std::end(primaries) || t == std::end(transfers)) {
-        wl_client_post_implementation_error(client, "unrepresentable output color description");
-        wl_resource_destroy(info);
-        return;
-    }
+    const auto *t = wireTransfer(description.color); // checked before ready
     const auto &xy = p->xy;
     wp_image_description_info_v1_send_primaries(
             info, xy[0],xy[1],xy[2],xy[3],xy[4],xy[5],xy[6],xy[7]);
     wp_image_description_info_v1_send_primaries_named(info, p->wire);
-    wp_image_description_info_v1_send_tf_named(info, t->wire);
+    if (t->value == ColorTransfer::Power)
+        wp_image_description_info_v1_send_tf_power(info, description.color.powerExponentE4);
+    else
+        wp_image_description_info_v1_send_tf_named(info, t->wire);
     const auto white = description.color.referenceWhite;
     wp_image_description_info_v1_send_luminances(info, t->minimum, t->maximum,
                                                 white ? white : t->reference);
@@ -169,6 +179,14 @@ void sendDescription(wl_client *client, uint32_t id, std::optional<ColorDescript
     if (!resource) {
         wl_client_post_no_memory(client);
         return;
+    }
+    // get_information must succeed for every ready output/preferred object.
+    // Do not disconnect a v1 client merely because the output moved to a
+    // description this implementation cannot communicate at its bound version.
+    if (color && information && (!wireTransfer(*color)
+        || std::ranges::find(primaries, color->primaries, &Primaries::value) == std::end(primaries))) {
+        color.reset();
+        cause = WP_IMAGE_DESCRIPTION_V1_CAUSE_LOW_VERSION;
     }
     const auto record = color ? recordFor(*color) : nullptr;
     setImplementation(resource, &descriptionImplementation,
@@ -356,6 +374,7 @@ void getFeedback(wl_client *client, wl_resource *, uint32_t id, wl_resource *wir
 struct Params {
     std::optional<ColorPrimaries> primaries;
     std::optional<ColorTransfer> transfer;
+    uint32_t powerExponentE4 = 0;
     std::optional<uint32_t> maxCll;
     std::optional<uint32_t> maxFall;
 };
@@ -381,6 +400,20 @@ void setNamedTransfer(wl_client *, wl_resource *resource, uint32_t value)
                                "transfer function is not supported");
 }
 
+void setTransferPower(wl_client *, wl_resource *resource, uint32_t exponent)
+{
+    auto &params = *getUserDataAs<Params>(resource);
+    if (params.transfer)
+        alreadySet(resource);
+    else if (!ColorDescription::validPowerExponent(exponent))
+        wl_resource_post_error(resource, WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INVALID_TF,
+                               "power exponent is outside [1.0, 10.0]");
+    else {
+        params.transfer = ColorTransfer::Power;
+        params.powerExponentE4 = exponent;
+    }
+}
+
 void setNamedPrimaries(wl_client *, wl_resource *resource, uint32_t value)
 {
     auto &params = *getUserDataAs<Params>(resource);
@@ -401,7 +434,7 @@ void unsupportedParams(wl_resource *resource)
 {
     wl_resource_post_error(resource,
                            WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_UNSUPPORTED_FEATURE,
-                           "only named primaries and transfer functions are supported");
+                           "image description parameter is not supported");
 }
 
 void setMaxCll(wl_client *, wl_resource *resource, uint32_t value)
@@ -432,7 +465,10 @@ void makeDescription(wl_client *client, wl_resource *resource, uint32_t id)
         return;
     }
 
-    const auto maximum = std::ranges::find(transfers, *params.transfer, &Transfer::value)->maximum;
+    ColorDescription color{*params.primaries, *params.transfer, params.maxCll.value_or(0),
+                           params.maxFall.value_or(0)};
+    color.powerExponentE4 = params.powerExponentE4;
+    const auto maximum = wireTransfer(color)->maximum; // validated by setter
     const auto valid = [maximum](std::optional<uint32_t> n) {
         return !n || (*n > 0 && *n <= maximum);
     };
@@ -452,16 +488,14 @@ void makeDescription(wl_client *client, wl_resource *resource, uint32_t id)
         wl_resource_destroy(resource);
         return;
     }
-    sendDescription(client, id, ColorDescription {*params.primaries, *params.transfer,
-                                               params.maxCll.value_or(0),
-                                               params.maxFall.value_or(0)}, false);
+    sendDescription(client, id, color, false);
     wl_resource_destroy(resource);
 }
 
 const struct wp_image_description_creator_params_v1_interface paramsImplementation = {
     makeDescription,
     setNamedTransfer,
-    [](wl_client *, wl_resource *r, uint32_t) { unsupportedParams(r); },
+    setTransferPower,
     setNamedPrimaries,
     [](wl_client *, wl_resource *r, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t, int32_t,
        int32_t) { unsupportedParams(r); },
@@ -515,6 +549,7 @@ void bind(wl_client *client, void *capabilities, uint32_t, uint32_t id)
     wl_resource_set_implementation(resource, &managerImplementation, capabilities, nullptr);
     wp_color_manager_v1_send_supported_intent(resource, WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
     wp_color_manager_v1_send_supported_feature(resource, WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC);
+    wp_color_manager_v1_send_supported_feature(resource, WP_COLOR_MANAGER_V1_FEATURE_SET_TF_POWER);
     if (capabilities)
         wp_color_manager_v1_send_supported_feature(resource, WP_COLOR_MANAGER_V1_FEATURE_WINDOWS_SCRGB);
     for (auto &tf : transfers)

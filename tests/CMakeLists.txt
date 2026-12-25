@@ -16,6 +16,7 @@ function(cutefish_add_test name)
     add_test(NAME ${name} COMMAND ${name})
 endfunction()
 
+cutefish_add_test(output_luminance_test)
 cutefish_add_test(main_loop_test cutefish-toolkit-host)
 cutefish_add_test(headless_backend_test cutefish-headless)
 add_executable(pipewire_reconnect_test pipewire_reconnect_test.cpp)
@@ -250,6 +251,10 @@ target_sources(native_display_delegate_test PRIVATE
 cutefish_add_test(display_configuration_controller_test cutefish-display)
 target_sources(display_configuration_controller_test PRIVATE
     fake_native_display_delegate.cpp fake_native_display_delegate.h)
+add_executable(output_color_pipeline_test output_color_pipeline_test.cpp)
+target_include_directories(output_color_pipeline_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_link_libraries(output_color_pipeline_test PRIVATE GTest::gtest_main)
+add_test(NAME output_color_pipeline_test COMMAND output_color_pipeline_test)
 cutefish_add_test(night_light_test cutefish-display)
 cutefish_add_test(display_config_service_test cutefish-display-ipc)
 target_sources(display_config_service_test PRIVATE
@@ -271,6 +276,13 @@ target_link_libraries(cutefish-presentation-client PRIVATE cutefish-protocols Pk
 
 cutefish_add_test(drm_output_test cutefish-backend cutefish-compositor-core PkgConfig::WaylandClient)
 target_sources(drm_output_test PRIVATE fake_drm_device.cpp)
+if(Lcms2_FOUND)
+    cutefish_add_test(icc_profile_test cutefish-render PkgConfig::Lcms2)
+    cutefish_add_test(icc_display_pass_test cutefish-render PkgConfig::Lcms2)
+    set_tests_properties(icc_display_pass_test PROPERTIES ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;EGL_PLATFORM=surfaceless")
+    target_link_libraries(drm_output_test PRIVATE PkgConfig::Lcms2)
+    target_compile_definitions(drm_output_test PRIVATE CUTEFISH_TEST_ICC=1)
+endif()
 set_tests_properties(drm_output_test PROPERTIES TIMEOUT 60 ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;EGL_PLATFORM=surfaceless")
 
 cutefish_add_test(window_visual_test cutefish-decoration)

@@ -1482,14 +1482,15 @@ bool CompositorShell::initDisplay()
     }
 
     m_nightLight = std::make_unique<display::NightLight>(
-            [this](const render::ColorTransform &transform) {
-                m_displayRuntime->setColorTransform(transform);
+            [this](const render::OutputColorRequest &request) {
+                m_displayRuntime->setOutputColorRequest(request);
             });
     m_displayService = std::make_unique<display::ipc::DisplayConfigService>(
             &m_displayManager, m_displayController.get(),
             base::dbus::Connection::session(core::mainLoop()), [this] {
                 return !m_session || m_session->isActive();
             });
+    m_displayService->setSdrIccReader([this](const auto &id) { return m_displayRuntime->getSdrIccState(id); });
     m_displayService->setHdrHandlers(
             [this](const auto &id) { return m_displayRuntime->getHdrState(id); },
             [this](const auto &id, bool enabled) {

@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <optional>
 #include <string>
 
 namespace cutefish::display {
@@ -25,6 +26,15 @@ struct HdrOutputState {
     int peakLuminance = 0;
     // Depth of the committed render framebuffer, NOT measured wire/link depth.
     int scanoutBitsPerChannel = 0;
+
+    // Headroom of the active PQ *render target*. The renderer may use an EDID
+    // content-luminance hint or a fallback. Neither is a panel measurement.
+    [[nodiscard]] std::optional<double> targetHeadroom() const
+    {
+        if (!active || referenceWhite <= 0 || peakLuminance < referenceWhite || peakLuminance > 10000)
+            return std::nullopt;
+        return double(peakLuminance) / referenceWhite;
+    }
 };
 
 struct HdrRequestResult {

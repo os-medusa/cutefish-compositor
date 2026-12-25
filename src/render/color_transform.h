@@ -6,7 +6,8 @@
 
 namespace cutefish::render {
 
-// Applied to the encoded values the display is sent, after composition.
+// Per-channel RGB gains. An OutputColorRequest names the domain; the existing
+// renderer and DRM executors accept only gains on encoded output values.
 struct ColorTransform {
     float red = 1;
     float green = 1;

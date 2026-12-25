@@ -11,6 +11,9 @@
 namespace cutefish::display {
 
 struct EdidHdrCapabilities {
+    // False for incomplete or invalid EDID color data. Positive flags are
+    // never retained from a partial collection. This is sink metadata only.
+    bool complete = false;
     bool pq = false;
     bool hlg = false;  // EDID capability, not a promise of an HLG output transform.
     bool bt2020Ycc = false;
@@ -22,7 +25,7 @@ struct EdidHdrCapabilities {
     std::optional<double> desiredMaxFrameAverageLuminance;
     std::optional<double> desiredMinLuminance;
 
-    bool supportsHdr10() const { return pqWithStaticMetadataType1 && bt2020Rgb; }
+    bool supportsHdr10() const { return complete && pqWithStaticMetadataType1 && bt2020Rgb; }
 };
 
 // Empty when the block is missing, has no EDID header or fails its checksum.

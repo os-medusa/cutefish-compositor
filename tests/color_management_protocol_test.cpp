@@ -194,13 +194,15 @@ protected:
     struct Result {
         uint32_t id = 0;
         bool failed = false;
+        uint32_t cause = 0;
     };
 
     void observeImage(wp_image_description_v1 *image, Result &result)
     {
         static const wp_image_description_v1_listener listener = {
-            [](void *data, wp_image_description_v1 *, uint32_t, const char *) {
+            [](void *data, wp_image_description_v1 *, uint32_t cause, const char *) {
                 static_cast<Result *>(data)->failed = true;
+                static_cast<Result *>(data)->cause = cause;
             },
             [](void *data, wp_image_description_v1 *, uint32_t identity) {
                 static_cast<Result *>(data)->id = identity;
@@ -221,6 +223,14 @@ protected:
             wp_image_description_creator_params_v1_set_max_cll(params, maxCll);
         if (maxFall)
             wp_image_description_creator_params_v1_set_max_fall(params, maxFall);
+        return wp_image_description_creator_params_v1_create(params);
+    }
+
+    wp_image_description_v1 *powerDescription(uint32_t e)
+    {
+        auto *params = wp_color_manager_v1_create_parametric_creator(manager);
+        wp_image_description_creator_params_v1_set_tf_power(params, e);
+        wp_image_description_creator_params_v1_set_primaries_named(params, WP_COLOR_MANAGER_V1_PRIMARIES_SRGB);
         return wp_image_description_creator_params_v1_create(params);
     }
 
@@ -254,17 +264,97 @@ protected:
 TEST_F(ColorManagementProtocolTest, AdvertisesOnlyImplementedNamedEncodings)
 {
     EXPECT_EQ(intents, std::vector<uint32_t> {WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL});
-    EXPECT_EQ(features, std::vector<uint32_t> {WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC});
+    EXPECT_EQ(features, (std::vector<uint32_t> {WP_COLOR_MANAGER_V1_FEATURE_PARAMETRIC,
+                                                WP_COLOR_MANAGER_V1_FEATURE_SET_TF_POWER}));
     EXPECT_EQ(transfers, (std::vector<uint32_t> {WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_SRGB,
                                                 WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_ST2084_PQ,
                                                 WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_HLG,
                                                 WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_BT1886,
-                                                WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22}));
+                                                WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22,
+                                                WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_EXT_LINEAR}));
     EXPECT_EQ(primaries, (std::vector<uint32_t> {WP_COLOR_MANAGER_V1_PRIMARIES_SRGB,
                                                 WP_COLOR_MANAGER_V1_PRIMARIES_BT2020,
                                                 WP_COLOR_MANAGER_V1_PRIMARIES_DISPLAY_P3,
                                                 WP_COLOR_MANAGER_V1_PRIMARIES_DCI_P3}));
     EXPECT_EQ(model->colorDescription(), kSdr);
+}
+
+TEST_F(ColorManagementProtocolTest, PowerDescriptionsPreservePrecisionIdentityAndCommitSemantics)
+{
+    surfaceColor = wp_color_manager_v1_get_surface(manager, surface);
+    const uint32_t exponents[] = {10000, 22345, 22345, 22346, 100000};
+    Result result[5];
+    wp_image_description_v1 *images[5];
+    for (int i = 0; i < 5; ++i) {
+        images[i] = powerDescription(exponents[i]);
+        observeImage(images[i], result[i]);
+    }
+    ASSERT_GE(roundtrip(), 0);
+    for (const auto &r : result) ASSERT_NE(r.id, 0u);
+    EXPECT_EQ(result[1].id, result[2].id);
+    EXPECT_NE(result[1].id, result[3].id);
+    EXPECT_NE(result[0].id, result[4].id);
+    wp_color_management_surface_v1_set_image_description(surfaceColor, images[1],
+            WP_COLOR_MANAGER_V1_RENDER_INTENT_PERCEPTUAL);
+    for (auto *image : images) wp_image_description_v1_destroy(image);
+    ASSERT_GE(roundtrip(), 0);
+    EXPECT_EQ(model->colorDescription(), kSdr);
+    wl_surface_commit(surface);
+    ASSERT_GE(roundtrip(), 0);
+    EXPECT_EQ(model->colorDescription().transfer, render::ColorTransfer::Power);
+    EXPECT_EQ(model->colorDescription().powerExponentE4, 22345u);
+}
+
+class InvalidPowerExponentTest : public ColorManagementProtocolTest,
+                                 public testing::WithParamInterface<uint32_t> {};
+TEST_P(InvalidPowerExponentTest, RejectsInvalidExponent)
+{
+    auto *params = wp_color_manager_v1_create_parametric_creator(manager);
+    wp_image_description_creator_params_v1_set_tf_power(params, GetParam());
+    EXPECT_LT(roundtrip(), 0);
+    EXPECT_EQ(wl_display_get_protocol_error(client, nullptr, nullptr),
+              WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_INVALID_TF);
+    wl_proxy_destroy(reinterpret_cast<wl_proxy *>(params));
+}
+INSTANTIATE_TEST_SUITE_P(Bounds, InvalidPowerExponentTest, testing::Values(0u, 9999u, 100001u));
+
+class DuplicateTransferTest : public ColorManagementProtocolTest,
+                              public testing::WithParamInterface<bool> {};
+TEST_P(DuplicateTransferTest, NamedAndPowerShareOneSlot)
+{
+    auto *params = wp_color_manager_v1_create_parametric_creator(manager);
+    if (GetParam()) wp_image_description_creator_params_v1_set_tf_power(params, 22000);
+    wp_image_description_creator_params_v1_set_tf_named(params, WP_COLOR_MANAGER_V1_TRANSFER_FUNCTION_GAMMA22);
+    if (!GetParam()) wp_image_description_creator_params_v1_set_tf_power(params, 22000);
+    EXPECT_LT(roundtrip(), 0);
+    EXPECT_EQ(wl_display_get_protocol_error(client, nullptr, nullptr),
+              WP_IMAGE_DESCRIPTION_CREATOR_PARAMS_V1_ERROR_ALREADY_SET);
+    wl_proxy_destroy(reinterpret_cast<wl_proxy *>(params));
+}
+INSTANTIATE_TEST_SUITE_P(BothOrders, DuplicateTransferTest, testing::Bool());
+
+TEST_F(ColorManagementProtocolTest, UnrepresentableOutputSnapshotFailsWithoutDisconnect)
+{
+    bindOutputAndFeedback();
+    // No wire representation for this internal curve with its clamped domain.
+    outputModel.colorDescription.transfer = render::ColorTransfer::Gamma26;
+    updateOutputGlobal(outputGlobal, &outputModel);
+    auto *image = wp_color_management_output_v1_get_image_description(colorOutput);
+    Result result;
+    observeImage(image, result);
+    ASSERT_GE(roundtrip(), 0);
+    EXPECT_TRUE(result.failed);
+    EXPECT_EQ(result.cause, WP_IMAGE_DESCRIPTION_V1_CAUSE_LOW_VERSION);
+    EXPECT_EQ(result.id, 0u);
+    wp_image_description_v1_destroy(image);
+    outputModel.colorDescription = kSdr;
+    updateOutputGlobal(outputGlobal, &outputModel);
+    auto *sdr = wp_color_management_output_v1_get_image_description(colorOutput);
+    Result recovered;
+    observeImage(sdr, recovered);
+    ASSERT_GE(roundtrip(), 0);
+    EXPECT_NE(recovered.id, 0u);
+    wp_image_description_v1_destroy(sdr);
 }
 
 TEST_F(ColorManagementProtocolTest, PqDescriptionIsCopiedAndOnlyAppliedOnSurfaceCommit)
@@ -467,7 +557,7 @@ TEST_F(ColorManagementProtocolTest, OutputInfoSeparatesPqCodingRangeFromTargetPe
     observeImage(image, ready);
     ASSERT_GE(roundtrip(), 0);
     ASSERT_NE(ready.id, 0u);
-    struct Info { bool done = false; uint32_t coding = 0, ref = 0, target = 0; } received;
+    struct Info { bool done = false; uint32_t coding = 0, ref = 0, target = 0, exponent = 0; } received;
     auto *info = wp_image_description_v1_get_information(image);
     static const wp_image_description_info_v1_listener infoListener {
         .done = [](void *x, wp_image_description_info_v1 *i) {
@@ -478,7 +568,9 @@ TEST_F(ColorManagementProtocolTest, OutputInfoSeparatesPqCodingRangeFromTargetPe
         .primaries = [](void *, wp_image_description_info_v1 *, int32_t,int32_t,int32_t,int32_t,
                         int32_t,int32_t,int32_t,int32_t) {},
         .primaries_named = [](void *, wp_image_description_info_v1 *, uint32_t) {},
-        .tf_power = nullptr,
+        .tf_power = [](void *x, wp_image_description_info_v1 *, uint32_t exponent) {
+            static_cast<Info *>(x)->exponent = exponent;
+        },
         .tf_named = [](void *, wp_image_description_info_v1 *, uint32_t) {},
         .luminances = [](void *x, wp_image_description_info_v1 *, uint32_t, uint32_t max, uint32_t ref) {
             static_cast<Info *>(x)->coding = max;
@@ -523,7 +615,31 @@ TEST_F(ColorManagementProtocolTest, OutputInfoSeparatesPqCodingRangeFromTargetPe
     EXPECT_EQ(updated.ref, 300u);
     EXPECT_EQ(updated.target, 650u);
 
-    const auto high = outputModel.colorDescription;
+    // Image info and preferred-parametric are usable for an exact power curve.
+    auto original = outputModel.colorDescription;
+    outputModel.colorDescription = {render::ColorPrimaries::DisplayP3, render::ColorTransfer::Power};
+    outputModel.colorDescription.powerExponentE4 = 21999;
+    updateOutputGlobal(outputGlobal, &outputModel);
+    auto *power = wp_color_management_surface_feedback_v1_get_preferred_parametric(feedback);
+    Result powerReady;
+    observeImage(power, powerReady);
+    ASSERT_GE(roundtrip(), 0);
+    ASSERT_NE(powerReady.id, 0u);
+    Info powerInfo;
+    auto *exactInfo = wp_image_description_v1_get_information(power);
+    wp_image_description_info_v1_add_listener(exactInfo, &infoListener, &powerInfo);
+    ASSERT_GE(roundtrip(), 0);
+    EXPECT_TRUE(powerInfo.done);
+    EXPECT_EQ(powerInfo.exponent, 21999u);
+    EXPECT_EQ(powerInfo.ref, 80u);
+    EXPECT_EQ(powerInfo.coding, 80u);
+    const auto powerA = outputModel.colorDescription;
+    auto powerB = powerA;
+    powerB.powerExponentE4 = 22000;
+    EXPECT_EQ(render::commonOutputEncoding(powerA, powerB), kSdr);
+    wp_image_description_v1_destroy(power);
+
+    const auto high = original;
     auto low = high;
     low.referenceWhite = 140;
     low.masteringMax = 1000;

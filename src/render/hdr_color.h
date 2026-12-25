@@ -202,6 +202,14 @@ inline Rgba toWorking(const Rgba &encoded, ColorDescription description, OutputC
         case ColorTransfer::Gamma22: rgb[i]=std::pow(x,2.2)*white; break;
         case ColorTransfer::Gamma24: rgb[i]=std::pow(x,2.4)*white; break;
         case ColorTransfer::Gamma26: rgb[i]=std::pow(x,2.6)*white; break;
+        case ColorTransfer::Power: {
+            // Preserve signed, unassociated light until after the matrix and
+            // premultiplication. Bound numerical overflow before matrix products;
+            // 1e30 exceeds FP16 even after its smallest nonzero alpha.
+            const auto optical = std::pow(std::abs(component), description.powerExponentE4/10000.)*white;
+            rgb[i] = std::copysign(std::min(optical, 1e30), component);
+            break;
+        }
         case ColorTransfer::Bt1886: {
             // Reference monitor LW=100 and LB=.01 cd/m², normalized to signal white.
             const double b=std::pow(.0001,1./2.4);
@@ -223,6 +231,9 @@ inline Rgba toWorking(const Rgba &encoded, ColorDescription description, OutputC
     }
     const double peak=hdrOutput ? peakNits : kSdrPeak;
     rgb=mapSource(rgb,sourceShoulder(description,peak,hdrOutput?referenceWhiteNits:0.),peak/kNitsPerUnit);
+    if (description.transfer == ColorTransfer::Power)
+        return {std::clamp(rgb[0]*alpha,-65504.,65504.), std::clamp(rgb[1]*alpha,-65504.,65504.),
+                std::clamp(rgb[2]*alpha,-65504.,65504.), alpha};
     return {rgb[0]*alpha,rgb[1]*alpha,rgb[2]*alpha,alpha};
 }
 

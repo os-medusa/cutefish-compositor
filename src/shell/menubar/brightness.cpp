@@ -6,8 +6,6 @@
 
 #include <algorithm>
 
-#include "shell/common/service_owner.h"
-
 namespace cutefish::shell {
 
 namespace dbus = base::dbus;
@@ -16,37 +14,56 @@ Brightness::Brightness(dbus::Connection *bus)
     : m_proxy(bus, "org.cutefish.Services", "/org/cutefish/Services/Brightness", "org.cutefish.Services.Brightness")
 {
     m_changed = m_proxy.onSignal("brightnessChanged", [this](const dbus::Message &) { refresh(); });
-    m_owner = followServiceOwner(bus, "org.cutefish.Services", [this] { refresh(); });
+    if (bus) {
+        m_owner = bus->watchName("org.cutefish.Services", [this](const std::string &owner) {
+            const auto previous = m_state.percent();
+            m_state.ownerChanged(!owner.empty());
+            notify(previous);
+            if (!owner.empty())
+                refresh();
+        });
+    }
 }
 
 void Brightness::refresh()
 {
-    m_calls.track([&](std::function<void()> finished) {
-        return m_proxy.getAllAsync([this, finished](const dbus::Reply &reply) {
+    const auto version = m_state.beginRead();
+    if (!version)
+        return;
+    m_calls.track([this, version](std::function<void()> finished) {
+        return m_proxy.getAllAsync([this, version, finished](const dbus::Reply &reply) {
+            const auto previous = m_state.percent();
+            std::optional<bool> enabled;
+            std::optional<int32_t> percent;
             if (const auto properties = reply.value<dbus::VariantMap>()) {
-                const auto find = [&properties](const char *name) {
-                    const auto it = properties->find(name);
-                    return it == properties->end() ? dbus::Variant() : it->second;
-                };
-                const int value = find("brightness").value<int32_t>();
-                const bool enabled = find("brightnessEnabled").value<bool>();
-                if (m_value != value) {
-                    m_value = value;
-                    valueChanged();
-                }
-                if (m_enabled != enabled) {
-                    m_enabled = enabled;
-                    enabledChanged();
-                }
+                if (auto it = properties->find("brightnessEnabled"); it != properties->end())
+                    enabled = it->second.get<bool>();
+                if (auto it = properties->find("brightness"); it != properties->end())
+                    percent = it->second.get<int32_t>();
             }
+            m_state.completeRead(*version, enabled, percent);
+            notify(previous);
             finished();
         });
     });
 }
 
+void Brightness::notify(std::optional<int> previous)
+{
+    const auto current = m_state.percent();
+    // Both properties already reflect the same observation inside either signal.
+    if (previous.value_or(0) != current.value_or(0))
+        valueChanged();
+    if (previous.has_value() != current.has_value())
+        enabledChanged();
+}
+
 void Brightness::setValue(int value)
 {
-    m_proxy.send("setValue", int32_t(value));
+    // Core owns the actual logind backlight or DDC/CI path. Sending a request
+    // is not physical readback: wait for Core's next reported percentage.
+    if (m_state.canRequest(value))
+        m_proxy.send("setValue", int32_t(value));
 }
 
 KeyboardBrightness::KeyboardBrightness(dbus::Connection *bus)

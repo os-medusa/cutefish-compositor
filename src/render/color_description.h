@@ -10,7 +10,7 @@ namespace cutefish::render {
 
 enum class ColorPrimaries { Srgb, Bt2020, DisplayP3, DciP3 };
 enum class ColorTransfer {
-    Srgb, Pq, Linear, Hlg, Gamma22, Gamma24, Gamma26, Bt1886, Scrgb
+    Srgb, Pq, Linear, Hlg, Gamma22, Gamma24, Gamma26, Bt1886, Scrgb, Power
 }; // Linear is relative; Windows-scRGB is absolute linear, 1.0 = 80 cd/m².
 
 struct ColorDescription {
@@ -23,6 +23,13 @@ struct ColorDescription {
     // Target description supplied by the compositor; zero uses the TF default.
     uint32_t referenceWhite = 0;
 
+    // Pure, signed electrical-to-optical power curve; exponent in wire units.
+    uint32_t powerExponentE4 = 0;
+    static constexpr bool validPowerExponent(uint32_t value)
+    {
+        return value >= 10000 && value <= 100000;
+    }
+
     bool operator==(const ColorDescription &) const = default;
 };
 
@@ -31,7 +38,8 @@ inline ColorDescription commonOutputEncoding(ColorDescription a, ColorDescriptio
 {
     if (a == b)
         return a;
-    if (a.transfer != b.transfer || a.primaries != b.primaries)
+    if (a.transfer != b.transfer || a.primaries != b.primaries
+        || a.powerExponentE4 != b.powerExponentE4)
         return {};
     const auto peak = [](ColorDescription c) -> uint32_t {
         return c.masteringMax ? c.masteringMax : c.transfer == ColorTransfer::Pq ? 10000 : 80;

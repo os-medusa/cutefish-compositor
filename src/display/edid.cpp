@@ -4,7 +4,6 @@
 
 #include "display/edid.h"
 
-#include <algorithm>
 #include <cmath>
 #include <cstdint>
 
@@ -61,76 +60,162 @@ std::optional<double> maxLuminance(uint8_t code)
     return code ? std::optional(50.0 * std::exp2(double(code) / 32.0)) : std::nullopt;
 }
 
-// CTA-861 CTA extension data blocks. Do not use a partially parsed extension
-// if a length crosses the boundary of the detailed timings or checksum.
-std::optional<EdidHdrCapabilities> readCta(std::string_view block)
+// The same CTA Data Block Collection occurs in EDID extension 0x02 and
+// in DisplayID's 0x81 data block. It never includes the CTA extension header.
+bool readCtaCollection(std::string_view blocks, EdidHdrCapabilities &result, bool firstExtension = false)
 {
-    constexpr uint8_t kCta = 0x02;
-    constexpr uint8_t kExtendedTag = 7;
-    constexpr uint8_t kColorimetry = 0x05;
-    constexpr uint8_t kHdrStaticMetadata = 0x06;
-    const size_t end = byte(block, 2);
-    if (byte(block, 0) != kCta || byte(block, 1) < 3 || end < 4 || end > 127
-        || !validChecksum(block))
-        return std::nullopt;
-
-    EdidHdrCapabilities result;
-    for (size_t offset = 4; offset < end;) {
-        const uint8_t header = byte(block, offset++);
+    const size_t collectionSize = blocks.size();
+    while (!blocks.empty()) {
+        const unsigned header = byte(blocks, 0);
+        blocks.remove_prefix(1);
+        if (header == 0)
+            return blocks.find_first_not_of('\0') == std::string_view::npos;
         const size_t length = header & 31;
-        if (length > end - offset)
-            return std::nullopt;
-        const auto payload = block.substr(offset, length);
-        offset += length;
-        if ((header >> 5) != kExtendedTag || length < 3)
+        if (length > blocks.size())
+            return false;
+        const auto payload = blocks.substr(0, length);
+        blocks.remove_prefix(length);
+        if ((header >> 5) != 7)
             continue;
-        if (byte(payload, 0) == kColorimetry) {
+        if (payload.empty())
+            return false;
+        switch (byte(payload, 0)) {
+        case 0x78: // The sole allowed HF-EEODB location; count handled by readHdr().
+            if (!firstExtension || length != 2 || blocks.size() + length + 1 != collectionSize
+                || byte(payload, 1) == 0)
+                return false;
+            break;
+        case 0x05: // Colorimetry Data Block
+            if (length < 3)
+                return false;
             result.bt2020Rgb |= (byte(payload, 1) & 0x80) != 0;
-            result.bt2020Ycc |= (byte(payload, 1) & 0x40) != 0; // Non-constant luminance.
-        } else if (byte(payload, 0) == kHdrStaticMetadata) {
+            result.bt2020Ycc |= (byte(payload, 1) & 0x40) != 0;
+            break;
+        case 0x06: { // HDR Static Metadata Data Block (CTA-861.3)
+            if (length < 3)
+                return false;
             const bool pq = (byte(payload, 1) & 0x04) != 0;
             const bool type1 = (byte(payload, 2) & 0x01) != 0;
             result.pq |= pq;
             result.hlg |= (byte(payload, 1) & 0x08) != 0;
             result.staticMetadataType1 |= type1;
-            // The two capabilities must come from the same metadata block.
-            if (pq && type1 && !result.pqWithStaticMetadataType1) {
-                result.pqWithStaticMetadataType1 = true;
-                if (length >= 4)
-                    result.desiredMaxLuminance = maxLuminance(byte(payload, 3));
-                if (length >= 5)
-                    result.desiredMaxFrameAverageLuminance = maxLuminance(byte(payload, 4));
-                if (length >= 6 && result.desiredMaxLuminance && byte(payload, 5)) {
-                    const double relative = double(byte(payload, 5)) / 255.0;
-                    result.desiredMinLuminance =
-                            *result.desiredMaxLuminance * relative * relative / 100.0;
-                }
+            // Do not combine PQ from one block with type 1 from another.
+            if (!pq || !type1)
+                break;
+            const auto maximum = length >= 4 ? maxLuminance(byte(payload, 3)) : std::nullopt;
+            const auto average = length >= 5 ? maxLuminance(byte(payload, 4)) : std::nullopt;
+            std::optional<double> minimum;
+            if (length >= 6 && maximum && byte(payload, 5)) {
+                const double fraction = double(byte(payload, 5)) / 255.0;
+                minimum = *maximum * fraction * fraction / 100.0;
             }
+            // A repeated block can omit optional hints (e.g. CTA versus
+            // embedded CTA). Keep the richer whole block if one is a subset
+            // of the other. Never splice inconsistent/incomparable targets.
+            if (result.pqWithStaticMetadataType1) {
+                const auto matches = [](const auto &hint, const auto &other) {
+                    return !hint || hint == other;
+                };
+                if (matches(maximum, result.desiredMaxLuminance)
+                    && matches(average, result.desiredMaxFrameAverageLuminance)
+                    && matches(minimum, result.desiredMinLuminance))
+                    break;
+                if (!matches(result.desiredMaxLuminance, maximum)
+                    || !matches(result.desiredMaxFrameAverageLuminance, average)
+                    || !matches(result.desiredMinLuminance, minimum))
+                    return false;
+            }
+            result.pqWithStaticMetadataType1 = true;
+            result.desiredMaxLuminance = maximum;
+            result.desiredMaxFrameAverageLuminance = average;
+            result.desiredMinLuminance = minimum;
+            break;
+        }
+        default:
+            break;
         }
     }
-    return result;
+    return true;
+}
+
+bool readDisplayId(std::string_view extension, EdidHdrCapabilities &result)
+{
+    // DisplayID v1.3 Appendix C and v2.0 sec. 4.10: the 0x81 block
+    // contains CTA blocks directly, not a recursively embedded EDID.
+    const unsigned version = byte(extension, 1);
+    if (version != 0x13 && (version >> 4) != 2)
+        return false;
+    const size_t bytes = byte(extension, 2);
+    // Bytes 1..4 are the DisplayID header, followed by data and its own
+    // checksum. Do not consume the independent EDID checksum at byte 127.
+    if (bytes > 121 || !validChecksum(extension.substr(1, 4 + bytes + 1)))
+        return false;
+    auto blocks = extension.substr(5, bytes);
+    while (!blocks.empty()) {
+        if (blocks.size() < 3 || (byte(blocks, 0) == 0 && byte(blocks, 2) == 0))
+            return blocks.find_first_not_of('\0') == std::string_view::npos; // DisplayID filler.
+        const unsigned tag = byte(blocks, 0);
+        const unsigned revisionAndFlags = byte(blocks, 1);
+        const size_t length = byte(blocks, 2);
+        blocks.remove_prefix(3);
+        if (length > blocks.size())
+            return false;
+        if (tag == 0x81 && (revisionAndFlags != 0
+                            || !readCtaCollection(blocks.substr(0, length), result)))
+            return false;
+        blocks.remove_prefix(length);
+    }
+    return true;
 }
 
 EdidHdrCapabilities readHdr(std::string_view edid)
 {
     EdidHdrCapabilities result;
-    const size_t extensions = std::min<size_t>(byte(edid, 126), edid.size() / 128 - 1);
-    for (size_t i = 1; i <= extensions; ++i) {
-        const auto cta = readCta(edid.substr(i * 128, 128));
-        if (!cta)
-            continue;
-        result.bt2020Rgb |= cta->bt2020Rgb;
-        result.pq |= cta->pq;
-        result.hlg |= cta->hlg;
-        result.bt2020Ycc |= cta->bt2020Ycc;
-        result.staticMetadataType1 |= cta->staticMetadataType1;
-        if (cta->pqWithStaticMetadataType1 && !result.pqWithStaticMetadataType1) {
-            result.pqWithStaticMetadataType1 = true;
-            result.desiredMaxLuminance = cta->desiredMaxLuminance;
-            result.desiredMaxFrameAverageLuminance = cta->desiredMaxFrameAverageLuminance;
-            result.desiredMinLuminance = cta->desiredMinLuminance;
+    size_t count = byte(edid, 126);
+    // HDMI Forum EDID Extension Override Data Block: if present, its
+    // official location is the first data block in the first CTA extension.
+    if (count && edid.size() >= 256) {
+        auto first = edid.substr(128, 128);
+        if (byte(first, 0) == 0x02 && byte(first, 1) >= 3 && byte(first, 2) >= 7
+            && byte(first, 4) == 0xe2 && byte(first, 5) == 0x78) {
+            if (!validChecksum(first) || byte(first, 6) == 0)
+                return {};
+            count = byte(first, 6);
         }
     }
+    if (edid.size() != 128 * (count + 1))
+        return {}; // Never infer HDR from a subset or an unadvertised block.
+
+    std::optional<unsigned> displayIdVersion;
+    unsigned displayIdSectionsLeft = 0;
+    for (size_t i = 1; i <= count; ++i) {
+        const auto extension = edid.substr(i * 128, 128);
+        if (!validChecksum(extension))
+            return {};
+        if (byte(extension, 0) == 0x70) {
+            if (!displayIdVersion) {
+                displayIdVersion = byte(extension, 1);
+                displayIdSectionsLeft = byte(extension, 4);
+            } else {
+                if (!displayIdSectionsLeft || byte(extension, 1) != *displayIdVersion
+                    || byte(extension, 4) != 0)
+                    return {};
+                --displayIdSectionsLeft;
+            }
+            if (!readDisplayId(extension, result))
+                return {};
+        } else if (byte(extension, 0) == 0x02 && byte(extension, 1) >= 3) {
+            const size_t end = byte(extension, 2);
+            if (!end)
+                continue; // No data block collection.
+            if (end < 4 || end > 127
+                || !readCtaCollection(extension.substr(4, end - 4), result, i == 1))
+                return {};
+        }
+    }
+    if (displayIdSectionsLeft != 0)
+        return {};
+    result.complete = true;
     return result;
 }
 

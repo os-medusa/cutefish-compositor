@@ -277,6 +277,31 @@ TEST_F(DisplayConfigServiceTest, HdrStateDoesNotClaimARequestIsActive)
     EXPECT_EQ(writes, 2);
 }
 
+TEST_F(DisplayConfigServiceTest, SdrProfileDiagnosticsAreOptionalAndReadOnly)
+{
+    HdrService fixture;
+    ASSERT_TRUE(fixture.installDisplay());
+    ASSERT_TRUE(fixture.service.registerService(kService));
+    const auto read = [&] {
+        return base::json::Value::parse(call("GetOutputColorState").value<std::string>().value_or(""));
+    };
+    const auto old = read();
+    ASSERT_TRUE(old && (*old)["outputs"].size() == 1);
+    EXPECT_TRUE((*old)["outputs"].toArray().front()["sdrIcc"].isNull());
+    fixture.service.setSdrIccReader([&](const auto &id) -> std::optional<display::SdrIccOutputSnapshot> {
+        if (id != fixture.id)
+            return std::nullopt;
+        return display::SdrIccOutputSnapshot{true, false, "pending"};
+    });
+    const auto doc = read();
+    ASSERT_TRUE(doc && (*doc)["outputs"].size() == 1);
+    const auto &row = (*doc)["outputs"].toArray().front();
+    EXPECT_FALSE(row["iccSelectable"].toBool(true));
+    EXPECT_TRUE(row["sdrIcc"]["configured"].toBool());
+    EXPECT_FALSE(row["sdrIcc"]["active"].toBool(true));
+    EXPECT_EQ(row["sdrIcc"]["status"].toString(), "pending");
+}
+
 TEST_F(DisplayConfigServiceTest, ColorDiagnosticsNeverInventPhysicalLinkDepth)
 {
     HdrService hdr;
@@ -295,6 +320,16 @@ TEST_F(DisplayConfigServiceTest, ColorDiagnosticsNeverInventPhysicalLinkDepth)
     EXPECT_TRUE(row["scanoutBitsPerChannel"].isNull());
     EXPECT_TRUE(row["effectiveReferenceWhite"].isNull());
     EXPECT_EQ(row["targetPeakLuminance"].toInt(), 1000);
+    EXPECT_TRUE(row["targetHeadroom"].isNull());
+    state.active = true;
+    state.referenceWhite = 200;
+    const auto active = base::json::Value::parse(call("GetOutputColorState").value<std::string>().value_or(""));
+    ASSERT_TRUE(active);
+    ASSERT_EQ((*active)["outputs"].size(), 1u);
+    const auto activeRow = (*active)["outputs"].toArray().front();
+    ASSERT_TRUE(activeRow["targetHeadroom"].isNumber());
+    EXPECT_DOUBLE_EQ(activeRow["targetHeadroom"].toDouble(), 5.);
+    EXPECT_TRUE(activeRow["linkBitsPerChannel"].isNull());
     EXPECT_TRUE(call("PreviewOutputColor", std::string("stale"), uint64_t(1), uint64_t(0),
                      hdr.id.value(), true, int32_t(203)).isError());
     EXPECT_TRUE(call("PreviewOutputColor", std::string("instance"), uint64_t(1), uint64_t(0),

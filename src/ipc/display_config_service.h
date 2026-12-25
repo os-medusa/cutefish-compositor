@@ -11,6 +11,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -18,6 +19,7 @@
 #include "base/signal.h"
 #include "display/display_configuration_controller.h"
 #include "display/hdr_state.h"
+#include "display/sdr_icc_state.h"
 #include "ipc/display_dbus_types.h"
 
 namespace cutefish::display::ipc {
@@ -47,6 +49,9 @@ public:
     // Effective color can change without a layout revision (for example at DPMS wake).
     void notifyOutputColorChanged(std::string id = {});
 
+    using ReadSdrIcc = std::function<std::optional<SdrIccOutputSnapshot>(const DisplayId &)>;
+    void setSdrIccReader(ReadSdrIcc read) { m_readIcc = std::move(read); }
+
     using ReadHdr = std::function<HdrOutputState(const DisplayId &)>;
     using WriteHdr = std::function<HdrRequestResult(const DisplayId &, bool)>;
 
@@ -71,6 +76,7 @@ private:
     base::dbus::Connection* m_connection = nullptr;
     SessionActive m_sessionActive;
     NightLightHandler m_nightLight;
+    ReadSdrIcc m_readIcc;
     ReadHdr m_readHdr;
     WriteHdr m_writeHdr;
     std::string m_serviceName;

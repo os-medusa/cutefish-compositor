@@ -7,10 +7,11 @@
 #include "base/signal.h"
 #include "display/display_identity.h"
 #include "display/hdr_state.h"
+#include "display/sdr_icc_state.h"
 #include "base/timer.h"
 #include "core/main_loop.h"
 #include "display/native_display_delegate.h"
-#include "render/color_transform.h"
+#include "render/output_color_pipeline.h"
 #include <chrono>
 #include <functional>
 #include <map>
@@ -87,6 +88,7 @@ public:
 
     // Set only after verifying the GL working target and Wayland protocol.
     void setExperimentalHdrEnabled(bool enabled) { experimentalHdrEnabled = enabled; }
+    std::optional<SdrIccOutputSnapshot> getSdrIccState(const DisplayId &id) const;
     HdrOutputState getHdrState(const DisplayId &id) const;
     HdrRequestResult setHdrEnabled(const DisplayId &id, bool enabled);
 
@@ -115,7 +117,7 @@ public:
     void withdrawSecurePresentation();
 
     // For every output and the ones that appear later.
-    void setColorTransform(const render::ColorTransform &transform);
+    void setOutputColorRequest(const render::OutputColorRequest &request);
 
     bool isSecureScanout() const { return secureScanout; }
 
@@ -188,7 +190,7 @@ private:
         base::Subscription repaint;
     };
     std::map<backend::DrmOutput *, OutputBinding> boundOutputs;
-    render::ColorTransform colorTransform;
+    render::OutputColorRequest outputColorRequest;
     bool experimentalHdrEnabled = false;
     struct HdrNote {
         HdrStatus status;

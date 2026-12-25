@@ -27,6 +27,21 @@ TEST(HdrWorkingColor, HlgReferenceDisplayUsesSceneLumaAndBlackLift)
     EXPECT_NEAR(red[0],7.654, .005);
 }
 
+TEST(HdrWorkingColor, ParametricPowerUsesSignedUnpremultipliedValues)
+{
+    const ColorDescription power{P::Bt2020, T::Power, 0, 0, 0, 0, 20000};
+    const auto working = hdr::toWorking({-.25, .75, 0., .5}, power, OutputColorMode::HdrPq, 100);
+    EXPECT_DOUBLE_EQ(working[0], -.125);
+    EXPECT_DOUBLE_EQ(working[1], 1.125);
+    EXPECT_DOUBLE_EQ(working[2], 0.);
+    EXPECT_DOUBLE_EQ(working[3], .5);
+    EXPECT_EQ(hdr::toWorking({32., 16., 8., 0.}, power, OutputColorMode::Sdr, 100), hdr::Rgba{});
+    const ColorDescription steep{P::Bt2020, T::Power, 0, 0, 0, 0, 100000};
+    auto thin = hdr::toWorking({-.03125, .03125, 0., 1./128}, steep, OutputColorMode::Sdr, 100);
+    EXPECT_DOUBLE_EQ(thin[0], -8192.);
+    EXPECT_DOUBLE_EQ(thin[1], 8192.); // Clamp the premultiplied result, not 4^10.
+}
+
 TEST(HdrWorkingColor, NamedPrimariesWhitePointsAndTransferAnchors)
 {
     auto light = [](P prim,T transfer, hdr::Rgba v) {
@@ -106,6 +121,11 @@ TEST(HdrWorkingColorGl, ProductionLayerShadersAgreeWithAbsoluteLight)
         {{P::Bt2020,T::Gamma24},{.75,.5,.25,1}},
         {{P::Bt2020,T::Linear},{1.5,-.125,.125,1}},
         {{P::Srgb,T::Srgb},{1,1,1,1}},
+        {{P::Bt2020,T::Power,0,0,0,0,10000},{-.125,.75,.125,.5}},
+        {{P::DisplayP3,T::Power,0,0,0,0,22345},{-.125,.75,.125,.5}},
+        {{P::Bt2020,T::Power,0,0,0,0,100000},{-4.,4.,.5,1.}},
+        {{P::Bt2020,T::Power,0,0,0,0,100000},{1.,1.,1.,0.}},
+        {{P::Bt2020,T::Power,0,0,0,0,100000},{-.03125,.03125,0.,1./128}},
     };
     for (auto mode : {OutputColorMode::HdrPq,OutputColorMode::Sdr}) {
         ctx.colorMode=mode; renderer->Renderer::setOutputContext(ctx);

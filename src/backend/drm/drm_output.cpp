@@ -29,8 +29,10 @@
 #include "base/strings.h"
 #include "backend/session/session.h"
 #include "core/logging.h"
+#include "core/preferences.h"
 #include "display/edid.h"
 #include "render/egl_renderer.h"
+#include "render/icc_display_pass.h"
 #include "scene/surface_node.h"
 
 namespace cutefish::backend {
@@ -113,6 +115,7 @@ DrmOutput::~DrmOutput()
         retireEvent(std::move(entry.second));
     reportStats();
     m_cursor.reset();
+    m_iccPass.reset();
     releaseScanoutBuffers();
 
     if (m_renderer)
@@ -279,35 +282,58 @@ void DrmOutput::setDirectScanoutEnabled(bool enabled)
     scheduleFrame(Reason::Scene);
 }
 
-bool DrmOutput::supportsColorTransform() const
+bool DrmOutput::sdrIccActive() const
 {
-    return m_scanout && m_scanout->supportsColorTransform();
+    return m_enabled && !m_blanked && !hdrActive() && !m_scanoutUncertain
+            && m_scanoutFrame.profiled;
 }
 
-void DrmOutput::setColorTransform(const render::ColorTransform &transform)
+std::string_view DrmOutput::sdrIccStatus() const
 {
-    const bool changed = transform != m_colorTransform;
-    const bool blended = blendsColorTransform();
-    m_colorTransform = transform;
+    if (!m_iccConfigured)
+        return "Not configured";
+    if (!m_iccDiagnostic.empty())
+        return m_iccDiagnostic;
     if (hdrActive())
+        return "Suspended during HDR";
+    if (m_enabled && !m_blanked && m_scanoutUncertain)
+        return "SDR presentation unconfirmed";
+    return sdrIccActive() ? "Applied to SDR scanout" : "Waiting for SDR presentation";
+}
+
+void DrmOutput::notifyIccChange()
+{
+    const auto status = sdrIccStatus();
+    const bool active = sdrIccActive();
+    if (status == m_reportedIccStatus && active == m_reportedIccActive)
         return;
-    if (m_scanout && m_scanout->setColorTransform(transform)) {
-        if (m_enabled && m_sessionActive && m_sessionActive()) {
-            m_forceFrame = true;
-            scheduleFrame(Reason::Scene);
-        }
+    m_reportedIccStatus = status;
+    m_reportedIccActive = active;
+    sdrIccChanged();
+}
+
+void DrmOutput::setOutputColorRequest(const render::OutputColorRequest &request)
+{
+    if (request == m_colorRequest
+        || !render::isSupportedOutputColorRequest(request))
         return;
-    }
-    if (!changed || supportsColorTransform())
+    m_colorRequest = request;
+    prepareOutputColor();
+}
+
+void DrmOutput::prepareOutputColor()
+{
+    if (!m_scanout)
+        return; // init() will compile the saved request for this CRTC.
+    const auto plan = m_scanout->prepareColor(m_colorRequest, canApplyOutputColor());
+    if (plan.path == render::OutputColorPath::Unsupported || plan == m_colorPlan)
         return;
-    // The previous frames' buffers hold the old tint, so frames repaint whole
-    // until each is redrawn.
-    if (blended && !blendsColorTransform())
+    if (m_colorPlan.path == render::OutputColorPath::Compositor
+        && plan.path != render::OutputColorPath::Compositor)
         m_untintedRepaints = kSwapBuffers;
-    if (m_enabled && m_sessionActive && m_sessionActive()) {
-        m_forceFrame = true;
-        scheduleFrame(Reason::Scene);
-    }
+    m_colorPlan = plan;
+    if (!hdrActive() && m_enabled && m_sessionActive && m_sessionActive())
+        warmUp();
 }
 
 void DrmOutput::setSecureScanout(bool secure)
@@ -425,12 +451,13 @@ bool DrmOutput::init(render::EglRenderer *renderer)
 }
 
 bool DrmOutput::init(render::EglRenderer *renderer, std::unique_ptr<render::EglRenderTarget> target,
-                     AcquireBuffer acquire, CreateTarget createTarget)
+                     AcquireBuffer acquire, CreateTarget createTarget, std::function<bool()> hasFreeBuffer)
 {
     m_renderer = renderer;
     m_target = std::move(target);
     m_acquireBuffer = std::move(acquire);
     m_createTarget = std::move(createTarget);
+    m_hasFreeBuffer = std::move(hasFreeBuffer);
     if (!m_renderer || !m_target || !m_acquireBuffer)
         return false;
     ScanoutController::Config scanoutConfig;
@@ -443,9 +470,22 @@ bool DrmOutput::init(render::EglRenderer *renderer, std::unique_ptr<render::EglR
     scanoutConfig.modeSize = size();
     m_scanout = std::make_unique<ScanoutController>(m_device, std::move(scanoutConfig));
 
-    m_scanout->setColorTransform(m_colorTransform);
+    prepareOutputColor();
 
-    m_cursor = DrmCursor::create(m_device, m_config.crtcId);
+    const auto profileFile = render::iccProfilePath(preferencesDirectory(), publicName(),
+                                                    display::parseEdid(m_config.edid).key);
+    auto lut = render::loadIccProfile(profileFile, m_iccDiagnostic);
+    m_iccConfigured = lut.has_value() || !m_iccDiagnostic.empty();
+    if (lut) {
+        m_iccPass = m_renderer->createIccPass(*lut, m_target->size());
+        if (!m_iccPass)
+            m_iccDiagnostic = "Display profile GPU setup failed; using unprofiled SDR";
+    }
+    if (!m_iccDiagnostic.empty())
+        CF_WARNING(cfDrm) << "SDR display profile on" << publicName() << ":" << m_iccDiagnostic;
+    if (!m_iccPass)
+        m_cursor = DrmCursor::create(m_device, m_config.crtcId);
+    notifyIccChange();
     m_scanout->setHardwareCursor(m_cursor != nullptr);
 
     CF_INFO(cfDrm).printf("Render target initialized for %s: %zu overlay planes, hardware cursor %s",
@@ -663,11 +703,17 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
                 item->target = output->m_renderer->createTarget(item->surface, size);
             }
             if (!change.hdr) {
+                // Retained primary FBs may already contain baked software color.
+                // Never export one as an untinted desktop after a modeset.
+                const bool canCopy = !output->m_scanoutUncertain && !output->m_uncertainPrior
+                        && !output->scanoutMayHaveBakedColor()
+                        && output->bakedGains().isIdentity();
                 if (!item->target
                     || !output->fillModesetBuffer(item->target.get(), size,
-                                                  !item->blanked && !testOnly
+                                                  !item->blanked && !testOnly && canCopy
                                                           && !output->m_hdrMetadataBlob
-                                                          && !output->m_clearInheritedHdr))
+                                                          && !output->m_clearInheritedHdr
+                                                          && !output->m_iccConfigured))
                     return false;
                 if (output->m_createTarget) {
                     item->buffer = output->m_acquireBuffer();
@@ -710,7 +756,8 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
                 park ? std::vector<PlaneContent>() : oldPlanes, true,
                 park ? 0 : output->m_modeBlobId, park || !output->m_enabled,
                 output->m_secureScanout,
-                colorTransition ? std::optional(park ? 0u : output->m_hdrMetadataBlob) : std::nullopt);
+                colorTransition ? std::optional(park ? 0u : output->m_hdrMetadataBlob) : std::nullopt,
+                &output->m_scanout->m_color);
         batch->previous.properties.insert(batch->previous.properties.end(),
                                           previous.properties.begin(), previous.properties.end());
         prepared.push_back(std::move(item));
@@ -800,7 +847,6 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
         output->releaseScanoutBuffers();
         output->m_bufferFrame = 0;
         output->destroyModeBlob();
-        const bool wasHdr = output->m_hdrMetadataBlob != 0;
         output->destroyHdrBlob();
         output->m_hdrMetadataBlob = std::exchange(item->hdrBlob, 0u);
         output->m_hdrFailures = 0;
@@ -823,13 +869,22 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
         output->m_config.mode = item->mode;
         output->m_scanout->m_config.modeSize = output->size();
         output->m_scanout->m_activePlanes = {output->m_config.planeId};
-        output->m_scanout->m_colorPending = false;
-        if (wasHdr && !output->hdrActive())
-            output->m_scanout->setColorTransform(output->m_colorTransform);
+        if (output->hdrActive()) {
+            const bool held = output->m_scanout->m_heldRequest.has_value();
+            output->m_scanout->acceptHdrBypass();
+            if (held)
+                output->prepareOutputColor();
+        } else {
+            output->m_scanout->acceptPendingColor();
+        }
         output->m_scanoutFrame.planes = {item->buffer->primary};
         output->m_scanoutFrame.composited = std::move(item->buffer);
+        if (output->m_cursor)
+            output->m_cursor->setTint(output->m_scanoutFrame.bakedGains);
         output->m_scanoutFrame.secure =
                 output->m_secureScanout && isSecureConfiguration(output->m_scanoutFrame.planes);
+        output->m_needsRecoveryModeset = false;
+        output->m_scanoutUncertain = false; // Successful blocking modeset.
         output->m_lastPresentedSecure = output->m_scanoutFrame.secure;
         output->m_scheduler.setPeriod(framePeriod(output->pacingRate()));
         if (committed.succeeded && !item->blanked) {
@@ -838,6 +893,9 @@ bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool 
             output->scheduleFrame(Reason::Scene);
         }
     }
+    // All outputs now reflect the transaction, including black first frames.
+    for (const auto &item : prepared)
+        item->output->notifyIccChange();
     // Observers must see every route updated before any completion notification.
     for (const auto &[output, frame] : discarded)
         output->frameDiscarded(frame);
@@ -931,11 +989,17 @@ bool DrmOutput::enable()
         SubmittedFrame &retained = keepPending ? m_pendingFrame : m_scanoutFrame;
         m_scheduler.resume();
         const auto frame = m_scheduler.begin();
-        if (!frame || !commit(retained.planes, true, frame)) {
+        // The retained buffer cannot be repainted until we release one of the
+        // GBM slots. If its baked gains are stale, restore the matching old
+        // hardware state for this modeset; Resume draws the new plan once.
+        const bool keepColor = retained.bakedGains != bakedGains();
+        if (!frame || !commit(retained.planes, true, frame, keepColor, !retained.bakedGains.isIdentity())) {
             m_scheduler.suspend();
             return false;
         }
         m_presentations.submitted(frame, retained.presentation);
+        if (m_cursor)
+            m_cursor->setTint(retained.bakedGains);
         if (keepPending) {
             retire(m_scanoutFrame, render::SyncFence());
             m_scanoutFrame = std::move(m_pendingFrame);
@@ -943,6 +1007,10 @@ bool DrmOutput::enable()
         }
         m_bufferFrame = 0;
         m_enabled = true;
+        retireUncertainPrior(render::SyncFence());
+        m_scanoutUncertain = false; // The retained FB was synchronously reasserted.
+        m_lastPresentedSecure = m_scanoutFrame.secure;
+        notifyIccChange();
         m_outstanding.push_back(frame);
         m_scheduler.submitted(frame);
         scheduleFrame(Reason::Resume);
@@ -986,7 +1054,12 @@ bool DrmOutput::retireForReprobe(bool connectorExists, bool keepRoute)
                                });
         });
     };
-    if (m_scanout && !(keepRoute && connectorExists && !m_hdrMetadataBlob && !showsClientBuffer())) {
+    // The replacement has no metadata for these FBs. Don't let it export a
+    // color-adjusted image as if it were an unadjusted desktop.
+    const bool canRetain = keepRoute && connectorExists && !m_scanoutUncertain
+            && !m_uncertainPrior && !scanoutMayHaveBakedColor()
+            && !m_iccConfigured && !m_hdrMetadataBlob && !showsClientBuffer();
+    if (m_scanout && !canRetain) {
         auto request = m_scanout->buildRequest({}, true, 0, true, false,
                                                m_hdrMetadataBlob ? std::optional(0u) : std::nullopt);
         if (!connectorExists) {
@@ -998,6 +1071,7 @@ bool DrmOutput::retireForReprobe(bool connectorExists, bool keepRoute)
             return false;
     }
     m_enabled = false;
+    notifyIccChange();
     for (const uint64_t frame : dropOutstandingFrames())
         frameDiscarded(frame);
     releaseScanoutBuffers();
@@ -1031,6 +1105,7 @@ void DrmOutput::disable()
     if (m_cursor)
         m_cursor->hide();
     m_enabled = false;
+    notifyIccChange();
     m_lastPresentedSecure = false;
     destroyModeBlob();
 }
@@ -1045,8 +1120,17 @@ void DrmOutput::retire(SubmittedFrame &frame, const render::SyncFence &fence)
     frame = SubmittedFrame();
 }
 
+void DrmOutput::retireUncertainPrior(const render::SyncFence &fence)
+{
+    if (!m_uncertainPrior)
+        return;
+    retire(*m_uncertainPrior, fence);
+    m_uncertainPrior.reset();
+}
+
 void DrmOutput::releaseScanoutBuffers()
 {
+    retireUncertainPrior(render::SyncFence());
     if (m_queuedFrame) {
         retire(m_queuedFrame->submitted, render::SyncFence());
         m_queuedFrame.reset();
@@ -1070,7 +1154,13 @@ void DrmOutput::commitQueued()
         return;
     QueuedFrame queued = std::move(*m_queuedFrame);
     m_queuedFrame.reset();
-    if (!m_enabled || m_blanked || !commit(queued.submitted.planes, false, queued.frame)) {
+    // A queued image predates the latest request. Hardware-only changes can
+    // ride its flip, but baked pixels cannot be untinted (or tinted) by that
+    // flip. Recompose rather than applying two different executors.
+    const bool staleColor = queued.submitted.bakedGains != bakedGains();
+    if (!m_enabled || m_blanked || staleColor || (queued.submitted.profiled && !m_iccPass)
+        || !commit(queued.submitted.planes, false, queued.frame, false,
+                   !queued.submitted.bakedGains.isIdentity())) {
         retire(queued.submitted, render::SyncFence());
         std::erase(m_outstanding, queued.frame);
         frameDiscarded(queued.frame);
@@ -1158,8 +1248,11 @@ void DrmOutput::wakeup()
         m_scheduler.skipped(frame);
     } else if (frame) {
         const auto started = m_now();
+        // A rejected KMS color stage may request one corrective frame during
+        // commit. Consume this frame's demand, not the new one.
+        const bool forced = std::exchange(m_forceFrame, false);
         if (renderFrame(frame, false)) {
-            m_forceFrame = m_retryFullRepaint = false;
+            m_retryFullRepaint = false;
             m_scheduler.submitted(frame);
             frameDrawn(frame, aimedNs());
             if (compositorChange && compositorFrameDrawn)
@@ -1171,6 +1264,7 @@ void DrmOutput::wakeup()
                                 << "ms, longer than its refresh period";
             }
         } else {
+            m_forceFrame = m_forceFrame || forced;
             std::erase(m_outstanding, frame);
             frameDiscarded(frame);
             m_scheduler.failed(frame);
@@ -1202,6 +1296,35 @@ bool DrmOutput::renderAttempt(uint64_t frame, bool modeset, bool allowPromotion,
 {
     if (!m_enabled || m_blanked)
         return false;
+    // A double-buffered GBM surface may have no FB left to paint while the
+    // ambiguous front and its successor are both held. Reassert the latter
+    // synchronously without allocating or mislabelling its color/security.
+    if (m_scanoutUncertain && m_uncertainPrior && !m_bufferFrame
+        && !(m_hasFreeBuffer ? m_hasFreeBuffer()
+                            : !m_gbmSurface || gbm_surface_has_free_buffers(m_gbmSurface))) {
+        if (m_secureScanout && !m_scanoutFrame.secure) {
+            // Never reassert the old session to free its FB. A confirmed
+            // blocking disable detaches every plane from this CRTC. Keep it
+            // dark until fresh secure pixels are ready; failures keep all holds.
+            if (!m_scanout->disable(m_hdrMetadataBlob ? std::optional(0u) : std::nullopt))
+                return false;
+            hideCursor();
+            releaseScanoutBuffers();
+            m_scanoutUncertain = false;
+            m_needsRecoveryModeset = true;
+            m_lastPresentedSecure = false;
+        } else {
+            if (!commit(m_scanoutFrame.planes, true, 0, true, !m_scanoutFrame.bakedGains.isIdentity()))
+                return false;
+            retireUncertainPrior(render::SyncFence());
+            m_scanoutUncertain = false;
+            m_lastPresentedSecure = m_scanoutFrame.secure;
+            if (m_cursor)
+                m_cursor->setTint(m_scanoutFrame.bakedGains);
+        }
+        notifyIccChange();
+    }
+    modeset |= m_needsRecoveryModeset;
     const auto mode = hdrActive() ? render::OutputColorMode::HdrPq : render::OutputColorMode::Sdr;
     // beginFrame chooses a target and may allocate the working space; never use
     // the previous head's transfer, viewport, white level or tagged-content flag.
@@ -1258,10 +1381,10 @@ bool DrmOutput::renderAttempt(uint64_t frame, bool modeset, bool allowPromotion,
     std::vector<PlaneContent> planes;
     // A plane the blend cannot reach would show untinted; the cursor's image
     // carries the tint instead.
-    const bool blended = blendsColorTransform();
-    if (m_cursor)
-        m_cursor->setTint(blended ? m_colorTransform : render::ColorTransform());
-    if (allowPromotion && !hdrActive() && !blended && !m_secureScanout && !modeset && m_scanout
+    const auto gains = bakedGains();
+    const bool blended = !gains.isIdentity();
+    auto *profile = hdrActive() ? nullptr : m_iccPass.get();
+    if (allowPromotion && !hdrActive() && !profile && !blended && !m_secureScanout && !modeset && m_scanout
         && m_scanoutPlanner) {
         plan = m_scanoutPlanner(size(), m_scanout->maxOverlays());
         planes = m_scanout->validate(plan, composited, m_modeBlobId);
@@ -1298,19 +1421,29 @@ bool DrmOutput::renderAttempt(uint64_t frame, bool modeset, bool allowPromotion,
                                       {});
         }
         // A buffer kept from an earlier frame holds another tint, or none.
-        if (m_retryFullRepaint || blended || m_untintedRepaints > 0)
+        if (m_retryFullRepaint || blended || profile || m_untintedRepaints > 0)
             m_renderer->invalidateFrame();
         if (m_renderCallback)
             m_renderCallback(*m_renderer, frame);
         // After the scene and the captures that copy it, which stay untinted.
-        if (blended)
-            m_renderer->tintFrame(m_colorTransform);
+        if (blended && !profile)
+            m_renderer->tintFrame(gains);
         if (m_renderer->marksDrawn())
             drawnMark = m_renderer->markDrawn();
         else
             drawnFence = m_renderer->createReleaseFence();
-        if (!m_enabled || !m_renderer->endFrame()) {
+        bool iccFailed = false;
+        if (!m_enabled || !m_renderer->endDisplayFrame(profile, gains, iccFailed)) {
             clearPromotions();
+            if (iccFailed && profile) {
+                m_iccPass.reset();
+                m_iccDiagnostic = "Display profile GPU pass failed; using unprofiled SDR";
+                CF_WARNING(cfDrm) << m_iccDiagnostic << "on" << publicName();
+                m_untintedRepaints = kSwapBuffers;
+                notifyIccChange();
+                // Repaint from the original scene, not a partially processed buffer.
+                return renderAttempt(frame, modeset, false, prepared, true);
+            }
             return false;
         }
         m_compositedOverlays = std::move(overlays);
@@ -1333,8 +1466,14 @@ bool DrmOutput::renderAttempt(uint64_t frame, bool modeset, bool allowPromotion,
             planes.front() = std::move(primary);
     }
 
+    const bool secure = m_secureScanout && isSecureConfiguration(planes)
+            && (!m_secureContentCheck || m_secureContentCheck(m_renderer->frameTime));
+    if (m_needsRecoveryModeset && m_secureScanout && !secure) {
+        clearPromotions();
+        return false; // Recovery stays dark; a later lock frame retries the modeset.
+    }
     const bool queue = !modeset && m_bufferFrame != 0;
-    if (!queue && !commit(planes, modeset, frame)) {
+    if (!queue && !commit(planes, modeset, frame, false, blended)) {
         clearPromotions();
         return false;
     }
@@ -1346,6 +1485,8 @@ bool DrmOutput::renderAttempt(uint64_t frame, bool modeset, bool allowPromotion,
     if (presentationSubmitted)
         presentationSubmitted(presentation);
     SubmittedFrame submitted;
+    submitted.bakedGains = gains;
+    submitted.profiled = profile != nullptr;
     submitted.presentation = std::move(presentation);
     if (!queue)
         m_presentations.submitted(frame, submitted.presentation);
@@ -1355,8 +1496,7 @@ bool DrmOutput::renderAttempt(uint64_t frame, bool modeset, bool allowPromotion,
     submitted.drawnFence = std::move(drawnFence);
     if (!queue)
         submitted.releaseFence = std::move(m_lastReleaseFence);
-    submitted.secure = m_secureScanout && isSecureConfiguration(submitted.planes)
-            && (!m_secureContentCheck || m_secureContentCheck(m_renderer->frameTime));
+    submitted.secure = secure;
     for (PlaneContent &content : submitted.planes) {
         if (content.buffer)
             content.buffer->onScanoutAcquired();
@@ -1376,6 +1516,10 @@ bool DrmOutput::renderAttempt(uint64_t frame, bool modeset, bool allowPromotion,
         // done being read the moment it returns.
         releaseScanoutBuffers();
         m_scanoutFrame = std::move(submitted);
+        if (m_cursor)
+            m_cursor->setTint(m_scanoutFrame.bakedGains);
+        m_scanoutUncertain = false;
+        notifyIccChange();
         m_lastPresentedSecure = m_scanoutFrame.secure;
         m_bufferFrame = 0;
     } else {
@@ -1422,20 +1566,32 @@ void DrmOutput::onPageFlip(uint64_t frame, uint32_t seconds, uint32_t microsecon
         presented = render::OutputScheduler::Time(std::chrono::seconds(seconds)
                                                   + std::chrono::microseconds(microseconds));
     }
-    finishFlip(frame, timeMs, presented);
+    finishFlip(frame, timeMs, FlipEvidence::KernelEvent, presented);
 }
 
-void DrmOutput::finishFlip(uint64_t frame, uint32_t timeMs,
+void DrmOutput::finishFlip(uint64_t frame, uint32_t timeMs, FlipEvidence evidence,
                            std::optional<render::OutputScheduler::Time> presented)
 {
     if (m_events.empty())
         m_flipTimeout.stop();
     else
         m_flipTimeout.start();
-    // Before commitQueued() puts the next flip in flight.
+    // A legacy cursor ioctl is independent of the atomic primary flip. Use
+    // the gains of the buffer KMS actually accepted, not a frame being
+    // rendered or queued: that frame may be rejected or discarded. Set the
+    // gain before releasing deferred cursor uploads for this flip.
+    const bool hasPending = frame == m_bufferFrame && !m_pendingFrame.planes.empty();
+    // A genuine event can lack a usable timestamp. Conversely, a watchdog
+    // tick is not presentation evidence. Only accept its CRTC out-fence if
+    // the kernel actually identifies it as a successfully signaled sync_file.
+    const bool latched = evidence == FlipEvidence::KernelEvent
+            || (hasPending && (m_pendingLatchGuaranteed
+                               || m_pendingFrame.releaseFence.signalTimeNs().has_value()));
+    if (m_cursor && hasPending && latched)
+        m_cursor->setTint(m_pendingFrame.bakedGains);
     if (m_cursor && m_events.empty())
         m_cursor->setFlipPending(false);
-    if (frame == m_bufferFrame && !m_pendingFrame.planes.empty()) {
+    if (hasPending) {
         if (const auto done = m_renderer ? m_renderer->drawnAt(m_pendingFrame.drawnMark)
                                          : std::nullopt) {
             m_scheduler.drawn(frame, *done);
@@ -1445,27 +1601,42 @@ void DrmOutput::finishFlip(uint64_t frame, uint32_t timeMs,
         }
         m_pendingFrame.drawnMark = {};
         m_pendingFrame.drawnFence.reset();
-        // The commit that just landed is what stopped the previous frame's
-        // buffers being read, so its out-fence is their release fence.
-        retire(m_scanoutFrame, m_pendingFrame.releaseFence);
+        // Returning the previous client's buffer or GBM slot before knowing
+        // KMS stopped reading it can alter pixels still on screen. Hold it
+        // alongside the last submission until a verified replacement (the
+        // next commit blocks) or a successful modeset/disable.
+        if (latched) {
+            retireUncertainPrior(m_pendingFrame.releaseFence);
+            retire(m_scanoutFrame, m_pendingFrame.releaseFence);
+        } else {
+            m_uncertainPrior.emplace(std::move(m_scanoutFrame));
+        }
         m_scanoutFrame = std::move(m_pendingFrame);
-        m_lastPresentedSecure = m_scanoutFrame.secure;
+        const bool replace = !latched && !m_scanoutUncertain && !m_queuedFrame;
+        m_scanoutUncertain = !latched;
+        m_lastPresentedSecure = latched && m_scanoutFrame.secure;
+        notifyIccChange();
         m_pendingFrame = SubmittedFrame();
         m_bufferFrame = 0;
         // Before anyone hears of this completion: the next frame is already
         // drawn, and every microsecond it waits here is latency.
         commitQueued();
+        if (replace && m_enabled && !m_blanked)
+            warmUp(); // Try once on an idle desktop, never loop on a stuck CRTC.
     }
     // A device without vblank stamps when the host finished, which is no
     // refresh to lay the slots on.
     if (m_scheduler.complete(frame, m_unsynced ? std::nullopt : presented)) {
         std::erase(m_outstanding, frame);
-        imagePresented(frame,
-                              presented ? uint64_t(std::chrono::nanoseconds(
-                                                           presented->time_since_epoch())
-                                                           .count())
-                                        : 0);
-        framePresented(timeMs, frame);
+        if (evidence == FlipEvidence::KernelEvent) {
+            imagePresented(frame, presented ? uint64_t(std::chrono::nanoseconds(
+                                                       presented->time_since_epoch()).count()) : 0);
+            framePresented(timeMs, frame);
+        } else {
+            // Free the scheduler slot without reporting a fabricated display
+            // time, presentation feedback or session-lock completion.
+            frameDiscarded(frame);
+        }
     }
     armWakeup();
 }
@@ -1484,9 +1655,7 @@ void DrmOutput::onFlipTimeout()
     retireEvent(std::move(oldest->second));
     m_events.erase(oldest);
     m_presentations.abandon(frame);
-    const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
-            m_now().time_since_epoch());
-    finishFlip(frame, uint32_t(now.count()), std::nullopt);
+    finishFlip(frame, 0, FlipEvidence::Watchdog, std::nullopt);
 }
 
 void DrmOutput::retireEvent(std::unique_ptr<FlipEvent> event)
@@ -1573,7 +1742,8 @@ std::string DrmOutput::statsLine() const
     return line;
 }
 
-bool DrmOutput::commit(const std::vector<PlaneContent> &planes, bool modeset, uint64_t frame)
+bool DrmOutput::commit(const std::vector<PlaneContent> &planes, bool modeset, uint64_t frame,
+                       bool keepAppliedColor, bool hasBakedGains)
 {
     if (!m_scanout)
         return false;
@@ -1588,8 +1758,15 @@ bool DrmOutput::commit(const std::vector<PlaneContent> &planes, bool modeset, ui
     render::SyncFence releaseFence;
     const std::optional<uint32_t> hdr = m_hdrMetadataBlob || m_clearInheritedHdr
             ? std::optional(m_hdrMetadataBlob) : std::nullopt;
+    const bool previouslyHeld = m_scanout->m_heldRequest.has_value();
     const bool ok = m_scanout->commit(planes, modeset, token, m_modeBlobId,
-                                      modeset ? nullptr : &releaseFence, m_secureScanout, hdr);
+                                      modeset ? nullptr : &releaseFence, m_secureScanout, hdr,
+                                      keepAppliedColor, hasBakedGains, m_scanoutUncertain);
+    // A refused neutral reset may require dropping this baked FB and
+    // recomposing against the previous acknowledged hardware gain. Keep
+    // rendering the scene, without reporting the unfulfilled request as active.
+    if (m_scanout->m_heldRequest || previouslyHeld)
+        prepareOutputColor();
     if (!ok) {
         if (frame)
             m_events.erase(frame);
@@ -1598,11 +1775,22 @@ bool DrmOutput::commit(const std::vector<PlaneContent> &planes, bool modeset, ui
         return false;
     }
 
+    if (!modeset)
+        m_pendingLatchGuaranteed = m_scanoutUncertain;
+    // The commit may have succeeded only with the previous CRTC color. The
+    // image was prepared for hardware; explicitly schedule exactly one frame
+    // using the next executor, even when the scene is completely idle.
+    const auto caps = m_scanout->colorCapabilities();
+    if ((m_colorPlan.path == render::OutputColorPath::Ctm && !caps.ctm)
+        || (m_colorPlan.path == render::OutputColorPath::GammaLut && !caps.gammaLut))
+        prepareOutputColor();
+
     if (frame && m_cursor)
         m_cursor->setFlipPending(true);
     if (frame && !m_flipTimeout.isActive())
         m_flipTimeout.start();
     if (modeset) {
+        m_needsRecoveryModeset = false;
         m_presentations.discontinuity();
         m_clearInheritedHdr = false;
     }

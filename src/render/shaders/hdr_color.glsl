@@ -73,7 +73,7 @@ vec3 fitGamut(vec3 rgb, vec3 weights, float maximum)
     return clamp(vec3(neutral) + saturation * (rgb - neutral), 0.0, maximum);
 }
 
-// vec4(primaries, transfer, shoulder knee, rational inverse span).
+// vec4(primaries, transfer, shoulder knee, inverse span or signed-power exponent).
 // Negative transfer indices are *internal* surface snapshots, not source TFs.
 vec4 decodeLayer(vec4 texel, float swizzle, float hasAlpha, vec4 desc, float white,
                  float peak)
@@ -110,8 +110,10 @@ vec4 decodeLayer(vec4 texel, float swizzle, float hasAlpha, vec4 desc, float whi
     else if (desc.y < 7.5) {
         const float b=0.02154434690; // (0.01/100)^(1/2.4)
         rgb=pow(vec3(b)+(1.-b)*x,vec3(2.4))*white;
-    } else
+    } else if (desc.y < 8.5)
         rgb*=.8; // Signed Windows-scRGB, 1.0 = 80 cd/m².
+    else
+        rgb=sign(rgb)*min(pow(abs(rgb),vec3(desc.w))*white,vec3(1e30));
     if (desc.x < .5)
         rgb=srgbToBt2020*rgb;
     else if (desc.x > 2.5)
@@ -127,6 +129,8 @@ vec4 decodeLayer(vec4 texel, float swizzle, float hasAlpha, vec4 desc, float whi
             rgb *= min(peak,desc.z+excess/(1.+excess*desc.w))/lum;
         }
     }
+    if (desc.y >= 8.5)
+        return vec4(clamp(rgb*alpha,-65504.,65504.),alpha);
     return vec4(rgb * alpha, alpha);
 }
 

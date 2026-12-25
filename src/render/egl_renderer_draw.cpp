@@ -30,6 +30,11 @@ std::array<float, 4> layerDescription(const GlTexture &texture, ColorDescription
             return {texture.workingWhite, -3.0f, -1.0f, 0.0f};
         return {texture.workingWhite, -1.0f, -1.0f, 0.0f}; // Absolute working light.
     }
+    // Relative power sources have no HDR shoulder. Use its otherwise unused
+    // fourth component for the exponent (no packing or extra texture fetch).
+    if (source.transfer == ColorTransfer::Power)
+        return {static_cast<float>(source.primaries), static_cast<float>(source.transfer),
+                -1.0f, float(source.powerExponentE4) / 10000.0f};
     const bool hdrOutput=context.colorMode==OutputColorMode::HdrPq;
     const auto curve=hdr::sourceShoulder(source,hdrOutput?context.peakLuminance:hdr::kSdrPeak,
                                          hdrOutput?context.referenceWhite:0.);

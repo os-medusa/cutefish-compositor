@@ -16,13 +16,14 @@
 
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <vector>
 
 #include "backend/drm/drm_device_api.h"
 #include "backend/drm/drm_plane.h"
 #include "backend/drm/drm_properties.h"
 #include "base/geometry.h"
-#include "render/color_transform.h"
+#include "render/output_color_pipeline.h"
 #include "render/scanout.h"
 #include "render/sync_fence.h"
 #include "scene/overlay_candidate.h"
@@ -80,10 +81,13 @@ public:
 
     // A modeset commits blocking without an event, since drivers reject
     // ALLOW_MODESET with a non-blocking flip; `releaseFence` may be null;
-    // `secure` turns off every plane not in `planes`.
+    // `secure` turns off every plane not in `planes`. On resume, a retained
+    // framebuffer may still need the previously applied hardware color.
     bool commit(const std::vector<PlaneContent> &planes, bool modeset, void *userData,
                 uint32_t modeBlobId, render::SyncFence *releaseFence, bool secure = false,
-                std::optional<uint32_t> hdrMetadata = std::nullopt);
+                std::optional<uint32_t> hdrMetadata = std::nullopt,
+                bool keepAppliedColor = false, bool hasBakedGains = false,
+                bool waitForLatch = false);
 
     bool disable(std::optional<uint32_t> hdrMetadata = std::nullopt);
 
@@ -91,13 +95,9 @@ public:
     // that plane alone.
     void setHardwareCursor(bool owned) { m_hardwareCursor = owned; }
 
-    // Through its CTM, or a gamma LUT where it has no CTM; cursor plane
-    // included.
-    bool supportsColorTransform() const;
-
-    // Returns whether the next commit changes; a CRTC that cannot take it stays
-    // untinted.
-    bool setColorTransform(const render::ColorTransform &transform);
+    render::OutputColorCapabilities colorCapabilities() const;
+    // Stage one executor. Unsupported requests leave the previous state alone.
+    render::OutputColorPlan prepareColor(const render::OutputColorRequest &request, bool compositor);
 
     // Cached on the buffer; zero when this device cannot scan it out.
     uint32_t framebufferFor(render::ScanoutBuffer &buffer, uint32_t *format, uint64_t *modifier);
@@ -111,14 +111,21 @@ private:
 
     // Zero unsets a property, as the identity does.
     struct ColorPipeline {
-        render::ColorTransform transform;
+        render::OutputColorPlan plan;
         uint32_t ctmBlob = 0;
         uint32_t gammaBlob = 0;
     };
 
     AtomicRequest buildRequest(const std::vector<PlaneContent> &planes, bool modeset,
                                uint32_t modeBlobId, bool off, bool secure = false,
-                               std::optional<uint32_t> hdrMetadata = std::nullopt) const;
+                               std::optional<uint32_t> hdrMetadata = std::nullopt,
+                               const ColorPipeline *overrideColor = nullptr) const;
+    const ColorPipeline &targetColor() const { return m_pendingColor ? *m_pendingColor : m_color; }
+    void discardPendingColor();
+    void acceptPendingColor();
+    void acceptHdrBypass();
+    bool stageColor(const render::OutputColorPlan &hardware);
+    bool allocateStage(ColorPipeline &color, render::OutputColorPath stage);
     void destroyBlobs(const ColorPipeline &color);
     std::vector<const DrmPlane *> allPlanes() const;
     void addPlaneProperties(AtomicRequest &request, const DrmPlane &plane,
@@ -134,8 +141,15 @@ private:
     // Planes left out of the next commit are disabled explicitly.
     std::vector<uint32_t> m_activePlanes;
     ColorPipeline m_color;
-    bool m_colorPending = false;
-    bool m_colorRejected = false;
+    // Keep the accepted blob alive until a new hardware state actually commits.
+    std::optional<ColorPipeline> m_pendingColor;
+    // If both bypass and an explicit identity stage failed, the current
+    // request is unfulfilled. Keep the old (non-neutral) hardware route;
+    // never bake another gain over it. A new request may be retried.
+    render::OutputColorRequest m_lastRequest;
+    std::optional<render::OutputColorRequest> m_heldRequest;
+    bool m_ctmRejected = false;
+    bool m_gammaRejected = false;
     uint64_t m_testFailures = 0;
     uint64_t m_importFailures = 0;
 };

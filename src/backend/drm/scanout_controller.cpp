@@ -44,6 +44,9 @@ uint64_t ctmValue(float gain)
             & ~(1ull << 63);
 }
 
+// The property is a 64-bit device value, not an allocation budget.
+constexpr uint64_t kMaxGammaLutEntries = 65536;
+
 uint16_t lutValue(double value)
 {
     return static_cast<uint16_t>(std::lround(std::clamp(value, 0.0, 1.0) * 65535.0));
@@ -70,58 +73,129 @@ ScanoutController::ScanoutController(DrmDeviceApi *device, Config config)
 
 ScanoutController::~ScanoutController()
 {
+    discardPendingColor();
     destroyBlobs(m_color);
 }
 
-bool ScanoutController::supportsColorTransform() const
+render::OutputColorCapabilities ScanoutController::colorCapabilities() const
 {
-    const DrmPropertyMap &properties = m_config.crtcProperties;
-    return !m_colorRejected
-            && (properties.id("CTM")
-                || (properties.id("GAMMA_LUT") && properties.value("GAMMA_LUT_SIZE") > 1));
+    const auto &properties = m_config.crtcProperties;
+    return {.ctm = !m_ctmRejected && properties.id("CTM"),
+            .gammaLut = !m_gammaRejected && properties.id("GAMMA_LUT")
+                    && properties.value("GAMMA_LUT_SIZE") > 1
+                    && properties.value("GAMMA_LUT_SIZE") <= kMaxGammaLutEntries};
 }
 
-bool ScanoutController::setColorTransform(const render::ColorTransform &transform)
+render::OutputColorPlan ScanoutController::prepareColor(const render::OutputColorRequest &request,
+                                                       bool compositor)
 {
-    if (transform == m_color.transform || !supportsColorTransform())
-        return false;
+    m_lastRequest = request;
+    if (m_heldRequest == request)
+        return targetColor().plan;
+    m_heldRequest.reset();
+    auto caps = colorCapabilities();
+    caps.compositor = compositor;
+    for (;;) {
+        const auto plan = render::compileOutputColor(request, caps);
+        if (plan.path == render::OutputColorPath::Unsupported)
+            return plan;
+        // Software gains are baked into the framebuffer. Clear any old CRTC
+        // gains in the very same commit so they cannot apply a second time.
+        const auto hardware = plan.path == render::OutputColorPath::Compositor
+                ? render::OutputColorPlan{} : plan;
+        if (stageColor(hardware))
+            return plan;
+        // A blob allocation failure doesn't prove this block is broken. Try
+        // the next executor for this request, without poisoning future ones.
+        if (hardware.path == render::OutputColorPath::Ctm)
+            caps.ctm = false;
+        else
+            caps.gammaLut = false;
+    }
+}
 
-    ColorPipeline color {transform, 0, 0};
-    if (!transform.isIdentity()) {
-        const DrmPropertyMap &properties = m_config.crtcProperties;
-        bool created = false;
-        if (properties.id("CTM")) {
-            drm_color_ctm ctm = {};
-            ctm.matrix[0] = ctmValue(transform.red);
-            ctm.matrix[4] = ctmValue(transform.green);
-            ctm.matrix[8] = ctmValue(transform.blue);
-            created = m_device->createPropertyBlob(&ctm, sizeof(ctm), &color.ctmBlob);
-        } else {
-            // The gains apply to encoded values, so each channel's curve is a
-            // straight line.
-            const size_t size = properties.value("GAMMA_LUT_SIZE");
-            std::vector<drm_color_lut> lut(size);
-            for (size_t i = 0; i < size; ++i) {
-                const double x = double(i) / double(size - 1);
-                lut[i].red = lutValue(x * transform.red);
-                lut[i].green = lutValue(x * transform.green);
-                lut[i].blue = lutValue(x * transform.blue);
-            }
-            created = m_device->createPropertyBlob(lut.data(), sizeof(drm_color_lut) * size,
-                                                   &color.gammaBlob);
-        }
-        if (!created) {
-            CF_WARNING(cfDrm).printf("Failed to create the colour transform blob for CRTC %u",
-                                     m_config.crtcId);
-            return false;
-        }
+bool ScanoutController::stageColor(const render::OutputColorPlan &hardware)
+{
+    if (hardware == targetColor().plan)
+        return true;
+    if (hardware == m_color.plan) {
+        discardPendingColor();
+        return true;
     }
 
-    // The kernel holds its own reference to a blob a CRTC uses.
-    destroyBlobs(m_color);
-    m_color = color;
-    m_colorPending = true;
+    ColorPipeline color {hardware, 0, 0};
+    if (!hardware.gains.isIdentity() && !allocateStage(color, hardware.path)) {
+        CF_WARNING(cfDrm).printf("Failed to create the colour transform blob for CRTC %u",
+                                 m_config.crtcId);
+        return false;
+    }
+
+    discardPendingColor();
+    m_pendingColor = color;
     return true;
+}
+
+bool ScanoutController::allocateStage(ColorPipeline &color, render::OutputColorPath stage)
+{
+    const auto &transform = color.plan.gains;
+    const auto &properties = m_config.crtcProperties;
+    if (stage == render::OutputColorPath::Ctm) {
+        drm_color_ctm ctm = {};
+        ctm.matrix[0] = ctmValue(transform.red);
+        ctm.matrix[4] = ctmValue(transform.green);
+        ctm.matrix[8] = ctmValue(transform.blue);
+        return m_device->createPropertyBlob(&ctm, sizeof(ctm), &color.ctmBlob);
+    } else {
+        // The gains apply to encoded values, so each channel's curve is a
+        // straight line.
+        const size_t size = properties.value("GAMMA_LUT_SIZE");
+        std::vector<drm_color_lut> lut(size);
+        for (size_t i = 0; i < size; ++i) {
+            const double x = double(i) / double(size - 1);
+            lut[i].red = lutValue(x * transform.red);
+            lut[i].green = lutValue(x * transform.green);
+            lut[i].blue = lutValue(x * transform.blue);
+        }
+        return m_device->createPropertyBlob(lut.data(), sizeof(drm_color_lut) * size,
+                                               &color.gammaBlob);
+    }
+}
+
+void ScanoutController::discardPendingColor()
+{
+    if (m_pendingColor)
+        destroyBlobs(*m_pendingColor);
+    m_pendingColor.reset();
+}
+
+void ScanoutController::acceptPendingColor()
+{
+    if (!m_pendingColor)
+        return;
+    destroyBlobs(m_color);
+    m_color = *m_pendingColor;
+    m_pendingColor.reset();
+}
+
+// Remember the desired SDR stage for an eventual SDR modeset, but do not
+// mistake its blob for the hardware state actually committed during HDR.
+void ScanoutController::acceptHdrBypass()
+{
+    if (m_heldRequest) {
+        // The HDR modeset proved both SDR stages are now bypassed. Do not
+        // resurrect a formerly stuck warm blob on return to SDR.
+        m_heldRequest.reset();
+        discardPendingColor();
+        destroyBlobs(m_color);
+        m_color = {};
+        return;
+    }
+    if (!m_pendingColor && m_color.plan.path != render::OutputColorPath::Identity)
+        m_pendingColor = std::exchange(m_color, ColorPipeline{});
+    else {
+        destroyBlobs(m_color);
+        m_color = {};
+    }
 }
 
 void ScanoutController::destroyBlobs(const ColorPipeline &color)
@@ -301,7 +375,8 @@ std::vector<const DrmPlane *> ScanoutController::allPlanes() const
 
 AtomicRequest ScanoutController::buildRequest(const std::vector<PlaneContent> &planes, bool modeset,
                                               uint32_t modeBlobId, bool off, bool secure,
-                                              std::optional<uint32_t> hdrMetadata) const
+                                              std::optional<uint32_t> hdrMetadata,
+                                              const ColorPipeline *overrideColor) const
 {
     AtomicRequest request;
 
@@ -321,10 +396,10 @@ AtomicRequest ScanoutController::buildRequest(const std::vector<PlaneContent> &p
     const bool hdr = hdrMetadata.value_or(0) != 0;
     // A modeset replaces the colour pipeline a previous DRM master left; a flip
     // carries ours only when it changed.
-    if (!off && (modeset || m_colorPending)) {
-        request.add(m_config.crtcId, m_config.crtcProperties.id("CTM"), hdr ? 0 : m_color.ctmBlob);
-        request.add(m_config.crtcId, m_config.crtcProperties.id("GAMMA_LUT"),
-                    hdr ? 0 : m_color.gammaBlob);
+    if (!off && (modeset || (!hdr && (m_pendingColor || overrideColor)))) {
+        const auto &color = overrideColor ? *overrideColor : targetColor();
+        request.add(m_config.crtcId, m_config.crtcProperties.id("CTM"), hdr ? 0 : color.ctmBlob);
+        request.add(m_config.crtcId, m_config.crtcProperties.id("GAMMA_LUT"), hdr ? 0 : color.gammaBlob);
     }
     if (modeset && !off)
         request.add(m_config.crtcId, m_config.crtcProperties.id("DEGAMMA_LUT"), 0);
@@ -363,8 +438,11 @@ AtomicRequest ScanoutController::buildRequest(const std::vector<PlaneContent> &p
 
 bool ScanoutController::commit(const std::vector<PlaneContent> &planes, bool modeset,
                                void *userData, uint32_t modeBlobId, render::SyncFence *releaseFence,
-                               bool secure, std::optional<uint32_t> hdrMetadata)
+                               bool secure, std::optional<uint32_t> hdrMetadata, bool keepAppliedColor,
+                               bool hasBakedGains, bool waitForLatch)
 {
+    if (hasBakedGains && m_heldRequest && !m_color.plan.gains.isIdentity())
+        return false; // A stale queued FB must not override the retained route.
     const uint32_t outFenceProperty =
             releaseFence ? m_config.crtcProperties.id("OUT_FENCE_PTR") : 0;
 
@@ -372,17 +450,18 @@ bool ScanoutController::commit(const std::vector<PlaneContent> &planes, bool mod
     if (modeset) {
         flags = DRM_MODE_ATOMIC_ALLOW_MODESET | (userData ? DRM_MODE_PAGE_FLIP_EVENT : 0);
     } else {
-        flags = DRM_MODE_PAGE_FLIP_EVENT | DRM_MODE_ATOMIC_NONBLOCK;
+        flags = DRM_MODE_PAGE_FLIP_EVENT | (waitForLatch ? 0 : DRM_MODE_ATOMIC_NONBLOCK);
     }
 
-    const auto attempt = [&] {
-        AtomicRequest request = buildRequest(planes, modeset, modeBlobId, false, secure, hdrMetadata);
-        // Re-acquiring a VT can reuse a held framebuffer and bypass configure().
-        // Revalidate HDR signaling against the current mode/link before the real
-        // modeset. Do not issue a second ioctl on normal page flips.
-        if (modeset && hdrMetadata && !m_device->atomicCommit(
-                    request, DRM_MODE_ATOMIC_ALLOW_MODESET | DRM_MODE_ATOMIC_TEST_ONLY, nullptr))
-            return false;
+    const auto attempt = [&](const ColorPipeline *overrideColor = nullptr, bool preflight = false) {
+        auto request = buildRequest(planes, modeset, modeBlobId, false, secure, hdrMetadata,
+                                    overrideColor);
+        if (preflight || (modeset && hdrMetadata)) {
+            const uint32_t testFlags = DRM_MODE_ATOMIC_TEST_ONLY
+                    | (modeset ? DRM_MODE_ATOMIC_ALLOW_MODESET : 0);
+            if (!m_device->atomicCommit(request, testFlags, nullptr))
+                return false;
+        }
         // OUT_FENCE_PTR writes the fd straight into this variable during the
         // commit, so it has to outlive the ioctl.
         int outFenceFd = -1;
@@ -399,25 +478,80 @@ bool ScanoutController::commit(const std::vector<PlaneContent> &planes, bool mod
         return true;
     };
 
-    if (!attempt()) {
-        // A driver can still refuse a value for a colour property it lists;
-        // losing the tint beats losing every frame.
-        if (hdrMetadata.value_or(0) || !(modeset || m_colorPending) || m_color.transform.isIdentity())
+    if (hdrMetadata.value_or(0)) {
+        // PQ transport explicitly bypasses the SDR stages. A rejected HDR
+        // request must never be retried as SDR with the same PQ buffer.
+        if (!attempt())
             return false;
-        const ColorPipeline color = std::exchange(m_color, ColorPipeline());
-        const bool pending = std::exchange(m_colorPending, true);
-        if (!attempt()) {
-            m_color = color;
-            m_colorPending = pending;
+        acceptHdrBypass();
+    } else if (keepAppliedColor) {
+        if (!attempt(&m_color))
             return false;
+    } else if (!attempt(nullptr, m_pendingColor.has_value())) {
+        // Preflight only when the CRTC stage changes. Passing TEST_ONLY does
+        // not guarantee the real commit will succeed.
+        // Retry the exact same planes with the last accepted hardware state
+        // (neutral if a modeset rejected that very state). If this also fails,
+        // don't blame color: keep the candidate and existing pipeline intact.
+        const auto rejected = targetColor().plan.path;
+        if (!modeset && !m_pendingColor)
+            return false;
+        if (rejected == render::OutputColorPath::Identity) {
+            // Only a *previously accepted non-neutral* stage needs recovery.
+            // A failure on an already-neutral output can be unrelated to color.
+            if (!m_pendingColor || m_color.plan.gains.isIdentity())
+                return false;
+            ColorPipeline neutral{};
+            const auto oldStage = m_color.plan.path;
+            if (allocateStage(neutral, oldStage) && attempt(&neutral, true)) {
+                // Some drivers reject bypass=0 but accept a real identity
+                // matrix/ramp. Both an unbaked and a baked FB are safe now.
+                discardPendingColor();
+                destroyBlobs(m_color);
+                m_color = neutral;
+            } else {
+                destroyBlobs(neutral);
+                if (hasBakedGains) {
+                    // Never submit tinted pixels under the old hardware gain.
+                    // Preflight the otherwise identical FB solely to rule out
+                    // a bad plane layout. Keep scanning the old frame and
+                    // let the caller recompose an unbaked replacement.
+                    const auto old = buildRequest(planes, modeset, modeBlobId, false, secure,
+                                                  hdrMetadata, &m_color);
+                    const auto flags = DRM_MODE_ATOMIC_TEST_ONLY
+                            | (modeset ? DRM_MODE_ATOMIC_ALLOW_MODESET : 0);
+                    if (!m_device->atomicCommit(old, flags, nullptr))
+                        return false;
+                } else if (!attempt(&m_color)) {
+                    return false; // Even the old route cannot present these planes.
+                }
+                discardPendingColor();
+                m_heldRequest = m_lastRequest;
+                CF_WARNING(cfDrm).printf("Cannot clear SDR colour on CRTC %u; retaining prior hardware gain",
+                                         m_config.crtcId);
+                if (hasBakedGains)
+                    return false;
+            }
+        } else {
+            const ColorPipeline neutral{};
+            const bool retryPrevious = m_pendingColor.has_value();
+            if (!attempt(retryPrevious ? &m_color : &neutral))
+                return false;
+            discardPendingColor();
+            if (!retryPrevious) {
+                destroyBlobs(m_color);
+                m_color = {};
+            }
+            if (rejected == render::OutputColorPath::Ctm)
+                m_ctmRejected = true;
+            else
+                m_gammaRejected = true;
+            CF_WARNING(cfDrm).printf("The driver refused a colour stage for CRTC %u; replanning",
+                                     m_config.crtcId);
         }
-        CF_WARNING(cfDrm).printf(
-                "The driver refused the colour transform for CRTC %u; blending it instead",
-                m_config.crtcId);
-        destroyBlobs(color);
-        m_colorRejected = true;
+    } else {
+        acceptPendingColor();
     }
-    m_colorPending = false;
 
     m_activePlanes.clear();
     for (const PlaneContent &content : planes) {

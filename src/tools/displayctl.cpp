@@ -3,9 +3,11 @@
 // found in the LICENSE file.
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cmath>
 #include <cstdio>
+#include <fstream>
 #include <limits>
 #include <map>
 #include <optional>
@@ -23,6 +25,7 @@
 #include "base/json.h"
 #include "base/strings.h"
 #include "base/timer.h"
+#include "display/edid.h"
 #include "ipc/display_dbus_types.h"
 #include "displayctl_hdr.h"
 
@@ -36,6 +39,46 @@ namespace {
 void fail(const std::string &message)
 {
     std::fprintf(stderr, "%s\n", message.c_str());
+}
+
+// Offline EDID inspection is deliberately independent of the session bus,
+// device state, serial number and persistent display identifier.
+int inspectEdid(const std::string &path, bool json)
+{
+    constexpr size_t maxBytes = 256 * 128;
+    std::array<char, maxBytes + 1> buffer;
+    std::ifstream stream(path, std::ios::binary);
+    if (!stream) {
+        fail("Cannot open EDID file");
+        return 1;
+    }
+    stream.read(buffer.data(), buffer.size());
+    if (stream.bad() || (!stream && !stream.eof()) || size_t(stream.gcount()) > maxBytes) {
+        fail("Unreadable or oversized EDID file");
+        return 1;
+    }
+    const auto info = cutefish::display::parseEdid({buffer.data(), size_t(stream.gcount())});
+    const auto &hdr = info.hdr;
+    const char *status = info.key.empty() ? "invalid-base" :
+            (hdr.complete ? "ok" : "incomplete-invalid-or-unsupported");
+    if (json) {
+        const auto flag = [&](bool value) { return hdr.complete ? Value(value) : Value(); };
+        const auto hint = [](std::optional<double> nits) { return nits ? Value(*nits) : Value(); };
+        // This is a capability report, not a dump of the monitor identity.
+        const Value report = Value::object({
+            {"version", 1}, {"status", status}, {"pq", flag(hdr.pq)}, {"hlg", flag(hdr.hlg)},
+            {"staticMetadataType1", flag(hdr.staticMetadataType1)}, {"bt2020Rgb", flag(hdr.bt2020Rgb)},
+            {"bt2020Ycc", flag(hdr.bt2020Ycc)}, {"advertisesRgbHdr10", flag(hdr.supportsHdr10())},
+            {"desiredMaxNits", hint(hdr.desiredMaxLuminance)},
+            {"desiredMaxFrameAverageNits", hint(hdr.desiredMaxFrameAverageLuminance)},
+            {"desiredMinNits", hint(hdr.desiredMinLuminance)},
+        });
+        std::printf("%s\n", report.serialize().c_str());
+    } else {
+        std::printf("EDID: %s; RGB HDR10 advertised: %s\n", status,
+                    !hdr.complete ? "unknown" : (hdr.supportsHdr10() ? "yes" : "no"));
+    }
+    return hdr.complete ? 0 : 1;
 }
 
 // Members in sorted order, as the output has always listed them.
@@ -297,11 +340,11 @@ int main(int argc, char **argv)
 {
     base::CommandLineParser parser;
     parser.addHelpOption();
-    parser.addOption({"json", "Emit versioned HDR output state as JSON"});
+    parser.addOption({"json", "Emit HDR state or offline EDID capabilities as JSON"});
     parser.addOption({"service", "D-Bus service name", "name", "org.cutefish.DisplayConfig"});
     parser.addPositionalArgument("command", "list, test FILE, apply FILE (preview and confirm), "
                                              "set FILE (save immediately), power STATE [DISPLAY...], "
-                                             "or hdr [ID [on|off]], hdr [ID] --json, hdr preview ID on|off|keep [WHITE_NITS]");
+                                             "edid FILE [--json], hdr [ID [on|off]], hdr [ID] --json, hdr preview ID on|off|keep [WHITE_NITS]");
     parser.addPositionalArgument("arguments", "Command arguments", "[arguments...]");
     parser.process(argc, argv);
     const std::vector<std::string> args = parser.positionalArguments();
@@ -309,6 +352,12 @@ int main(int argc, char **argv)
         parser.showHelp(2);
 
     const std::string &command = args.front();
+    if (command == "edid") {
+        if (args.size() == 2)
+            return inspectEdid(args[1], parser.isSet("json"));
+        fail("Usage: cutefish-displayctl edid FILE [--json]");
+        return 2;
+    }
     const bool colorPreview = command == "hdr" && args.size() > 1 && args[1] == "preview";
     if ((command == "apply" || colorPreview) && !isatty(STDIN_FILENO)) {
         fail("Preview requires an interactive terminal for confirmation");
@@ -324,7 +373,7 @@ int main(int argc, char **argv)
     const dbus::Proxy service(bus.get(), parser.value("service"),
                               "/org/cutefish/DisplayConfig1", "org.cutefish.DisplayConfig1");
     const bool json = parser.isSet("json");
-    if (json && (command != "hdr" || args.size() > 2 || colorPreview)) { fail("--json is for hdr [ID]"); return 2; }
+    if (json && (command != "hdr" || args.size() > 2 || colorPreview)) { fail("--json is for hdr [ID] or edid FILE"); return 2; }
     if (command == "hdr" && !colorPreview) {
         if (json || args.size() == 2)
             return cutefish::tools::displayColorDetails(service,args.size()==2?args[1]:"",json);

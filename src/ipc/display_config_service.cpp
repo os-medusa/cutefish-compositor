@@ -333,6 +333,7 @@ void DisplayConfigService::addMethods()
                         if (it != requested->displays.end() && it->color)
                             color = *it->color;
                     }
+                    const auto headroom = state.targetHeadroom();
                     auto item = Value::object({ { "id", output.sessionId.value() },
                         { "connector", output.connectorName }, { "supported", state.supported },
                         { "requested", state.requested || color.hdr }, { "active", state.active },
@@ -343,10 +344,16 @@ void DisplayConfigService::addMethods()
                         { "scanoutBitsPerChannel",
                             state.scanoutBitsPerChannel ? Value(state.scanoutBitsPerChannel) : Value() },
                         { "linkBitsPerChannel", Value() },
+                        { "targetHeadroom", headroom ? Value(*headroom) : Value() },
                         { "targetPeakLuminance",
                             state.peakLuminance ? Value(state.peakLuminance) : Value() },
                         { "outputEncoding", state.active ? "BT.2020 RGB / ST 2084 (PQ)" : "SDR" },
                         { "iccSelectable", false } });
+                    if (m_readIcc) {
+                        if (auto icc = m_readIcc(output.sessionId))
+                            item.insert("sdrIcc", Value::object({{ "configured", icc->configured },
+                                { "active", icc->active }, { "status", std::move(icc->status) }}));
+                    }
                     outputs.append(std::move(item));
                 }
             }

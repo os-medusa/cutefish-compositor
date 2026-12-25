@@ -37,6 +37,9 @@ struct gbm_surface;
 
 namespace cutefish::render {
 
+struct IccLut;
+class IccDisplayPass;
+
 // DRM/KMS lives entirely outside it.
 class EglRenderer : public Renderer, public DmaBufDevice
 {
@@ -68,6 +71,9 @@ public:
     void setOutputContext(OutputRenderContext context) override;
     bool beginFrame(RenderTarget *target) override;
     bool endFrame() override;
+    std::unique_ptr<IccDisplayPass> createIccPass(const IccLut &lut, const base::Size &size);
+    // Calibration is display-only; never call this from a readback or an HDR resolve.
+    bool endDisplayFrame(IccDisplayPass *profile, const ColorTransform &gains, bool &iccFailed);
     void cancelFrame() override;
     void prepareDamage(const base::Region &damage, const std::vector<base::Rect> &samples) override;
     bool repaints(const base::Rect &logical) const override;

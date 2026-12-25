@@ -11,6 +11,7 @@
 #include "base/dbus.h"
 #include "base/signal.h"
 #include "shell/common/pending_calls.h"
+#include "shell/menubar/panel_brightness_state.h"
 
 namespace cutefish::shell {
 
@@ -19,8 +20,8 @@ class Brightness
 public:
     explicit Brightness(base::dbus::Connection *bus = base::dbus::Connection::session());
 
-    int value() const { return m_value; }
-    bool isEnabled() const { return m_enabled; }
+    int value() const { return m_state.percent().value_or(0); }
+    bool isEnabled() const { return m_state.percent().has_value(); }
     void setValue(int value);
 
     base::Signal<> valueChanged;
@@ -28,13 +29,13 @@ public:
 
 private:
     void refresh();
+    void notify(std::optional<int> previous);
 
     base::dbus::Proxy m_proxy;
     base::dbus::Match m_changed;
     base::dbus::NameWatch m_owner;
     PendingCalls m_calls;
-    int m_value = 0;
-    bool m_enabled = false;
+    PanelBrightnessState m_state;
 };
 
 class KeyboardBrightness

@@ -23,6 +23,44 @@ namespace {
 
 constexpr const char *serviceName = "org.cutefish.DisplayConfig.ToolTest";
 
+TEST(DisplayctlOfflineEdid, ReportsCapabilitiesWithoutAServiceOrSerialAndKeepsUnknownDistinct)
+{
+    base::file::TemporaryDirectory dir{std::filesystem::temp_directory_path().string()};
+    ASSERT_TRUE(dir.isValid());
+    const std::string file = dir.path() + "/panel.edid";
+    std::string block(128, '\0');
+    for (size_t i = 1; i <= 6; ++i)
+        block[i] = char(0xff);
+    block[57] = char(0xff); // Serial descriptor; never include it in the report.
+    block.replace(59, 10, "SERIAL0001");
+    for (bool missingExtension : {false, true}) {
+        block[126] = char(missingExtension);
+        unsigned sum = 0;
+        for (unsigned char b : std::string_view(block).substr(0, 127))
+            sum += b;
+        block[127] = char((-sum) & 255);
+        ASSERT_TRUE(base::file::writeAtomically(file, block));
+        test::ChildProcess child;
+        ASSERT_TRUE(child.start(DISPLAYCTL_EXECUTABLE,
+            {"--service", "invalid.unregistered.Service", "edid", file, "--json"}));
+        ASSERT_TRUE(test::runUntil([&] { return !child.running(); }, std::chrono::seconds(10)));
+        EXPECT_EQ(child.exitCode, missingExtension ? 1 : 0) << child.errors();
+        EXPECT_EQ(child.output().find("SERIAL0001"), std::string::npos);
+        const auto doc = base::json::Value::parse(child.output());
+        ASSERT_TRUE(doc) << child.output();
+        EXPECT_FALSE(doc->contains("persistentKey"));
+        EXPECT_FALSE(doc->contains("serial"));
+        EXPECT_EQ((*doc)["status"].toString(), missingExtension ? "incomplete-invalid-or-unsupported" : "ok");
+        if (missingExtension) {
+            EXPECT_TRUE((*doc)["advertisesRgbHdr10"].isNull());
+        } else {
+            EXPECT_TRUE((*doc)["advertisesRgbHdr10"].isBool());
+            EXPECT_FALSE((*doc)["advertisesRgbHdr10"].toBool());
+        }
+        EXPECT_TRUE((*doc)["desiredMaxNits"].isNull());
+    }
+}
+
 class DisplayctlToolTest : public testing::Test
 {
 protected:

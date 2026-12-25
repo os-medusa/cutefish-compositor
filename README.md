@@ -14,6 +14,7 @@ header installed by the matching Medusa core build. To build against an
 uninstalled core checkout, set
 `-DMEDUSA_WALLPAPER_INCLUDE_DIR=/path/to/core/cutefish-services/appearance/include`.
 It does not add a video player or an image codec to the compositor.
+Optional LittleCMS2 (version 2.12 or newer) enables [per-display SDR ICC profiles](docs/sdr-display-profiles.md).
 At runtime it needs `adwaita-icon-theme` and `xwayland`. Tests also need
 `libgtest-dev`.
 

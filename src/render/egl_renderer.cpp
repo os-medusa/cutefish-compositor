@@ -3,6 +3,7 @@
 // found in the LICENSE file.
 
 #include "render/egl_renderer.h"
+#include "render/icc_display_pass.h"
 
 #include <GLES3/gl3.h>
 // Extension declarations require the core GL types first.
@@ -773,8 +774,20 @@ bool EglRenderer::repaints(const base::Rect &logical) const
     return m_repaint->intersects(physicalDamage(logical, outputContext(), m_current->size()));
 }
 
+std::unique_ptr<IccDisplayPass> EglRenderer::createIccPass(const IccLut &lut, const base::Size &size)
+{
+    return IccDisplayPass::create(m_context, lut, size);
+}
+
 bool EglRenderer::endFrame()
 {
+    bool unused = false;
+    return endDisplayFrame(nullptr, {}, unused);
+}
+
+bool EglRenderer::endDisplayFrame(IccDisplayPass *profile, const ColorTransform &gains, bool &iccFailed)
+{
+    iccFailed = false;
     if (!m_current)
         return false;
     if (m_frameFailed) {
@@ -789,6 +802,12 @@ bool EglRenderer::endFrame()
             cancelFrame();
             return false;
         }
+    }
+    if (profile && (outputContext().colorMode != OutputColorMode::Sdr
+                    || !profile->draw(m_current->size(), gains))) {
+        iccFailed = true;
+        cancelFrame();
+        return false;
     }
     const bool ok = m_current->swap(m_swapState);
     ++m_framesEnded;

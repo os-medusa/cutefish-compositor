@@ -602,7 +602,8 @@ backend::ScanoutController::Config colorConfig(bool ctm, uint64_t lutSize)
     return config;
 }
 
-constexpr render::ColorTransform kWarm {1.0f, 0.75f, 0.5f};
+using ColorPath = render::OutputColorPath;
+constexpr render::OutputColorRequest kWarm {.gains = {1.0f, 0.75f, 0.5f}};
 
 } // namespace
 
@@ -610,10 +611,13 @@ TEST_F(ScanoutTest, ATintRidesTheNextPageFlipAsACtm)
 {
     m_controller = std::make_unique<backend::ScanoutController>(m_device.get(),
                                                                 colorConfig(true, 4096));
-    ASSERT_TRUE(m_controller->supportsColorTransform());
-    ASSERT_TRUE(m_controller->setColorTransform(kWarm));
+    ASSERT_TRUE(m_controller->colorCapabilities().ctm);
+    ASSERT_EQ(m_controller->prepareColor(kWarm, false).path, ColorPath::Ctm);
 
     ASSERT_TRUE(m_controller->commit({compositedContent()}, false, nullptr, 0, nullptr));
+    ASSERT_EQ(m_device->commits.size(), 2u);
+    EXPECT_TRUE(m_device->commits.front().flags & DRM_MODE_ATOMIC_TEST_ONLY);
+    EXPECT_FALSE(m_device->commits.front().flags & DRM_MODE_ATOMIC_ALLOW_MODESET);
     const backend::AtomicRequest &flip = m_device->commits.back().request;
     EXPECT_TRUE(m_device->commits.back().flags & DRM_MODE_ATOMIC_NONBLOCK);
     bool found = false;
@@ -634,14 +638,16 @@ TEST_F(ScanoutTest, ATintRidesTheNextPageFlipAsACtm)
     ASSERT_TRUE(m_controller->commit({compositedContent()}, false, nullptr, 0, nullptr));
     propertyValue(m_device->commits.back().request, kCrtcId, kCtm, &found);
     EXPECT_FALSE(found);
-    EXPECT_FALSE(m_controller->setColorTransform(kWarm));
+    const auto before = m_device->lastBlob;
+    EXPECT_EQ(m_controller->prepareColor(kWarm, false).path, ColorPath::Ctm);
+    EXPECT_EQ(m_device->lastBlob, before);
 }
 
 TEST_F(ScanoutTest, AModesetKeepsTheTint)
 {
     m_controller = std::make_unique<backend::ScanoutController>(m_device.get(),
                                                                 colorConfig(true, 4096));
-    ASSERT_TRUE(m_controller->setColorTransform(kWarm));
+    ASSERT_EQ(m_controller->prepareColor(kWarm, false).path, ColorPath::Ctm);
     ASSERT_TRUE(m_controller->commit({compositedContent()}, true, nullptr, 42, nullptr));
 
     const backend::AtomicRequest &modeset = m_device->commits.back().request;
@@ -659,8 +665,8 @@ TEST_F(ScanoutTest, WithoutACtmTheTintGoesIntoTheGammaLut)
 {
     m_controller = std::make_unique<backend::ScanoutController>(m_device.get(),
                                                                 colorConfig(false, 5));
-    ASSERT_TRUE(m_controller->supportsColorTransform());
-    ASSERT_TRUE(m_controller->setColorTransform(kWarm));
+    ASSERT_TRUE(m_controller->colorCapabilities().gammaLut);
+    ASSERT_EQ(m_controller->prepareColor(kWarm, false).path, ColorPath::GammaLut);
     ASSERT_TRUE(m_controller->commit({compositedContent()}, false, nullptr, 0, nullptr));
 
     const uint64_t blob = propertyValue(m_device->commits.back().request, kCrtcId, kGammaLut);
@@ -676,26 +682,37 @@ TEST_F(ScanoutTest, WithoutACtmTheTintGoesIntoTheGammaLut)
 
 TEST_F(ScanoutTest, WithoutColourPropertiesNothingIsTinted)
 {
-    EXPECT_FALSE(m_controller->supportsColorTransform());
-    EXPECT_FALSE(m_controller->setColorTransform(kWarm));
+    EXPECT_FALSE(m_controller->colorCapabilities().ctm);
+    EXPECT_EQ(m_controller->prepareColor(kWarm, false).path, ColorPath::Unsupported);
 
     m_controller = std::make_unique<backend::ScanoutController>(m_device.get(),
                                                                 colorConfig(false, 1));
-    EXPECT_FALSE(m_controller->supportsColorTransform());
+    EXPECT_FALSE(m_controller->colorCapabilities().gammaLut);
+}
+
+TEST_F(ScanoutTest, AnImplausiblyLargeLutFallsBackWithoutAllocatingABlob)
+{
+    m_controller = std::make_unique<backend::ScanoutController>(m_device.get(),
+                                                                colorConfig(false, 1ull << 32));
+    EXPECT_FALSE(m_controller->colorCapabilities().gammaLut);
+    EXPECT_EQ(m_controller->prepareColor(kWarm, true).path, ColorPath::Compositor);
+    EXPECT_TRUE(m_device->blobs.empty());
 }
 
 TEST_F(ScanoutTest, TheIdentityUnsetsTheCtmAndFreesTheOldBlob)
 {
     m_controller = std::make_unique<backend::ScanoutController>(m_device.get(),
                                                                 colorConfig(true, 0));
-    ASSERT_TRUE(m_controller->setColorTransform(kWarm));
+    ASSERT_EQ(m_controller->prepareColor(kWarm, false).path, ColorPath::Ctm);
     ASSERT_TRUE(m_controller->commit({compositedContent()}, false, nullptr, 0, nullptr));
     const uint32_t blob = uint32_t(propertyValue(m_device->commits.back().request, kCrtcId, kCtm));
 
-    ASSERT_TRUE(m_controller->setColorTransform({}));
-    EXPECT_NE(std::find(m_device->destroyedBlobs.begin(), m_device->destroyedBlobs.end(), blob),
+    ASSERT_EQ(m_controller->prepareColor({}, false).path, ColorPath::Identity);
+    EXPECT_EQ(std::find(m_device->destroyedBlobs.begin(), m_device->destroyedBlobs.end(), blob),
               m_device->destroyedBlobs.end());
     ASSERT_TRUE(m_controller->commit({compositedContent()}, false, nullptr, 0, nullptr));
+    EXPECT_NE(std::find(m_device->destroyedBlobs.begin(), m_device->destroyedBlobs.end(), blob),
+              m_device->destroyedBlobs.end());
     bool found = false;
     EXPECT_EQ(propertyValue(m_device->commits.back().request, kCrtcId, kCtm, &found), 0u);
     EXPECT_TRUE(found);
@@ -705,7 +722,7 @@ TEST_F(ScanoutTest, APlaneTestCarriesThePendingTint)
 {
     m_controller = std::make_unique<backend::ScanoutController>(m_device.get(),
                                                                 colorConfig(true, 0));
-    ASSERT_TRUE(m_controller->setColorTransform(kWarm));
+    ASSERT_EQ(m_controller->prepareColor(kWarm, false).path, ColorPath::Ctm);
     auto buffer = std::make_shared<TestBuffer>(kOutputSize);
     scene::OverlayPlan plan;
     plan.primary = makeCandidate(buffer, base::Rect(base::Point(0, 0), kOutputSize), 0);
@@ -716,11 +733,100 @@ TEST_F(ScanoutTest, APlaneTestCarriesThePendingTint)
     EXPECT_NE(propertyValue(test.request, kCrtcId, kCtm), 0u);
 }
 
+TEST_F(ScanoutTest, ARefusedBypassCanBeAnExplicitIdentityMatrixOrRamp)
+{
+    for (bool ctm : {true, false}) {
+        SCOPED_TRACE(ctm);
+        m_controller = std::make_unique<backend::ScanoutController>(m_device.get(), colorConfig(ctm, 5));
+        m_device->commitFilter = {};
+        ASSERT_EQ(m_controller->prepareColor(kWarm, true).path, ctm ? ColorPath::Ctm : ColorPath::GammaLut);
+        ASSERT_TRUE(m_controller->commit({compositedContent()}, false, nullptr, 0, nullptr));
+        const auto property = ctm ? kCtm : kGammaLut;
+        const auto old = propertyValue(m_device->commits.back().request, kCrtcId, property);
+        ASSERT_NE(old, 0u);
+        m_device->commitFilter = [property](const auto &commit) {
+            bool present = false;
+            const auto blob = propertyValue(commit.request, kCrtcId, property, &present);
+            return !present || blob != 0; // Driver accepts a neutral table but not bypass.
+        };
+        ASSERT_EQ(m_controller->prepareColor({}, true).path, ColorPath::Identity);
+        ASSERT_TRUE(m_controller->commit({compositedContent()}, false, nullptr, 0, nullptr));
+        const auto blob = propertyValue(m_device->commits.back().request, kCrtcId, property);
+        ASSERT_NE(blob, 0u);
+        ASSERT_NE(blob, old);
+        if (ctm) {
+            auto matrix = m_device->blobAs<drm_color_ctm>(blob);
+            ASSERT_EQ(matrix.size(), 1u);
+            for (int i = 0; i < 9; ++i)
+                EXPECT_EQ(matrix[0].matrix[i], i % 4 == 0 ? (uint64_t{1} << 32) : 0u);
+        } else {
+            auto ramp = m_device->blobAs<drm_color_lut>(blob);
+            ASSERT_EQ(ramp.size(), 5u);
+            for (size_t i = 0; i < ramp.size(); ++i) {
+                const auto expected = uint16_t(std::lround(double(i) * 65535 / 4));
+                EXPECT_EQ(ramp[i].red, expected);
+                EXPECT_EQ(ramp[i].green, expected);
+                EXPECT_EQ(ramp[i].blue, expected);
+            }
+        }
+        EXPECT_EQ(m_controller->prepareColor({}, true).path, ColorPath::Identity);
+        ASSERT_TRUE(m_controller->commit({compositedContent()}, false, nullptr, 0, nullptr));
+    }
+}
+
+TEST_F(ScanoutTest, RetainsAcceptedColorAndRejectsDoubleTintIfNoNeutralStateWorks)
+{
+    for (bool baked : {false, true}) {
+        SCOPED_TRACE(baked);
+        m_controller = std::make_unique<backend::ScanoutController>(m_device.get(), colorConfig(true, 0));
+        m_device->commitFilter = {};
+        ASSERT_EQ(m_controller->prepareColor(kWarm, true).path, ColorPath::Ctm);
+        ASSERT_TRUE(m_controller->commit({compositedContent()}, false, nullptr, 0, nullptr));
+        const auto old = propertyValue(m_device->commits.back().request, kCrtcId, kCtm);
+        ASSERT_NE(old, 0u);
+        int acceptedReal = 0;
+        m_device->commitFilter = [old, &acceptedReal](const auto &commit) {
+            bool present = false;
+            const auto blob = propertyValue(commit.request, kCrtcId, kCtm, &present);
+            if (present && blob != old)
+                return false;
+            if (!(commit.flags & DRM_MODE_ATOMIC_TEST_ONLY))
+                ++acceptedReal;
+            return true;
+        };
+        // A request lowered to a shader also stages a hardware bypass.
+        render::OutputColorRequest desired;
+        if (baked) {
+            m_device->blobFails = true;
+            desired.gains = {1.f, .25f, .125f};
+            ASSERT_EQ(m_controller->prepareColor(desired, true).path, ColorPath::Compositor);
+            m_device->blobFails = false;
+        } else {
+            ASSERT_EQ(m_controller->prepareColor(desired, true).path, ColorPath::Identity);
+        }
+        const auto submit = [&](bool hasBaked) {
+            return m_controller->commit({compositedContent()}, false, nullptr, 0, nullptr, false,
+                                        std::nullopt, false, hasBaked);
+        };
+        EXPECT_EQ(submit(baked), !baked);
+        EXPECT_EQ(acceptedReal, baked ? 0 : 1);
+        const auto held = m_controller->prepareColor(desired, true);
+        EXPECT_EQ(held.path, ColorPath::Ctm);
+        EXPECT_EQ(held.gains, kWarm.gains); // The requested reset is not reported as active.
+        EXPECT_FALSE(submit(true));
+        EXPECT_TRUE(submit(false)); // A fresh neutral FB advances under the old color.
+        m_device->commitFilter = {};
+        const render::OutputColorRequest next {.gains = {1.f, .8f, .7f}};
+        EXPECT_EQ(m_controller->prepareColor(next, true).gains, next.gains);
+        EXPECT_TRUE(submit(false)); // A different request can retry the hardware.
+    }
+}
+
 TEST_F(ScanoutTest, AFailedFlipKeepsTheTintForTheNextOne)
 {
     m_controller = std::make_unique<backend::ScanoutController>(m_device.get(),
                                                                 colorConfig(true, 0));
-    ASSERT_TRUE(m_controller->setColorTransform(kWarm));
+    ASSERT_EQ(m_controller->prepareColor(kWarm, false).path, ColorPath::Ctm);
     m_device->commitFilter = [](const testing::FakeDrmDevice::Commit &) {
         return false;
     };
@@ -729,14 +835,14 @@ TEST_F(ScanoutTest, AFailedFlipKeepsTheTintForTheNextOne)
     m_device->commitFilter = nullptr;
     ASSERT_TRUE(m_controller->commit({compositedContent()}, false, nullptr, 0, nullptr));
     EXPECT_NE(propertyValue(m_device->commits.back().request, kCrtcId, kCtm), 0u);
-    EXPECT_TRUE(m_controller->supportsColorTransform());
+    EXPECT_TRUE(m_controller->colorCapabilities().ctm);
 }
 
 TEST_F(ScanoutTest, ATintTheDriverRefusesIsDroppedRatherThanTheFrame)
 {
     m_controller = std::make_unique<backend::ScanoutController>(m_device.get(),
                                                                 colorConfig(true, 0));
-    ASSERT_TRUE(m_controller->setColorTransform(kWarm));
+    ASSERT_EQ(m_controller->prepareColor(kWarm, false).path, ColorPath::Ctm);
     m_device->commitFilter = [](const testing::FakeDrmDevice::Commit &commit) {
         return std::none_of(commit.request.properties.begin(), commit.request.properties.end(),
                             [](const backend::AtomicProperty &property) {
@@ -749,8 +855,73 @@ TEST_F(ScanoutTest, ATintTheDriverRefusesIsDroppedRatherThanTheFrame)
     bool found = false;
     EXPECT_EQ(propertyValue(m_device->commits.back().request, kCrtcId, kCtm, &found), 0u);
     EXPECT_TRUE(found);
-    EXPECT_FALSE(m_controller->supportsColorTransform());
-    EXPECT_FALSE(m_controller->setColorTransform({1.0f, 0.5f, 0.0f}));
+    EXPECT_FALSE(m_controller->colorCapabilities().ctm);
+    EXPECT_EQ(m_controller->prepareColor(kWarm, false).path, ColorPath::Unsupported);
+}
+
+TEST_F(ScanoutTest, ARejectedCtmKeepsTheLastAcceptedBlobAndCanLowerToGamma)
+{
+    m_controller = std::make_unique<backend::ScanoutController>(m_device.get(), colorConfig(true, 5));
+    ASSERT_EQ(m_controller->prepareColor(kWarm, true).path, ColorPath::Ctm);
+    ASSERT_TRUE(m_controller->commit({compositedContent()}, false, nullptr, 0, nullptr));
+    const auto accepted = propertyValue(m_device->commits.back().request, kCrtcId, kCtm);
+    ASSERT_NE(accepted, 0u);
+    const render::OutputColorRequest warmer {.gains = {1.0f, 0.5f, 0.0f}};
+    ASSERT_EQ(m_controller->prepareColor(warmer, true).path, ColorPath::Ctm);
+    m_device->commitFilter = [accepted](const auto &commit) {
+        const auto blob = propertyValue(commit.request, kCrtcId, kCtm);
+        return !blob || blob == accepted;
+    };
+    ASSERT_TRUE(m_controller->commit({compositedContent()}, false, nullptr, 0, nullptr));
+    EXPECT_EQ(propertyValue(m_device->commits.back().request, kCrtcId, kCtm), accepted);
+    ASSERT_EQ(m_controller->prepareColor(warmer, true).path, ColorPath::GammaLut);
+    ASSERT_TRUE(m_controller->commit({compositedContent()}, false, nullptr, 0, nullptr));
+    EXPECT_EQ(propertyValue(m_device->commits.back().request, kCrtcId, kCtm), 0u);
+    EXPECT_NE(propertyValue(m_device->commits.back().request, kCrtcId, kGammaLut), 0u);
+}
+
+TEST_F(ScanoutTest, ARealFlipCanRejectACtmThatPassedItsPreflight)
+{
+    m_controller = std::make_unique<backend::ScanoutController>(m_device.get(), colorConfig(true, 5));
+    ASSERT_EQ(m_controller->prepareColor(kWarm, true).path, ColorPath::Ctm);
+    ASSERT_TRUE(m_controller->commit({compositedContent()}, false, nullptr, 0, nullptr));
+    const auto accepted = propertyValue(m_device->commits.back().request, kCrtcId, kCtm);
+    const render::OutputColorRequest warmer {.gains = {1, 0.5f, 0}};
+    ASSERT_EQ(m_controller->prepareColor(warmer, true).path, ColorPath::Ctm);
+    m_device->commits.clear();
+    m_device->commitFilter = [accepted](const auto &commit) {
+        const auto blob = propertyValue(commit.request, kCrtcId, kCtm);
+        return (commit.flags & DRM_MODE_ATOMIC_TEST_ONLY) || !blob || blob == accepted;
+    };
+    ASSERT_TRUE(m_controller->commit({compositedContent()}, false, nullptr, 0, nullptr));
+    ASSERT_EQ(m_device->commits.size(), 3u);
+    const auto candidate = propertyValue(m_device->commits[0].request, kCrtcId, kCtm);
+    EXPECT_TRUE(m_device->commits[0].flags & DRM_MODE_ATOMIC_TEST_ONLY);
+    EXPECT_FALSE(m_device->commits[1].flags & DRM_MODE_ATOMIC_TEST_ONLY);
+    EXPECT_NE(candidate, accepted);
+    EXPECT_EQ(propertyValue(m_device->commits[1].request, kCrtcId, kCtm), candidate);
+    EXPECT_EQ(propertyValue(m_device->commits[2].request, kCrtcId, kCtm), accepted);
+    ASSERT_EQ(m_controller->prepareColor(warmer, true).path, ColorPath::GammaLut);
+    ASSERT_TRUE(m_controller->commit({compositedContent()}, false, nullptr, 0, nullptr));
+    EXPECT_NE(propertyValue(m_device->commits.back().request, kCrtcId, kGammaLut), 0u);
+}
+
+TEST_F(ScanoutTest, BlobAllocationFailureStagesNeutralHardwareForSoftwarePixels)
+{
+    m_controller = std::make_unique<backend::ScanoutController>(m_device.get(), colorConfig(true, 5));
+    ASSERT_EQ(m_controller->prepareColor(kWarm, true).path, ColorPath::Ctm);
+    ASSERT_TRUE(m_controller->commit({compositedContent()}, false, nullptr, 0, nullptr));
+    m_device->blobFails = true;
+    const render::OutputColorRequest warmer {.gains = {1.0f, 0.5f, 0.0f}};
+    EXPECT_EQ(m_controller->prepareColor(warmer, true).path, ColorPath::Compositor);
+    ASSERT_TRUE(m_controller->commit({compositedContent()}, false, nullptr, 0, nullptr));
+    bool found = false;
+    EXPECT_EQ(propertyValue(m_device->commits.back().request, kCrtcId, kCtm, &found), 0u);
+    EXPECT_TRUE(found);
+    EXPECT_EQ(propertyValue(m_device->commits.back().request, kCrtcId, kGammaLut, &found), 0u);
+    EXPECT_TRUE(found);
+    m_device->blobFails = false;
+    EXPECT_EQ(m_controller->prepareColor(kWarm, true).path, ColorPath::Ctm);
 }
 
 TEST_F(ScanoutTest, APageFlipCarriesItsCompletionToken)

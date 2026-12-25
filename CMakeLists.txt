@@ -42,6 +42,7 @@ pkg_check_modules(Libdrm REQUIRED IMPORTED_TARGET libdrm)
 pkg_check_modules(Gbm REQUIRED IMPORTED_TARGET gbm)
 pkg_check_modules(Egl REQUIRED IMPORTED_TARGET egl)
 pkg_check_modules(GlesV2 REQUIRED IMPORTED_TARGET glesv2)
+pkg_check_modules(Lcms2 QUIET IMPORTED_TARGET lcms2>=2.12)
 pkg_check_modules(Xkbcommon REQUIRED IMPORTED_TARGET xkbcommon)
 pkg_check_modules(Libinput REQUIRED IMPORTED_TARGET libinput)
 pkg_check_modules(Libudev REQUIRED IMPORTED_TARGET libudev)
@@ -790,6 +791,10 @@ add_custom_command(OUTPUT "${CUTEFISH_SHADER_HEADER}"
     VERBATIM)
 add_library(cutefish-render STATIC
     "${CUTEFISH_SHADER_HEADER}"
+    src/render/icc_profile.cpp
+    src/render/icc_profile.h
+    src/render/icc_display_pass.cpp
+    src/render/icc_display_pass.h
     src/render/egl_renderer.cpp
     src/render/egl_renderer_draw.cpp
     src/render/egl_renderer.h
@@ -816,6 +821,7 @@ add_library(cutefish-render STATIC
     src/render/gaussian_kernel.cpp
     src/render/gaussian_kernel.h
     src/render/color_transform.h
+    src/render/output_color_pipeline.h
     src/render/texture.h
 )
 target_include_directories(cutefish-render PRIVATE ${CMAKE_CURRENT_BINARY_DIR})
@@ -823,6 +829,10 @@ target_link_libraries(cutefish-render
     PUBLIC cutefish-scene PkgConfig::Egl PkgConfig::GlesV2
     PRIVATE PkgConfig::Gbm PkgConfig::Libdrm
 )
+if(Lcms2_FOUND)
+    target_link_libraries(cutefish-render PRIVATE PkgConfig::Lcms2)
+    target_compile_definitions(cutefish-render PRIVATE CUTEFISH_HAVE_LCMS2=1)
+endif()
 set_target_properties(cutefish-render PROPERTIES POSITION_INDEPENDENT_CODE ON)
 
 add_library(cutefish-backend STATIC

@@ -12,6 +12,15 @@
 #include "wayland/protocols/image_capture.h"
 #include "wayland/server_util.h"
 #include <GLES2/gl2.h>
+#ifdef CUTEFISH_TEST_ICC
+#include "core/preferences.h"
+#include "display/edid.h"
+#include "render/icc_profile.h"
+#include "icc_test_util.h"
+#include <filesystem>
+#include <fstream>
+#include "base/file.h"
+#endif
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -105,6 +114,7 @@ protected:
     ScopedFd outFence;
     std::chrono::steady_clock::duration clockOffset {};
     bool acquireFails = false;
+    bool hasFreeBuffer = true;
     // The first pixel every acquired buffer must have; a grey, so the byte order does not matter.
     std::optional<uint8_t> checkPixel;
     // The first pixel of the last acquired buffer, red, green and blue, while asked for.
@@ -192,7 +202,7 @@ protected:
                 },
                 [&](base::Size size) {
                     return createTarget(size);
-                }));
+                }, [this] { return hasFreeBuffer; }));
         output.pixelSize = {16, 16};
         scene.setSize({16, 16});
         drm->presentationOutput = output.presentation;
@@ -392,6 +402,72 @@ protected:
     }
 };
 
+#ifdef CUTEFISH_TEST_ICC
+TEST_F(DrmOutputTest, ConfiguredSdrDisplayUsesProfileAfterCaptureAndBeforeSoftwareGain)
+{
+    base::file::TemporaryDirectory dir(std::filesystem::temp_directory_path().string());
+    ASSERT_TRUE(dir.isValid());
+    cutefish::setConfigHomeForTesting(dir.path());
+    struct ResetConfig { ~ResetConfig() { cutefish::setConfigHomeForTesting({}); } } reset;
+    std::string edid(128, '\0');
+    std::fill(edid.begin() + 1, edid.begin() + 7, char(0xff));
+    edid.back() = 6;
+    initialConfig.edid = edid;
+    const auto id = display::parseEdid(edid).key;
+    ASSERT_FALSE(id.empty());
+    const auto path = render::iccProfilePath(cutefish::preferencesDirectory(), "injected-mst-sibling", id);
+    std::filesystem::create_directories(std::filesystem::path(path).parent_path());
+    const auto data = icctest::profile(true);
+    { std::ofstream f(path, std::ios::binary); f.write(reinterpret_cast<const char*>(data.data()), data.size()); }
+    // Give the second output no hardware gain; the test observes the software order.
+    backend::DrmPropertyMap noCtm;
+    noCtm.insert("MODE_ID", 20, 0);
+    noCtm.insert("ACTIVE", 21, 0);
+    initialConfig.crtcProperties = std::move(noCtm);
+    auto managed = secondOutput();
+    ASSERT_TRUE(managed);
+    ASSERT_TRUE(managed->sdrIccConfigured());
+    EXPECT_FALSE(drm->sdrIccConfigured()); // Sharing an EGL context does not leak the profile.
+    EXPECT_FALSE(managed->sdrIccActive());
+    int stateChanges = 0, planned = 0;
+    auto connection = managed->sdrIccChanged.connect([&] { ++stateChanges; });
+    managed->setScanoutPlanner([&](auto, auto) { ++planned; return scene::OverlayPlan(); });
+    managed->setRenderCallback([](render::Renderer &, uint64_t) {
+        glDisable(GL_SCISSOR_TEST);
+        glClearColor(.5f, .5f, .5f, 1);
+        glClear(GL_COLOR_BUFFER_BIT);
+        std::array<uint8_t,4> raw{};
+        glReadPixels(0,0,1,1,GL_RGBA,GL_UNSIGNED_BYTE,raw.data());
+        EXPECT_NEAR(raw[0], 128, 1); // Scene and pre-display capture remain sRGB.
+    });
+    recordPixel = true;
+    managed->setOutputColorRequest({.gains = {1.f, .5f, .25f}});
+    ASSERT_TRUE(managed->enable());
+    ASSERT_TRUE(managed->sdrIccActive()) << managed->sdrIccStatus();
+    EXPECT_NEAR(lastPixel[0], 55, 2);
+    EXPECT_NEAR(lastPixel[1], 28, 2);
+    EXPECT_NEAR(lastPixel[2], 14, 2);
+    EXPECT_EQ(stateChanges, 1);
+    flip(0);
+    managed->setFlipTimeout(std::chrono::milliseconds(50));
+    managed->setBeginFrameCallback([](double) { return false; });
+    managed->warmUp();
+    ASSERT_TRUE(waitEvents(2));
+    EXPECT_EQ(planned, 0);
+    EXPECT_EQ(stateChanges, 1);
+    // No event or valid out-fence: don't certify the previous profile.
+    // The watchdog schedules one replacement even on an idle desktop.
+    ASSERT_TRUE(waitEvents(3));
+    EXPECT_FALSE(managed->sdrIccActive());
+    EXPECT_EQ(managed->sdrIccStatus(), "SDR presentation unconfirmed");
+    flip(2);
+    EXPECT_TRUE(managed->sdrIccActive());
+    EXPECT_EQ(stateChanges, 3);
+    managed->disable();
+    EXPECT_FALSE(managed->sdrIccActive());
+}
+#endif
+
 TEST_F(DrmOutputTest, HdrRequestWithoutActivationSupportDoesNotChangeSdr)
 {
     ASSERT_TRUE(drm->enable());
@@ -427,7 +503,8 @@ TEST_F(DrmOutputTest, NativeHdrModesetClearsSdrColorAndCursorPlaneInTheSameCommi
     config.connectorProperties.insert("max bpc", {32, 8, DRM_MODE_PROP_RANGE, std::pair{6u, 12u}, {}});
     backend::ScanoutController scanout(&device, std::move(config));
     scanout.setHardwareCursor(true);
-    ASSERT_TRUE(scanout.setColorTransform({1.0f, 0.5f, 0.25f}));
+    ASSERT_EQ(scanout.prepareColor({.gains = {1.0f, 0.5f, 0.25f}}, true).path,
+              render::OutputColorPath::Ctm);
 
     uint32_t blob = 0;
     const auto metadata = backend::makeHdr10Metadata(1000);
@@ -448,6 +525,17 @@ TEST_F(DrmOutputTest, NativeHdrModesetClearsSdrColorAndCursorPlaneInTheSameCommi
     EXPECT_TRUE(found);
     EXPECT_EQ(propertyValue(hdr, 12, cursor.properties.id("FB_ID"), &found), 0u);
     EXPECT_TRUE(found);
+
+    // Changing the saved SDR request during HDR must not apply it to PQ
+    // nor re-test a settled link on every ordinary page flip.
+    const auto count = device.commits.size();
+    ASSERT_EQ(scanout.prepareColor({.gains = {1.0f, 0.75f, 0.5f}}, true).path,
+              render::OutputColorPath::Ctm);
+    ASSERT_TRUE(scanout.commit({primary}, false, nullptr, 5, nullptr, false, blob));
+    ASSERT_EQ(device.commits.size(), count + 1);
+    propertyValue(device.commits.back().request, 7, 24, &found);
+    EXPECT_FALSE(found);
+    EXPECT_FALSE(device.commits.back().flags & DRM_MODE_ATOMIC_TEST_ONLY);
 
     ASSERT_TRUE(scanout.commit({primary}, true, nullptr, 5, nullptr, false, 0u));
     const auto &sdr = device.commits.back().request;
@@ -640,6 +728,37 @@ TEST_F(DrmOutputTest, AWaitingDriversCursorFollowsThePointerAfterEachFlip)
     flip(events.size() - 1);
     EXPECT_EQ(device.moveCursorCalls, moves + 1);
     EXPECT_EQ(device.cursorPosition, base::Point(40, 40));
+}
+
+TEST_F(DrmOutputTest, CursorTintFollowsTheDisplayedFrameNotAnUnlatchedSoftwareFrame)
+{
+    device.maxCursor = {16, 16};
+    auto second = secondOutput();
+    ASSERT_TRUE(second);
+    ASSERT_TRUE(second->enable());
+    flip(0);
+    uint8_t pixel[] = {200, 100, 40, 255};
+    ASSERT_TRUE(second->setCursorImage({pixel, {1, 1}, 4, {0, 0}}));
+    const auto cursorBlue = [&] {
+        return static_cast<const uint8_t *>(device.dumbMappings.at(device.cursorHandle))[0];
+    };
+    EXPECT_EQ(cursorBlue(), 200);
+
+    device.blobFails = true; // Software fallback for this exact request.
+    second->setOutputColorRequest({.gains = {1, 0.5f, 0.25f}});
+    ASSERT_EQ(second->colorPlan().path, render::OutputColorPath::Compositor);
+    ASSERT_TRUE(waitEvents(2));
+    EXPECT_EQ(cursorBlue(), 200); // Primary not latched yet.
+    flip(1);
+    EXPECT_EQ(cursorBlue(), 50);
+
+    device.blobFails = false;
+    second->setOutputColorRequest({.gains = {1, 0.75f, 0.5f}});
+    ASSERT_EQ(second->colorPlan().path, render::OutputColorPath::Ctm);
+    ASSERT_TRUE(waitEvents(3));
+    EXPECT_EQ(cursorBlue(), 50);
+    flip(2);
+    EXPECT_EQ(cursorBlue(), 200); // Hardware now applies the new CRTC gain.
 }
 
 TEST_F(DrmOutputTest, JointTestFailureDoesNotCommitOrRetireEitherRoute)
@@ -1020,18 +1139,18 @@ TEST_F(DrmOutputTest, WithoutColourPropertiesTheTintIsBlendedOverEachFrame)
     recordPixel = true;
     ASSERT_TRUE(drm->enable());
     flip(0);
-    EXPECT_FALSE(drm->supportsColorTransform());
+    EXPECT_TRUE(drm->canApplyOutputColor());
     EXPECT_EQ(lastPixel, (std::array<uint8_t, 3> {204, 204, 204}));
 
-    drm->setColorTransform({1.0f, 0.5f, 0.25f});
-    EXPECT_TRUE(drm->blendsColorTransform());
+    drm->setOutputColorRequest({.gains = {1.0f, 0.5f, 0.25f}});
+    EXPECT_EQ(drm->colorPlan().path, render::OutputColorPath::Compositor);
     ASSERT_TRUE(waitEvents(2));
     EXPECT_EQ(lastPixel, (std::array<uint8_t, 3> {204, 102, 51}));
     EXPECT_FALSE(propertyValue(device.commits.back().request, 7, 24));
     flip(1);
 
-    drm->setColorTransform({});
-    EXPECT_FALSE(drm->blendsColorTransform());
+    drm->setOutputColorRequest({});
+    EXPECT_EQ(drm->colorPlan().path, render::OutputColorPath::Identity);
     ASSERT_TRUE(waitEvents(3));
     EXPECT_EQ(lastPixel, (std::array<uint8_t, 3> {204, 204, 204}));
     flip(2);
@@ -1137,6 +1256,8 @@ TEST_F(DrmOutputTest, ALostFlipEventStopsHoldingLaterFrames)
     ASSERT_TRUE(drm->enable());
     flip(0);
     EXPECT_EQ(a.events, std::vector<char> {'p'});
+    const int oldBuffersReleased = released;
+    drm->setSecureScanout(true);
     auto &b = update();
     drm->scheduleFrame();
     ASSERT_TRUE(waitEvents(2));
@@ -1146,13 +1267,122 @@ TEST_F(DrmOutputTest, ALostFlipEventStopsHoldingLaterFrames)
     ASSERT_GE(roundtrip(), 0);
     EXPECT_EQ(b.events, std::vector<char> {'d'});
     EXPECT_TRUE(c.events.empty());
-    EXPECT_EQ(pacing, 2);
+    EXPECT_FALSE(drm->lastPresentedFrameWasSecure());
+    EXPECT_EQ(released, oldBuffersReleased); // Previous GBM primary may still be visible.
+    EXPECT_EQ(pacing, 1);
     flip(2, 44);
     EXPECT_EQ(c.events, std::vector<char> {'p'});
     EXPECT_EQ(c.seqLo, 44u);
     flip(1, 43);
     EXPECT_EQ(b.events, std::vector<char> {'d'});
-    EXPECT_EQ(pacing, 3);
+    EXPECT_TRUE(drm->lastPresentedFrameWasSecure());
+    EXPECT_GT(released, oldBuffersReleased);
+    EXPECT_EQ(pacing, 2);
+}
+
+TEST_F(DrmOutputTest, UncertainFullBufferPoolParksBeforeShowingOnlyFreshSecurePixels)
+{
+    drm->setBeginFrameCallback([](double) { return false; });
+    ASSERT_TRUE(drm->enable());
+    flip(0);
+    drm->setFlipTimeout(std::chrono::milliseconds(50));
+    drm->warmUp();
+    ASSERT_TRUE(waitEvents(2));
+    const int held = released;
+    bool permitPark = false, lockReady = false;
+    int parkAttempts = 0;
+    const auto lost = drm->frameDiscarded.connect([&](uint64_t frame) {
+        if (frame == events[1].frame) {
+            hasFreeBuffer = false;
+            drm->setSecureContentCheck([&](double) { return lockReady; });
+            drm->setSecureScanout(true);
+        }
+    });
+    accept = [&](const auto &commit) {
+        bool present = false;
+        const auto active = propertyValue(commit.request, 7, 21, &present);
+        if (present && !active) {
+            ++parkAttempts;
+            return permitPark;
+        }
+        return true;
+    };
+    ASSERT_TRUE(test::runUntil([&] { return parkAttempts > 0; }, std::chrono::seconds(2)));
+    EXPECT_EQ(released, held); // Failed disable cannot release either possible front.
+    EXPECT_FALSE(drm->lastPresentedFrameWasSecure());
+    permitPark = true;
+    drm->warmUp();
+    ASSERT_TRUE(test::runUntil([&] { return released > held; }, std::chrono::seconds(2)));
+    EXPECT_FALSE(drm->lastPresentedFrameWasSecure());
+    EXPECT_EQ(events.size(), 2u); // Park accepted; unready lock cannot re-enable.
+    lockReady = true;
+    drm->warmUp();
+    ASSERT_TRUE(waitEvents(3));
+    EXPECT_TRUE(device.commits.back().flags & DRM_MODE_ATOMIC_ALLOW_MODESET);
+    EXPECT_EQ(propertyValue(device.commits.back().request, 7, 21), 1u);
+    EXPECT_TRUE(drm->lastPresentedFrameWasSecure());
+}
+
+TEST_F(DrmOutputTest, ReprobeCannotCarryAnUnconfirmedPreviouslyDirectPrimary)
+{
+    update();
+    ASSERT_TRUE(drm->enable());
+    flip(0);
+    update();
+    promote();
+    drm->scheduleFrame();
+    ASSERT_TRUE(waitEvents(2));
+    flip(1);
+    ASSERT_EQ(storage->references, 1);
+    drm->setFlipTimeout(std::chrono::milliseconds(50));
+    drm->setDirectScanoutEnabled(false);
+    ASSERT_TRUE(waitEvents(3)); // The previous direct primary may still be live.
+    bool permit = false, attempted = false;
+    int parks = 0;
+    accept = [&](const auto &commit) {
+        bool present = false;
+        if (propertyValue(commit.request, 7, 21, &present) == 0 && present) {
+            ++parks;
+            return permit;
+        }
+        return true;
+    };
+    const auto lost = drm->frameDiscarded.connect([&](uint64_t frame) {
+        if (frame == events[2].frame && !attempted) {
+            attempted = true;
+            EXPECT_FALSE(drm->retireForReprobe(true, true));
+        }
+    });
+    ASSERT_TRUE(test::runUntil([&] { return attempted; }, std::chrono::seconds(2)));
+    EXPECT_EQ(parks, 1);
+    EXPECT_EQ(storage->references, 1);
+    permit = true;
+    EXPECT_TRUE(drm->retireForReprobe(true, true));
+    EXPECT_EQ(parks, 2);
+    EXPECT_EQ(storage->references, 0);
+}
+
+TEST_F(DrmOutputTest, MissingFlipNeverReleasesAStillPossiblyVisibleClientBuffer)
+{
+    update();
+    ASSERT_TRUE(drm->enable());
+    flip(0);
+    update();
+    promote();
+    drm->scheduleFrame();
+    ASSERT_TRUE(waitEvents(2));
+    flip(1);
+    ASSERT_EQ(storage->references, 1);
+    drm->setFlipTimeout(std::chrono::milliseconds(50));
+    drm->setDirectScanoutEnabled(false);
+    ASSERT_TRUE(waitEvents(3)); // Replacement queued, no flip or out-fence.
+    ASSERT_TRUE(waitEvents(4)); // Watchdog's single blocking recovery submission.
+    EXPECT_FALSE(device.commits.back().flags & DRM_MODE_ATOMIC_NONBLOCK);
+    EXPECT_EQ(storage->references, 1);
+    EXPECT_EQ(storage->releases, 0);
+    flip(3);
+    EXPECT_EQ(storage->references, 0);
+    EXPECT_EQ(storage->releases, 1);
 }
 
 TEST_F(DrmOutputTest, AFrameWithNothingToDrawBeginsButIsNeitherDrawnNorFlipped)
@@ -1233,9 +1463,9 @@ TEST_F(DrmOutputTest, ATintFlipsWithNothingNewToDrawAndSurvivesAWake)
     update();
     ASSERT_TRUE(drm->enable());
     flip(0);
-    ASSERT_TRUE(drm->supportsColorTransform());
+    ASSERT_TRUE(drm->canApplyOutputColor());
 
-    drm->setColorTransform({1.0f, 0.75f, 0.5f});
+    drm->setOutputColorRequest({.gains = {1.0f, 0.75f, 0.5f}});
     ASSERT_TRUE(waitEvents(2));
     const auto &tinted = device.commits.back();
     EXPECT_FALSE(tinted.flags & DRM_MODE_ATOMIC_ALLOW_MODESET);
@@ -1244,7 +1474,7 @@ TEST_F(DrmOutputTest, ATintFlipsWithNothingNewToDrawAndSurvivesAWake)
     flip(1);
 
     const size_t commits = device.commits.size();
-    drm->setColorTransform({1.0f, 0.75f, 0.5f});
+    drm->setOutputColorRequest({.gains = {1.0f, 0.75f, 0.5f}});
     settle();
     EXPECT_EQ(device.commits.size(), commits);
 
@@ -1298,6 +1528,56 @@ TEST_F(DrmOutputTest, RejectedQueuedCommitRetriesWithoutNewDamage)
     EXPECT_EQ(acquired, 5);
     EXPECT_EQ(events.back().frame, events[2].frame + 2);
     flip(3, 0);
+}
+
+TEST_F(DrmOutputTest, ARejectedCtmRepaintsAnIdleSceneOnceWithTheCompositor)
+{
+    drm->setBeginFrameCallback([](double) { return false; });
+    drm->setRenderCallback([](render::Renderer &renderer, uint64_t) {
+        renderer.clear({0.8f, 0.8f, 0.8f, 1});
+    });
+    recordPixel = true;
+    ASSERT_TRUE(drm->enable());
+    flip(0);
+    accept = [](const auto &commit) { return !propertyValue(commit.request, 7, 24); };
+    drm->setOutputColorRequest({.gains = {1, 0.5f, 0.25f}});
+    ASSERT_TRUE(waitEvents(2)); // rejected CTM; frame retained with neutral KMS
+    EXPECT_EQ(drm->colorPlan().path, render::OutputColorPath::Compositor);
+    flip(1);
+    ASSERT_TRUE(waitEvents(3)); // no scene damage; one corrective frame
+    EXPECT_EQ(lastPixel, (std::array<uint8_t, 3> {204, 102, 51}));
+    flip(2);
+    const auto count = device.commits.size();
+    drm->setOutputColorRequest({render::ColorDomain::DisplayLinear, {1, 0.5f, 0.25f}});
+    test::runFor(std::chrono::milliseconds(60));
+    EXPECT_EQ(device.commits.size(), count);
+    EXPECT_EQ(drm->colorPlan().path, render::OutputColorPath::Compositor);
+}
+
+TEST_F(DrmOutputTest, RetainedSoftwarePixelsResumeBeforeTheNewHardwareTint)
+{
+    drm->setRenderCallback([](render::Renderer &renderer, uint64_t) {
+        renderer.clear({0.8f, 0.8f, 0.8f, 1});
+    });
+    recordPixel = true;
+    ASSERT_TRUE(drm->enable());
+    flip(0);
+    device.blobFails = true;
+    drm->setOutputColorRequest({.gains = {1, 0.5f, 0.25f}});
+    ASSERT_TRUE(waitEvents(2));
+    EXPECT_EQ(lastPixel, (std::array<uint8_t, 3> {204, 102, 51}));
+    active = false;
+    drm->disable(); // KMS is inactive; keep the in-flight, already tinted FB.
+    device.blobFails = false;
+    drm->setOutputColorRequest({.gains = {1, 0.75f, 0.5f}});
+    ASSERT_EQ(drm->colorPlan().path, render::OutputColorPath::Ctm);
+    active = true;
+    ASSERT_TRUE(drm->enable());
+    EXPECT_EQ(propertyValue(device.commits.back().request, 7, 24), 0u);
+    flip(2);
+    ASSERT_TRUE(waitEvents(4));
+    EXPECT_NE(propertyValue(device.commits.back().request, 7, 24), 0u);
+    EXPECT_EQ(lastPixel, (std::array<uint8_t, 3> {204, 204, 204}));
 }
 
 TEST_F(DrmOutputTest, DisablingDiscardsTheQueuedFrameAndReleasesItsBuffer)
@@ -1840,6 +2120,42 @@ TEST_F(DrmOutputTest, RetirementThatKeepsItsRouteStillTurnsOffAClientBuffer)
     bool found = false;
     EXPECT_EQ(propertyValue(device.commits.back().request, 7, 21, &found), 0u);
     EXPECT_TRUE(found) << "the CRTC was not turned off";
+}
+
+TEST_F(DrmOutputTest, ReprobeBlanksARouteWithPotentiallyBakedPixels)
+{
+    ASSERT_TRUE(drm->enable());
+    flip(0);
+    device.blobFails = true;
+    drm->setOutputColorRequest({.gains = {1, 0.5f, 0.25f}});
+    ASSERT_TRUE(waitEvents(2));
+    ASSERT_EQ(drm->colorPlan().path, render::OutputColorPath::Compositor);
+    const auto before = device.realCommitCount();
+    ASSERT_TRUE(drm->retireForReprobe(true, true));
+    ASSERT_EQ(device.realCommitCount(), before + 1);
+    bool found = false;
+    EXPECT_EQ(propertyValue(device.commits.back().request, 7, 21, &found), 0u);
+    EXPECT_TRUE(found);
+}
+
+TEST_F(DrmOutputTest, ModesetDoesNotCopyBakedPixelsWhileANeutralFlipIsPending)
+{
+    ASSERT_TRUE(drm->enable());
+    flip(0);
+    device.blobFails = true;
+    drm->setOutputColorRequest({.gains = {1, 0.5f, 0.25f}});
+    ASSERT_TRUE(waitEvents(2));
+    ASSERT_EQ(drm->colorPlan().path, render::OutputColorPath::Compositor);
+    flip(1);
+    device.blobFails = false;
+    drm->setOutputColorRequest({.gains = {1, 0.75f, 0.5f}});
+    ASSERT_TRUE(waitEvents(3));
+    ASSERT_EQ(drm->colorPlan().path, render::OutputColorPath::Ctm);
+    // The neutral-buffer flip has not completed. GETCRTC could return the
+    // previous, software-adjusted primary; do not even attempt an export.
+    device.exportedCrtcs.clear();
+    ASSERT_TRUE(Output::configure({{drm.get(), drm->mode(), true}}, false));
+    EXPECT_TRUE(device.exportedCrtcs.empty());
 }
 
 TEST_F(DrmOutputTest, ModesetBufferCarriesOverTheFrameTheCrtcShows)

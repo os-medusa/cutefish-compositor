@@ -96,6 +96,8 @@ inline int displayColorDetails(const base::dbus::Proxy &service, const std::stri
                 std::printf("; effective white %d cd/m²", int(r["effectiveReferenceWhite"].toInt()));
             if (r["targetPeakLuminance"].isNumber())
                 std::printf("; HDR target peak %d cd/m²", int(r["targetPeakLuminance"].toInt()));
+            if (r["targetHeadroom"].isNumber())
+                std::printf("; HDR target headroom %.2fx", r["targetHeadroom"].toDouble());
             if (!r["reason"].toString().empty())
                 std::printf(" - %s", r["reason"].toString().c_str());
             std::puts("");

@@ -75,6 +75,27 @@ std::string withCta(std::string extension, int advertised = 1)
     return base + extension;
 }
 
+// Build DisplayID sections independently of the parser. A DisplayID section
+// inside an EDID extension has its own checksum in addition to EDID byte 127.
+std::string embeddedCta(std::string data, unsigned revision = 0)
+{
+    return std::string{char(0x81), char(revision), char(data.size())} + data;
+}
+
+std::string displayId(std::string data, unsigned continuations = 0,
+                      unsigned version = 0x20, unsigned use = 2)
+{
+    std::string block{char(0x70), char(version), char(data.size()), char(use), char(continuations)};
+    block += data;
+    unsigned sum = 0;
+    for (unsigned char c : std::string_view(block).substr(1))
+        sum += c;
+    block += char((-sum) & 255);
+    block.resize(128, '\0');
+    setChecksum(block);
+    return block;
+}
+
 } // namespace
 
 TEST(Edid, ReadsManufacturerAndMonitorName)
@@ -157,4 +178,104 @@ TEST(Edid, ReportsHlgAndBt2020YccAsSinkCapabilitiesNotAsRgbPqEligibility)
     EXPECT_TRUE(hdr.bt2020Ycc);
     EXPECT_FALSE(hdr.pq);
     EXPECT_FALSE(hdr.supportsHdr10());
+}
+
+TEST(Edid, ReadsDisplayIdEmbeddedCtaWithTheSameUnitsAsTopLevelCta)
+{
+    const auto collection = hex("e305c000e6060c01908010");
+    for (unsigned version : {0x13, 0x20, 0x21}) {
+        SCOPED_TRACE(version);
+        // Skip an unrelated block, then decode CTA and permitted trailing filler.
+        auto nested = displayId(hex("7e0003abcdef") + embeddedCta(collection) + hex("0000"), 0, version);
+        const auto info = parseEdid(withCta(nested));
+        const auto direct = parseEdid(withCta(cta(collection)));
+        ASSERT_TRUE(info.hdr.complete);
+        EXPECT_EQ(info.key, direct.key);
+        EXPECT_TRUE(info.hdr.supportsHdr10());
+        EXPECT_TRUE(info.hdr.hlg);
+        EXPECT_TRUE(info.hdr.bt2020Ycc);
+        EXPECT_EQ(info.hdr.desiredMaxLuminance, direct.hdr.desiredMaxLuminance);
+        EXPECT_EQ(info.hdr.desiredMaxFrameAverageLuminance, direct.hdr.desiredMaxFrameAverageLuminance);
+        EXPECT_EQ(info.hdr.desiredMinLuminance, direct.hdr.desiredMinLuminance);
+    }
+}
+
+TEST(Edid, CanCombineTopLevelAndEmbeddedCtaAndHandleDisplayIdContinuations)
+{
+    const auto rgb = hex("e3058000"), pq = hex("e3060401");
+    EXPECT_TRUE(parseEdid(withCta(cta(rgb) + displayId(embeddedCta(pq)), 2)).hdr.supportsHdr10());
+    auto first = displayId(embeddedCta(rgb), 1);
+    auto second = displayId(embeddedCta(pq), 0, 0x20, 0);
+    EXPECT_TRUE(parseEdid(withCta(first + second, 2)).hdr.supportsHdr10());
+    EXPECT_FALSE(parseEdid(withCta(first)).hdr.complete);
+    EXPECT_FALSE(parseEdid(withCta(first + displayId(embeddedCta(pq), 0, 0x13, 0), 2)).hdr.complete);
+    EXPECT_FALSE(parseEdid(withCta(first + displayId(embeddedCta(pq), 1), 2)).hdr.complete);
+}
+
+TEST(Edid, DistinguishesAbsentCapabilitiesFromIncompleteOrContradictoryInput)
+{
+    EXPECT_TRUE(parseEdid(edid("Monitor")).hdr.complete);
+    EXPECT_FALSE(parseEdid(edid("Monitor")).hdr.supportsHdr10());
+    const auto valid = cta(hex("e3058000e3060401"));
+    // Do not keep the valid first block if the advertised remainder is missing or invalid.
+    for (const auto &input : {withCta(valid, 2), withCta(valid + valid, 1),
+                              withCta(valid + valid.substr(0, 127), 2),
+                              withCta(valid + cta(hex("e106")), 2),
+                              withCta(valid + cta(hex("e20580")), 2),
+                              withCta(valid + cta(hex("00e3060401")), 2),
+                              withCta(cta(hex("e3058000e406040141")) + cta(hex("e406040140")), 2)}) {
+        const auto info = parseEdid(input);
+        EXPECT_FALSE(info.hdr.complete);
+        EXPECT_FALSE(info.hdr.pq);
+        EXPECT_FALSE(info.hdr.supportsHdr10());
+        EXPECT_EQ(info.key, kDellKey);
+    }
+    const auto richer = cta(hex("e3060401e406040140"));
+    for (const auto &blocks : {valid + richer, richer + valid}) {
+        const auto caps = parseEdid(withCta(blocks, 2)).hdr;
+        ASSERT_TRUE(caps.supportsHdr10());
+        EXPECT_EQ(caps.desiredMaxLuminance, 200.0);
+    }
+    const auto split = parseEdid(withCta(cta(hex("e3058000e3060400e3060801")))).hdr;
+    EXPECT_TRUE(split.complete);
+    EXPECT_TRUE(split.pq);
+    EXPECT_TRUE(split.staticMetadataType1);
+    EXPECT_FALSE(split.supportsHdr10());
+}
+
+TEST(Edid, ChecksBothChecksumsAndAllNestedLengthBoundaries)
+{
+    const auto hdrBlock = embeddedCta(hex("e3058000e3060401"));
+    const auto good = displayId(hdrBlock);
+    auto inner = good, outer = good, excessiveLength = good;
+    inner[5 + hdrBlock.size()] ^= 1;
+    setChecksum(inner); // Only the DisplayID checksum is now invalid.
+    outer[127] ^= 1;   // Only the EDID checksum is now invalid.
+    excessiveLength[2] = 122;
+    setChecksum(excessiveLength);
+    for (const auto &section : {inner, outer, excessiveLength,
+                                displayId(hex("810009e3058000e3060401")), // outer block too long
+                                displayId(embeddedCta(hex("e3058000e4060401"))), // CTA block too long
+                                displayId(hdrBlock + hex("0001")), // nonzero filler
+                                displayId(embeddedCta(hex("e3058000e3060401"), 1)),
+                                displayId(hdrBlock, 0, 0x30)}) {
+        const auto caps = parseEdid(withCta(section)).hdr;
+        EXPECT_FALSE(caps.complete);
+        EXPECT_FALSE(caps.supportsHdr10());
+    }
+    // Exactly 121 data bytes put the DisplayID checksum at byte 126.
+    EXPECT_TRUE(parseEdid(withCta(displayId(hdrBlock + std::string(121 - hdrBlock.size(), '\0'))))
+                        .hdr.supportsHdr10());
+}
+
+TEST(Edid, HonorsFirstCtaHdmiForumExtensionCountOverrideButNotUnadvertisedTail)
+{
+    auto override = cta(hex("e27802e3058000"));
+    auto second = displayId(embeddedCta(hex("e3060401")));
+    EXPECT_TRUE(parseEdid(withCta(override + second, 1)).hdr.supportsHdr10());
+    EXPECT_FALSE(parseEdid(withCta(override, 1)).hdr.complete);
+    EXPECT_TRUE(parseEdid(withCta(override + second, 3)).hdr.supportsHdr10());
+    EXPECT_FALSE(parseEdid(withCta(cta(hex("e27802e27802")) + second, 1)).hdr.complete);
+    EXPECT_FALSE(parseEdid(withCta(displayId(embeddedCta(hex("e27802"))))).hdr.complete);
+    EXPECT_FALSE(parseEdid(withCta(cta(hex("e3058000e27802")) + second, 1)).hdr.complete);
 }
