@@ -100,12 +100,15 @@ public:
 
     std::vector<std::shared_ptr<Surface *>> takeMovedSurfaces();
 
+    // Plan at the scheduled output slot, after advancing scene animations.
+    enum class FrameWork { Idle, CallbacksOnly, Render };
+    FrameWork frameWorkForOutput(const base::Rect &viewport,
+                                 bool renderRequired = false) const;
     bool awaitsFrame(const base::Rect &viewport) const;
-    // The caller has established that this output has no scene damage or
-    // pending capture. Pace committed wl_surface.frame requests without
-    // fabricating a presentation or performing a redundant GPU/KMS submission.
-    bool completeCallbackOnlyFrame(const base::Rect &viewport, uint32_t timeMs,
-                                   uint64_t generation);
+    // Execute only callback work; actual renders are submitted by the backend.
+    // Generation must be a unique, nonzero output-frame token.
+    FrameWork beginOutputFrame(const base::Rect &viewport, bool renderRequired,
+                               uint32_t timeMs, uint64_t generation);
 
     enum class VisibilityUse { OnScreen, FrameCallbacks, TextureUpload };
     // Overview/transition previews and window capture can sample windows outside

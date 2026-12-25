@@ -1050,7 +1050,7 @@ void DisplayRuntime::bindFrames()
             return scene::proposeOverlays(*scene.root(), size, maxOverlays,
                                           model->scale.value());
         });
-        output->setBeginFrameCallback([this, slot, output](double frameTime) {
+        output->setBeginFrameCallback([this, slot, output](double frameTime, bool forceRender) {
             const auto *model = *slot;
             output->setSoftwareLuminanceAllowed(softwareLuminanceRouteEligible(DisplayId(model->displayId)));
             compositor.frameStarted(frameTime);
@@ -1063,18 +1063,12 @@ void DisplayRuntime::bindFrames()
                         restoreSuspendedColor();
                 });
             }
-            // Real damage, capture and buffer/presentation work still need
-            // composition. A frame callback merely gives a client its next
-            // rendering opportunity: an unchanged screen does not need a
-            // GPU draw or a KMS commit to deliver it at the scheduled slot.
             const base::Rect viewport(model->position, model->logicalSize());
-            if (scene.hasDamage(renderContext(*model, 0))
-                || (capturePending && capturePending(model->name)))
-                return true;
-            if (!compositor.awaitsFrame(viewport))
-                return false;
-            return !compositor.completeCallbackOnlyFrame(
-                    viewport, wayland::nowInMilliseconds(), ++nextFrameToken);
+            const bool renderRequired = forceRender || scene.hasDamage(renderContext(*model, 0))
+                    || (capturePending && capturePending(model->name));
+            return compositor.beginOutputFrame(viewport, renderRequired,
+                         wayland::nowInMilliseconds(), ++nextFrameToken)
+                    == compositor::Compositor::FrameWork::Render;
         });
         output->setPrepareCallback([this, slot, output, tokens](render::Renderer &renderer,
                                                                 uint64_t generation) {
