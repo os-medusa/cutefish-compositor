@@ -7,6 +7,7 @@
 #include "render/egl_context.h"
 #include "render/color_description.h"
 #include "render/texture.h"
+#include "render/yuv420_color.h"
 #include <optional>
 #include <utility>
 #include <vector>
@@ -63,6 +64,10 @@ public:
     // Generic EGL YUV imports do not have a client-selected matrix/range.
     bool namedColorRgb = true;
     bool warnedUnsupportedColor = false;
+    // Only an independently imported luma plane can own a chroma plane.
+    // This texture must never pass through an ordinary RGB sampler.
+    std::optional<yuv420::Layout> rawYuvLayout;
+    std::shared_ptr<GlTexture> rawYuvChroma;
 
     uint32_t name() const { return m_name; }
 

@@ -51,6 +51,141 @@ TEST(IccProfile, UnsupportedCalibrationOrBadTagBoundsAreNotSilentlyApplied)
     EXPECT_FALSE(compileIccProfile(data, why));
 }
 
+TEST(IccProfile, RelativeColorimetricLutsSupportBothPcsAndCrossChannelMixing)
+{
+    using Encoding = icctest::LutEncoding;
+    for (const auto encoding : {Encoding::V2Lut8, Encoding::V2Lut16, Encoding::V4LutBtoA, Encoding::V4LutBtoAMatrix8}) {
+        for (bool lab : {false,true}) {
+            SCOPED_TRACE(int(encoding)*2+lab);
+            const auto profile = icctest::lutProfile(encoding,lab);
+            ASSERT_FALSE(profile.empty());
+            const auto b0=icctest::tagEntry(profile,"B2A0"), b1=icctest::tagEntry(profile,"B2A1");
+            ASSERT_GE(b0,132u); ASSERT_GE(b1,132u);
+            EXPECT_EQ(icctest::read32(profile.data()+b0+4),icctest::read32(profile.data()+b1+4));
+            std::string why;
+            const auto lut = compileIccProfile(profile,why);
+            ASSERT_TRUE(lut) << why;
+            const auto swap = compileIccProfile(icctest::lutProfile(encoding,lab,true),why);
+            ASSERT_TRUE(swap) << why;
+            auto src = cmsCreate_sRGBProfile();
+            auto dst = cmsOpenProfileFromMem(profile.data(),profile.size());
+            ASSERT_TRUE(src && dst);
+            ASSERT_FALSE(cmsIsMatrixShaper(dst)); // No matrix/TRC fallback exists.
+            auto transform = cmsCreateTransform(src,TYPE_RGB_16,dst,TYPE_RGB_8,
+                    INTENT_RELATIVE_COLORIMETRIC,cmsFLAGS_NOOPTIMIZE);
+            ASSERT_TRUE(transform);
+            constexpr int n=IccLut::edge;
+            size_t distinct=0;
+            // The direct LittleCMS 8-bit reference is independent of the
+            // production atlas builder, tag sanitizer and floating conversion.
+            for (const std::array<int,3> coord : {std::array{0,0,0},
+                    std::array{4,28,16},std::array{32,8,20},std::array{16,16,16},
+                    std::array{23,19,7},std::array{32,32,32}}) {
+                const auto code=[](int v){return uint16_t((v*65535+16)/32);};
+                const std::array<uint16_t,3> in{code(coord[0]),code(coord[1]),code(coord[2])};
+                std::array<uint8_t,3> expected{};
+                cmsDoTransform(transform,in.data(),expected.data(),1);
+                const auto ix=3*((coord[1]*n+coord[2])*n+coord[0]);
+                for (int c=0;c<3;++c) EXPECT_NEAR(lut->rgb[ix+c],expected[c],1);
+                EXPECT_NEAR(swap->rgb[ix],lut->rgb[ix+2],1);
+                EXPECT_NEAR(swap->rgb[ix+1],lut->rgb[ix+1],1);
+                EXPECT_NEAR(swap->rgb[ix+2],lut->rgb[ix],1);
+                distinct += lut->rgb[ix]!=lut->rgb[ix+2];
+            }
+            EXPECT_GE(distinct,2u);
+            cmsDeleteTransform(transform); cmsCloseProfile(dst); cmsCloseProfile(src);
+        }
+    }
+}
+
+TEST(IccProfile, LutDoesNotFallBackToAnotherIntentOrAcceptUnsupportedProfiles)
+{
+    using Encoding=icctest::LutEncoding;
+    std::string why;
+    auto valid=icctest::lutProfile(Encoding::V4LutBtoA,true);
+    ASSERT_TRUE(compileIccProfile(valid,why)) << why;
+    EXPECT_FALSE(compileIccProfile(icctest::lutProfile(Encoding::V4LutBtoA,true,false,false),why));
+    EXPECT_FALSE(compileIccProfile(icctest::lutProfile(Encoding::V4LutBtoA,true,false,true,true),why));
+    for (size_t i:{12u,16u,20u}) {
+        auto wrong=valid;
+        const char *replacement=i==12?"link":i==16?"CMYK":"RGB ";
+        std::copy_n(replacement,4,wrong.begin()+i);
+        EXPECT_FALSE(compileIccProfile(wrong,why));
+    }
+}
+
+TEST(IccProfile, HybridLutProfileNeverReplacesBrokenRelativePathWithItsMatrix)
+{
+    using Encoding=icctest::LutEncoding;
+    std::string why;
+    auto bytes=icctest::lutProfile(Encoding::V4LutBtoA,false,false,true,false,true);
+    ASSERT_FALSE(bytes.empty());
+    auto parsed=cmsOpenProfileFromMem(bytes.data(),bytes.size());
+    ASSERT_TRUE(parsed);
+    EXPECT_TRUE(cmsIsTag(parsed,cmsSigRedColorantTag));
+    EXPECT_TRUE(cmsIsTag(parsed,cmsSigBToA1Tag));
+    cmsCloseProfile(parsed);
+    const auto converted=compileIccProfile(bytes,why);
+    ASSERT_TRUE(converted) << why;
+    // This deliberately non-identity B2A1 must win, not the embedded sRGB matrix.
+    const auto matrix=compileIccProfile(icctest::profile(false),why);
+    ASSERT_TRUE(matrix);
+    EXPECT_NE(converted->rgb,matrix->rgb);
+    const size_t tag=icctest::tagEntry(bytes,"B2A1");
+    ASSERT_GE(tag,132u);
+    const size_t pos=icctest::read32(bytes.data()+tag+4);
+    bytes[pos+8]=4;
+    EXPECT_FALSE(compileIccProfile(bytes,why));
+    EXPECT_FALSE(compileIccProfile(icctest::lutProfile(Encoding::V4LutBtoA,
+                    false,false,false,false,true),why));
+}
+
+TEST(IccProfile, LutTagAndNestedElementBoundsRejectBeforeParsing)
+{
+    std::string why;
+    using Encoding=icctest::LutEncoding;
+    const auto valid=icctest::lutProfile(Encoding::V4LutBtoA,true);
+    const size_t entry=icctest::tagEntry(valid,"B2A1");
+    ASSERT_GE(entry,132u);
+    const size_t lut=icctest::read32(valid.data()+entry+4);
+    const size_t clut=lut+icctest::read32(valid.data()+lut+24);
+    const size_t curve=lut+icctest::read32(valid.data()+lut+12);
+    const size_t rel=icctest::read32(valid.data()+lut+24);
+    for (const auto [offset,value] : {std::pair{lut+8,4u}, std::pair{clut,255u},
+                 std::pair{clut+3,2u}, std::pair{clut+16,4u}, std::pair{curve+8,255u}}) {
+        auto bad=valid; bad[offset]=uint8_t(value);
+        EXPECT_FALSE(compileIccProfile(bad,why)) << offset;
+    }
+    for (auto offset: {uint32_t(12),uint32_t(rel),uint32_t(0xfffffffc)}) {
+        auto bad=valid; icctest::write32(bad,lut+12,offset);
+        EXPECT_FALSE(compileIccProfile(bad,why));
+    }
+    auto bad=valid;
+    icctest::write32(bad,entry+8,icctest::read32(valid.data()+entry+8)-20);
+    EXPECT_FALSE(compileIccProfile(bad,why));
+    bad=valid;
+    auto clutSize=3u*bad[clut]*bad[clut+1]*bad[clut+2]*bad[clut+16];
+    std::fill_n(bad.begin()+clut+20,clutSize,0); // Structurally valid, but no display variation.
+    EXPECT_FALSE(compileIccProfile(bad,why));
+    bad=valid;
+    const size_t wtpt=icctest::tagEntry(valid,"wtpt");
+    ASSERT_GE(wtpt,132u);
+    icctest::write32(bad,wtpt+4,lut+4); // partial overlap, not linked tag
+    EXPECT_FALSE(compileIccProfile(bad,why));
+    bad=valid;
+    std::copy_n("B2A1",4,bad.begin()+wtpt); // duplicate signature
+    EXPECT_FALSE(compileIccProfile(bad,why));
+    bad=icctest::lutProfile(Encoding::V2Lut16,false);
+    const size_t v2=icctest::read32(bad.data()+icctest::tagEntry(bad,"B2A1")+4);
+    bad[v2+48]=255; // Declares an impossible input table.
+    EXPECT_FALSE(compileIccProfile(bad,why));
+    bad=icctest::lutProfile(Encoding::V4LutBtoAMatrix8,false);
+    const auto v4=icctest::read32(bad.data()+icctest::tagEntry(bad,"B2A1")+4);
+    const auto matrix=v4+icctest::read32(bad.data()+v4+16);
+    icctest::write32(bad,matrix,0x7fffffff);
+    EXPECT_FALSE(compileIccProfile(bad,why));
+}
+
 TEST(IccProfile, AssociationRequiresExactLocalEdidAndConnector)
 {
     const std::string id(64,'a');

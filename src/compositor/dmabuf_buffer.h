@@ -37,6 +37,7 @@ public:
     int stride() const override;
 
     std::shared_ptr<render::Texture> texture() const override { return m_texture; }
+    std::shared_ptr<render::Texture> rawYuv420Texture(render::DmaBufDevice &device);
 
     // Still owning its plane fds, which the scanout path builds a DRM
     // framebuffer from.
@@ -63,6 +64,8 @@ private:
 
     render::DmaBufAttributes m_attributes;
     std::shared_ptr<render::Texture> m_texture;
+    const render::DmaBufDevice *m_rawDevice = nullptr;
+    std::shared_ptr<render::Texture> m_rawYuvTexture;
     render::PixelFormat m_format = render::PixelFormat::Rgba8888;
 };
 

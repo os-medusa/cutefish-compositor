@@ -90,6 +90,11 @@ inline int displayColorDetails(const base::dbus::Proxy &service, const std::stri
                 r["supported"].toBool() ? "yes" : "no", r["requested"].toBool() ? "yes" : "no",
                 r["active"].toBool() ? "yes" : "no", r["outputEncoding"].toString().c_str(),
                 int(r["referenceWhite"].toInt()));
+            if (r["configuredHdrTransport"].isBool())
+                std::printf("; configured transport %s", r["configuredHdrTransport"].toBool() ? "HDR" : "SDR");
+            if (r["crtcState"].isString() && r["presentationRoute"].isString())
+                std::printf("; CRTC %s; presentation %s", r["crtcState"].toString().c_str(),
+                            r["presentationRoute"].toString().c_str());
             if (r["scanoutBitsPerChannel"].isNumber())
                 std::printf("; scanout %d bits/channel", int(r["scanoutBitsPerChannel"].toInt()));
             if (r["effectiveReferenceWhite"].isNumber())

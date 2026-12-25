@@ -309,6 +309,8 @@ TEST_F(DisplayConfigServiceTest, ColorDiagnosticsNeverInventPhysicalLinkDepth)
     HdrService hdr;
     ASSERT_TRUE(hdr.installDisplay());
     display::HdrOutputState state {true, true, false, display::HdrStatus::Requested, "waiting"};
+    state.presentation = display::OutputPresentationState{
+        display::CrtcState::Disabled, display::PresentationRoute::None, true};
     state.peakLuminance = 1000; // Renderer target, not a measurement of the display.
     hdr.service.setHdrHandlers([&](const auto &) { return state; }, {});
     ASSERT_TRUE(hdr.service.registerService(kService));
@@ -318,12 +320,18 @@ TEST_F(DisplayConfigServiceTest, ColorDiagnosticsNeverInventPhysicalLinkDepth)
     const auto row = (*doc)["outputs"].toArray().front();
     EXPECT_TRUE(row["requested"].toBool());
     EXPECT_FALSE(row["active"].toBool());
+    EXPECT_TRUE(row["configuredHdrTransport"].toBool());
+    EXPECT_EQ(row["crtcState"].toString(), "disabled");
+    EXPECT_EQ(row["presentationRoute"].toString(), "none");
+    EXPECT_NE(row["outputEncoding"].toString(), "SDR");
     EXPECT_TRUE(row["linkBitsPerChannel"].isNull());
     EXPECT_TRUE(row["scanoutBitsPerChannel"].isNull());
     EXPECT_TRUE(row["effectiveReferenceWhite"].isNull());
     EXPECT_EQ(row["targetPeakLuminance"].toInt(), 1000);
     EXPECT_TRUE(row["targetHeadroom"].isNull());
     state.active = true;
+    state.presentation = display::OutputPresentationState{
+        display::CrtcState::Enabled, display::PresentationRoute::HdrPq, true};
     state.referenceWhite = 200;
     const auto active = base::json::Value::parse(call("GetOutputColorState").value<std::string>().value_or(""));
     ASSERT_TRUE(active);
@@ -372,4 +380,49 @@ TEST_F(DisplayConfigServiceTest, IccPreviewPassesUnixFdAndClearNeedsNoDummyDescr
     EXPECT_TRUE(cleared);
     ASSERT_TRUE(call("RevertConfigurationWithResult",h.controller.previewToken()).read(op));
     EXPECT_EQ(h.manager.applied()->revision,4);
+}
+
+TEST_F(DisplayConfigServiceTest, SoftwareLuminanceIsOptionalAndStrictlyPreviewed)
+{
+    HdrService h;
+    ASSERT_TRUE(h.installDisplay());
+    ASSERT_TRUE(h.manager.installApplied({"instance",1,1,h.manager.hardware()->displays,
+        {{h.id,{h.id},"DP-1",{0,0,1920,1080},{0,0,1920,1080},{},display::DisplayRotation::Normal,true}}, {}}));
+    ASSERT_TRUE(h.service.registerService(kService));
+    const auto read = [&] {
+        return base::json::Value::parse(call("GetOutputColorState").value<std::string>().value_or(""));
+    };
+    const auto old = read();
+    ASSERT_TRUE(old);
+    EXPECT_TRUE((*old)["outputs"].toArray().front()["softwareLuminance"].isNull());
+
+    h.service.setSoftwareLuminanceHandlers(
+        [](const auto &) {
+            display::SoftwareLuminanceSnapshot s;
+            s.selectable = true;
+            s.reason = "idle";
+            return s;
+        }, [&](const auto &id, render::LuminanceGain gain, std::string &) {
+            EXPECT_EQ(id,h.id);
+            EXPECT_EQ(gain.permille(), 250);
+            auto tx = std::make_shared<display::OutputColorPreview>();
+            tx->switchTo=[](bool,auto done){done(true);};
+            tx->persist=[](std::string&){return true;};
+            return tx;
+        });
+    const auto json = read();
+    ASSERT_TRUE(json);
+    const auto row = (*json)["outputs"].toArray().front()["softwareLuminance"];
+    EXPECT_TRUE(row["selectable"].toBool());
+    EXPECT_EQ(row["requestedPermille"].toInt(),1000);
+    EXPECT_TRUE(row["effectivePermille"].isNull());
+    EXPECT_EQ(row["confirmedPermille"].toInt(),1000);
+    EXPECT_TRUE(call("PreviewOutputSoftwareLuminance",std::string("instance"),uint64_t(1),
+                    uint64_t(1),h.id.value(),int32_t(99)).isError());
+    std::string op;
+    ASSERT_TRUE(call("PreviewOutputSoftwareLuminance",std::string("instance"),uint64_t(1),
+                     uint64_t(1),h.id.value(),int32_t(250)).read(op));
+    ASSERT_FALSE(h.controller.previewToken().empty());
+    ASSERT_TRUE(call("ConfirmConfigurationWithResult",h.controller.previewToken()).read(op));
+    EXPECT_EQ(h.manager.applied()->revision,2);
 }

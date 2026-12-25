@@ -6,12 +6,14 @@
 #include "render/dmabuf_color_formats.h"
 
 #include <EGL/eglext.h>
-#include <GLES3/gl3.h>
+#include <GLES3/gl31.h>
 // Extension declarations require the core GL types first.
 #include <GLES2/gl2ext.h>
 #include <drm_fourcc.h>
 #include <gbm.h>
 #include <sys/stat.h>
+#include <fcntl.h>
+#include <unistd.h>
 
 #include "core/logging.h"
 #include "base/geometry.h"
@@ -69,8 +71,8 @@ bool drmFormatHasAlpha(uint32_t format)
 } // namespace
 
 EglImageTexture::EglImageTexture(std::shared_ptr<EglContext> context, EGLImageKHR image,
-                                 uint32_t name, const base::Size &size, PixelFormat format)
-    : GlTexture(name, size, format, GL_TEXTURE_EXTERNAL_OES, std::move(context))
+                                 uint32_t name, const base::Size &size, PixelFormat format, uint32_t target)
+    : GlTexture(name, size, format, target, std::move(context))
     , m_image(image)
 {
 }
@@ -151,15 +153,20 @@ EglDmaBufImporter::EglDmaBufImporter(std::shared_ptr<EglContext> context, gbm_de
             continue;
 
         std::vector<EGLuint64KHR> modifiers(modifierCount > 0 ? modifierCount : 0);
+        std::vector<EGLBoolean> externalOnly(modifiers.size(),EGL_TRUE);
         if (modifierCount > 0
             && !queryModifiers(m_context->display(), format, modifierCount, modifiers.data(),
-                               nullptr, &modifierCount)) {
+                               externalOnly.data(), &modifierCount)) {
             continue;
         }
-        modifiers.resize(modifierCount > 0 ? modifierCount : 0);
+        modifiers.resize(std::min(modifiers.size(),size_t(std::max(0,modifierCount))));
 
         m_dmaBufFormats.emplace(static_cast<uint32_t>(format),
                                 std::vector<uint64_t>(modifiers.begin(), modifiers.end()));
+        auto &raw = m_texture2DFormats[static_cast<uint32_t>(format)];
+        for (size_t i=0;i<modifiers.size();++i)
+            if (externalOnly[i]==EGL_FALSE)
+                raw.push_back(modifiers[i]);
     }
 
     CF_INFO(cfRender).printf("EGL can import %zu DMA-BUF formats", m_dmaBufFormats.size());
@@ -269,4 +276,120 @@ std::shared_ptr<Texture> EglDmaBufImporter::import(const DmaBufAttributes &attri
     return texture;
 }
 
+
+std::shared_ptr<GlTexture> EglDmaBufImporter::adoptNormalizedPlane(
+        EGLImageKHR image, const RawYuvPlane &plane)
+{
+    if (image==EGL_NO_IMAGE_KHR)
+        return {};
+    auto bindImage=reinterpret_cast<PFNGLEGLIMAGETARGETTEXTURE2DOESPROC>(
+            eglGetProcAddress("glEGLImageTargetTexture2DOES"));
+    auto destroyImage=reinterpret_cast<PFNEGLDESTROYIMAGEKHRPROC>(
+            eglGetProcAddress("eglDestroyImageKHR"));
+    const auto reject=[&] {
+        if (destroyImage) destroyImage(m_context->display(),image);
+        return std::shared_ptr<GlTexture>{};
+    };
+    if (!bindImage || !destroyImage || !m_context->isCurrent())
+        return reject();
+    GLint major=0,minor=0;
+    glGetIntegerv(GL_MAJOR_VERSION,&major);
+    glGetIntegerv(GL_MINOR_VERSION,&minor);
+    if (major<3 || (major==3 && minor<1))
+        return reject();
+    GLint oldUnit=GL_TEXTURE0,oldTexture=0;
+    glGetIntegerv(GL_ACTIVE_TEXTURE,&oldUnit);
+    glActiveTexture(GL_TEXTURE0);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D,&oldTexture);
+    struct Restore {
+        GLint unit,texture;
+        ~Restore() { glActiveTexture(GL_TEXTURE0); glBindTexture(GL_TEXTURE_2D,texture);
+                     glActiveTexture(unit); }
+    } restore{oldUnit,oldTexture};
+    GLuint name=0;
+    glGenTextures(1,&name);
+    glBindTexture(GL_TEXTURE_2D,name);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MIN_FILTER,GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_MAG_FILTER,GL_NEAREST);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+    glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+    bindImage(GL_TEXTURE_2D,image);
+    // A driver may substitute a format. Require normalized red and red/
+    // green at the exact raw word depth; this is *not* an external RGB
+    // conversion or an unqualified integer-texture assumption.
+    const auto query=[](GLenum key) {
+        GLint value=0; glGetTexLevelParameteriv(GL_TEXTURE_2D,0,key,&value);
+        return value;
+    };
+    const bool exact=name && query(GL_TEXTURE_WIDTH)==plane.size.width()
+            && query(GL_TEXTURE_HEIGHT)==plane.size.height()
+            && query(GL_TEXTURE_RED_SIZE)==int(plane.bits)
+            && query(GL_TEXTURE_RED_TYPE)==GL_UNSIGNED_NORMALIZED
+            && query(GL_TEXTURE_GREEN_SIZE)==(plane.components==2?int(plane.bits):0)
+            && (plane.components!=2 || query(GL_TEXTURE_GREEN_TYPE)==GL_UNSIGNED_NORMALIZED)
+            && query(GL_TEXTURE_BLUE_SIZE)==0 && query(GL_TEXTURE_ALPHA_SIZE)==0;
+    const auto error=glGetError();
+    if (!exact || error!=GL_NO_ERROR) {
+        glDeleteTextures(1,&name);
+        return reject();
+    }
+    auto texture=std::make_shared<EglImageTexture>(m_context,image,name,plane.size,
+                                                   PixelFormat::Rgbx8888,GL_TEXTURE_2D);
+    texture->namedColorRgb=false;
+    return texture;
+}
+
+std::shared_ptr<Texture> EglDmaBufImporter::importRawYuv420(const DmaBufAttributes &attributes)
+{
+    if (!m_context->isCurrent() || attributes.planes.size()!=2)
+        return {};
+    if (attributes.format!=DRM_FORMAT_NV12 && attributes.format!=DRM_FORMAT_P010)
+        return {};
+    // EGL raw normalized component introspection is GLES 3.1+.
+    GLint major=0,minor=0;
+    glGetIntegerv(GL_MAJOR_VERSION,&major);
+    glGetIntegerv(GL_MINOR_VERSION,&minor);
+    if (major<3 || (major==3 && minor<1))
+        return {};
+    std::array<uint64_t,2> lengths{};
+    std::array<struct stat,2> stats{};
+    for (unsigned i=0;i<2;++i) {
+        const int fd=attributes.planes[i].fd.get();
+        if (fstat(fd,&stats[i])!=0)
+            return {};
+        const off_t length=stats[i].st_size>0 ? stats[i].st_size : lseek(fd,0,SEEK_END);
+        if (length<=0) return {};
+        if (stats[i].st_size<=0) (void)lseek(fd,0,SEEK_SET);
+        lengths[i]=uint64_t(length);
+    }
+    const auto plan=planRawYuv420(attributes,lengths);
+    if (!plan || !rawPlaneImportAdvertised(m_texture2DFormats,plan->planes[0].fourcc)
+        || !rawPlaneImportAdvertised(m_texture2DFormats,plan->planes[1].fourcc))
+        return {};
+    if (stats[0].st_dev==stats[1].st_dev && stats[0].st_ino==stats[1].st_ino
+        && plan->planes[0].offset<plan->planes[1].end && plan->planes[1].offset<plan->planes[0].end)
+        return {};
+    if (!eglGetProcAddress("eglDestroyImageKHR"))
+        return {};
+    const auto makePlane=[&](const RawYuvPlane &plane)->std::shared_ptr<GlTexture> {
+        DmaBufAttributes one;
+        one.size=plane.size;
+        one.format=plane.fourcc;
+        one.modifier=DRM_FORMAT_MOD_LINEAR;
+        // Duplicate before createImage: the supplied DmaBufBuffer owns its
+        // original fd, and EGL owns the internal reference made by import.
+        ScopedFd fd(fcntl(plane.fd,F_DUPFD_CLOEXEC,0));
+        if (!fd.isValid()) return {};
+        one.planes.push_back({std::move(fd),plane.offset,plane.stride});
+        return adoptNormalizedPlane(createImage(one),plane);
+    };
+    auto luma=makePlane(plan->planes[0]);
+    if (!luma) return {};
+    auto chroma=makePlane(plan->planes[1]);
+    if (!chroma) return {};
+    luma->rawYuvLayout=plan->layout;
+    luma->rawYuvChroma=std::move(chroma);
+    luma->contentOpaque=true;
+    return luma;
+}
 } // namespace cutefish::render

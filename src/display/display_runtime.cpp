@@ -74,6 +74,7 @@ DisplayRuntime::DisplayRuntime(DisplayManager &manager, backend::DrmBackend *nat
                                cursor::OutputCursorRouter *router, bool &updating)
     : displayManager(manager)
     , backend(nativeBackend)
+    , nativePresentationEpoch(nativeBackend ? nativeBackend->topologyEpoch() : 0)
     , outputModels(std::move(models))
     , outputGlobals(globals)
     , outputGlobal(primaryGlobal)
@@ -449,11 +450,17 @@ std::string DisplayRuntime::hdrEnableBlocker(const DisplayId &id,
     return {};
 }
 
+bool DisplayRuntime::presentationTopologyCurrent() const
+{
+    return backend && backend->topologyEpoch() == nativePresentationEpoch;
+}
+
 std::optional<SdrIccOutputSnapshot> DisplayRuntime::getSdrIccState(const DisplayId &id) const
 {
     // A failed multi-GPU reprobe can replace native outputs before a new
     // model-to-route mapping is published. Do not resolve the stale ID by index.
     if (!displayManager.applied() || !displayManager.hardware()
+        || (backend && backend->topologyEpoch() != nativePresentationEpoch)
         || displayManager.applied()->topologyGeneration != displayManager.hardware()->topologyGeneration)
         return std::nullopt;
     const auto *output = nativeOutput(id);
@@ -467,19 +474,71 @@ std::optional<SdrIccOutputSnapshot> DisplayRuntime::getSdrIccState(const Display
 std::shared_ptr<IccPreview> DisplayRuntime::prepareIccPreview(const DisplayId &id, int fd,
                                                                bool clear, std::string &error)
 {
-    auto *out = displayManager.applied() && !secureScanout ? nativeOutput(id) : nullptr;
+    auto *out = displayManager.applied() && !secureScanout && backend
+            && backend->topologyEpoch() == nativePresentationEpoch ? nativeOutput(id) : nullptr;
     if (!out) { error = "No eligible physical output"; return {}; }
     return out->prepareIccPreview(fd, clear, error);
+}
+
+bool DisplayRuntime::softwareLuminanceRouteEligible(const DisplayId &id) const
+{
+    const auto &applied = displayManager.applied();
+    if (!applied || !displayManager.hardware() || !backend
+        || backend->topologyEpoch() != nativePresentationEpoch
+        || applied->compositorInstanceId != displayManager.hardware()->compositorInstanceId
+        || applied->topologyGeneration != displayManager.hardware()->topologyGeneration
+        || secureScanout || isStartupCoverShowing() || isPoweredOff(id))
+        return false;
+    const auto logical = std::ranges::find_if(applied->logicalDisplays,
+            [&](const auto &l) { return l.hasDestination(id); });
+    return logical != applied->logicalDisplays.end() && independentColorRoutes(logical->destinations);
+}
+
+std::optional<SoftwareLuminanceSnapshot> DisplayRuntime::getSoftwareLuminanceState(const DisplayId &id) const
+{
+    if (!displayManager.applied() || !displayManager.hardware() || !backend
+        || backend->topologyEpoch() != nativePresentationEpoch
+        || displayManager.applied()->compositorInstanceId != displayManager.hardware()->compositorInstanceId
+        || displayManager.applied()->topologyGeneration != displayManager.hardware()->topologyGeneration)
+        return std::nullopt;
+    const auto *output = nativeOutput(id);
+    if (!output)
+        return std::nullopt;
+    auto state = output->softwareLuminanceState();
+    if (!softwareLuminanceRouteEligible(id)) {
+        state.selectable = false;
+        state.reason = "Independent active display route required";
+    }
+    return state;
+}
+
+std::shared_ptr<OutputColorPreview> DisplayRuntime::prepareLuminancePreview(
+        const DisplayId &id, render::LuminanceGain gain, std::string &error)
+{
+    if (!getSoftwareLuminanceState(id).value_or(SoftwareLuminanceSnapshot{}).selectable) {
+        error = "No eligible independent active physical output";
+        return {};
+    }
+    return nativeOutput(id)->prepareLuminancePreview(gain, error);
 }
 
 HdrOutputState DisplayRuntime::getHdrState(const DisplayId &id) const
 {
     HdrOutputState state;
-    auto *output = nativeOutput(id);
-    state.supported = output && output->supportsHdr();
-    state.active = output && output->hdrActive() && displayManager.applied().has_value();
-    state.requested = state.active;
+    const auto &hardware = displayManager.hardware();
+    const auto &applied = displayManager.applied();
+    // A native ID can be temporarily stale between a reprobe and
+    // publication of the new topology. Never use its index as evidence.
+    auto *output = backend && backend->topologyEpoch() == nativePresentationEpoch
+            && hardware && applied
+            && applied->compositorInstanceId == hardware->compositorInstanceId
+            && applied->topologyGeneration == hardware->topologyGeneration
+            ? nativeOutput(id) : nullptr;
     if (output) {
+        state.presentation = output->presentationState();
+        state.supported = state.presentation->configuredHdrTransport.has_value() && output->supportsHdr();
+        state.active = state.presentation->route == PresentationRoute::HdrPq;
+        state.requested = state.presentation->configuredHdrTransport.value_or(false);
         state.referenceWhite = int(output->hdrReferenceWhite());
         if (state.supported || state.active)
             state.peakLuminance = int(output->hdrPeakLuminance());
@@ -489,12 +548,19 @@ HdrOutputState DisplayRuntime::getHdrState(const DisplayId &id) const
                 if (snapshot.sessionId == id)
                     state.requested |= snapshot.color.hdr;
     }
-    if (const auto note = hdrNotes.find(id); note != hdrNotes.end()) {
+    if (!output || !state.presentation->configuredHdrTransport.has_value()) {
+        state.detail = "No current native presentation route";
+    } else if (const auto note = hdrNotes.find(id); note != hdrNotes.end()) {
         state.status = note->second.status;
         state.detail = note->second.detail;
     } else if (state.active) {
         state.status = HdrStatus::Active;
         state.detail = "PQ/BT.2020 signaling and a 10-bit scanout framebuffer committed";
+    } else if (state.presentation && state.presentation->configuredHdrTransport.value_or(false)) {
+        state.status = HdrStatus::Requested;
+        state.detail = state.presentation->crtc == CrtcState::Disabled
+                ? "HDR transport retained; CRTC is disabled"
+                : "HDR transport configured; presentation has not been confirmed";
     } else if (state.supported) {
         state.status = HdrStatus::Off;
         state.detail = hdrEnableBlocker(id, output);
@@ -508,8 +574,8 @@ HdrOutputState DisplayRuntime::getHdrState(const DisplayId &id) const
 HdrRequestResult DisplayRuntime::setHdrEnabled(const DisplayId &id, bool enabled)
 {
     auto state = getHdrState(id);
-    auto *output = nativeOutput(id);
-    if (!output)
+    auto *output = state.presentation ? nativeOutput(id) : nullptr;
+    if (!output || !state.presentation->configuredHdrTransport.has_value())
         return {false, state};
     if (output->hdrActive() == enabled) {
         if (!enabled) {
@@ -574,6 +640,7 @@ std::optional<HardwareSnapshot> DisplayRuntime::reprobe()
     if (cursorRouter)
         cursorRouter->setTargets({});
     const auto previous = backend->allOutputs();
+    const auto epoch = backend->topologyEpoch();
     const auto hdrBeforeReprobe = activeHdrOutputs();
     if (!backend->reprobe()) {
         // A failure before touching the routes leaves the last layout in use;
@@ -598,6 +665,7 @@ std::optional<HardwareSnapshot> DisplayRuntime::reprobe()
                                    displayManager.hardware()->topologyGeneration + 1, identity);
     replaceOutputs(models);
     ownedModels = std::move(replacement);
+    nativePresentationEpoch = epoch; // Any later invalidation still prevents claiming a route.
     rememberHdrReversions(hdrBeforeReprobe, "HDR was cleared by a display reprobe");
     // A display that went away takes its power state along, or every later
     // input event would try to power it on.
@@ -928,7 +996,19 @@ void DisplayRuntime::bindFrames()
                 cursorRouter->refresh();
             cursor.onCursorPositionChanged();
         }));
+        binding.subscriptions.push_back(output->presentationStateChanged.connect([this] {
+            if (outputColorChanged)
+                outputColorChanged();
+        }));
         binding.subscriptions.push_back(output->sdrIccChanged.connect([this] {
+            if (outputColorChanged)
+                outputColorChanged();
+        }));
+        binding.subscriptions.push_back(output->softwareLuminanceChanged.connect([this] {
+            if (outputColorChanged)
+                outputColorChanged();
+        }));
+        binding.subscriptions.push_back(output->scanoutFeedbackEligibilityChanged.connect([this] {
             if (outputColorChanged)
                 outputColorChanged();
         }));
@@ -970,8 +1050,9 @@ void DisplayRuntime::bindFrames()
             return scene::proposeOverlays(*scene.root(), size, maxOverlays,
                                           model->scale.value());
         });
-        output->setBeginFrameCallback([this, slot](double frameTime) {
+        output->setBeginFrameCallback([this, slot, output](double frameTime) {
             const auto *model = *slot;
+            output->setSoftwareLuminanceAllowed(softwareLuminanceRouteEligible(DisplayId(model->displayId)));
             compositor.frameStarted(frameTime);
             if (startupColorPending && !isStartupCoverShowing()) {
                 startupColorPending = false;
@@ -996,6 +1077,7 @@ void DisplayRuntime::bindFrames()
             auto context = renderContext(*model, token);
             // Account for transformed subtrees but leave unrelated SDR views on their fast path.
             context.hasHdrContent = experimentalHdrEnabled && scene.hasColorManagedContent(context.logicalViewport);
+            context.presentationLuminance = output->requestedSoftwareLuminance();
             if (output->hdrActive()) {
                 context.colorMode = render::OutputColorMode::HdrPq;
                 context.peakLuminance = output->hdrPeakLuminance();
@@ -1011,6 +1093,7 @@ void DisplayRuntime::bindFrames()
             scene.render(renderer);
             compositor.outputRendered(renderer);
         });
+        output->setSoftwareLuminanceAllowed(softwareLuminanceRouteEligible(DisplayId((*slot)->displayId)));
         output->presentationSubmitted = [this, slot](const auto &submission) {
             const auto *model = *slot;
             compositor.abandonUnsubmittedPresentation(

@@ -33,7 +33,10 @@ public:
     // A zero timeout commits and persists immediately, without a preview.
     std::string apply(const DisplayConfiguration &request, const std::string &owner,
                       int timeoutMs = 15000);
-    using PrepareIcc = std::function<std::shared_ptr<IccPreview>(std::string &)>;
+    using PrepareOutputColor = std::function<std::shared_ptr<OutputColorPreview>(std::string &)>;
+    std::string previewOutputColor(const DisplayConfigurationBase &base, const DisplayId &id,
+            const std::string &owner, PrepareOutputColor prepare, int timeoutMs = 15000);
+    using PrepareIcc = PrepareOutputColor;
     std::string previewIcc(const DisplayConfigurationBase &base, const DisplayId &id,
                            const std::string &owner, PrepareIcc prepare, int timeoutMs = 15000);
     std::string confirm(const std::string &previewToken, const std::string &owner);
@@ -45,7 +48,7 @@ public:
 
     std::optional<AppliedConfiguration> recoveryState() const
     {
-        return m_preview && !m_preview->icc ? std::optional(m_preview->rollbackApplied) : m_manager->applied();
+        return m_preview && !m_preview->outputColor ? std::optional(m_preview->rollbackApplied) : m_manager->applied();
     }
 
     void setTopologyPending(bool pending);
@@ -61,7 +64,7 @@ public:
     std::optional<DisplayConfiguration> currentRequest() const;
     std::string previewToken() const;
 
-    int64_t previewDeadlineMs() const { return m_preview && m_preview->pendingIcc.empty() ? m_preview->deadlineMs : 0; }
+    int64_t previewDeadlineMs() const { return m_preview && m_preview->pendingOutputColor.empty() ? m_preview->deadlineMs : 0; }
 
     // The operation's token and its result.
     base::Signal<const std::string &, const ConfigurationResult &> operationFinished;
@@ -77,9 +80,9 @@ private:
         DisplayConfiguration rollbackRequest;
         AppliedConfiguration rollbackApplied;
         int64_t deadlineMs = 0;
-        std::shared_ptr<IccPreview> icc;
-        std::string pendingIcc;
-        std::string revertingIcc;
+        std::shared_ptr<OutputColorPreview> outputColor;
+        std::string pendingOutputColor;
+        std::string revertingOutputColor;
     };
 
     static AppliedConfiguration makeApplied(const HardwareSnapshot &hardware,
@@ -92,7 +95,7 @@ private:
     std::string startRevert(DisplayErrorCode reason, std::string message,
                      std::string failedOperation = {});
 
-    void finishIccRevert(const std::string &previewToken, const std::string &operation,
+    void finishOutputColorRevert(const std::string &previewToken, const std::string &operation,
                          bool restored, bool failedOpen, DisplayErrorCode reason, std::string message);
     DisplayManager *m_manager = nullptr;
     NativeDisplayDelegate *m_delegate = nullptr;
@@ -104,7 +107,7 @@ private:
     bool m_operationActive = false;
     bool m_topologyPending = false;
     uint64_t m_hardwareEpoch = 0;
-    std::shared_ptr<int> m_iccLifetime = std::make_shared<int>(0);
+    std::shared_ptr<int> m_outputColorLifetime = std::make_shared<int>(0);
 };
 
 } // namespace cutefish::display

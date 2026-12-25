@@ -338,6 +338,15 @@ void DisplayConfigService::addMethods()
                             color = *it->color;
                     }
                     const auto headroom = state.targetHeadroom();
+                    const auto presentation = state.presentation.value_or(display::OutputPresentationState{});
+                    const char *encoding = "Unknown";
+                    switch (presentation.route) {
+                    case display::PresentationRoute::Sdr: encoding = "SDR"; break;
+                    case display::PresentationRoute::HdrPq: encoding = "BT.2020 RGB / ST 2084 (PQ)"; break;
+                    case display::PresentationRoute::Blanked: encoding = "Blanked (CRTC enabled)"; break;
+                    case display::PresentationRoute::None: encoding = "No presentation (CRTC disabled)"; break;
+                    default: break;
+                    }
                     auto item = Value::object({ { "id", output.sessionId.value() },
                         { "connector", output.connectorName }, { "supported", state.supported },
                         { "requested", state.requested || color.hdr }, { "active", state.active },
@@ -351,7 +360,11 @@ void DisplayConfigService::addMethods()
                         { "targetHeadroom", headroom ? Value(*headroom) : Value() },
                         { "targetPeakLuminance",
                             state.peakLuminance ? Value(state.peakLuminance) : Value() },
-                        { "outputEncoding", state.active ? "BT.2020 RGB / ST 2084 (PQ)" : "SDR" },
+                        { "outputEncoding", encoding },
+                        { "configuredHdrTransport", presentation.configuredHdrTransport
+                            ? Value(*presentation.configuredHdrTransport) : Value() },
+                        { "crtcState", display::crtcStateName(presentation.crtc) },
+                        { "presentationRoute", display::presentationRouteName(presentation.route) },
                         });
                     bool selectable = false;
                     if (m_readIcc) {
@@ -364,6 +377,19 @@ void DisplayConfigService::addMethods()
                         }
                     }
                     item.insert("iccSelectable", selectable);
+                    if (m_readLuminance && m_stageLuminance) {
+                        if (const auto gain = m_readLuminance(output.sessionId)) {
+                            item.insert("softwareLuminance", Value::object({
+                                {"selectable", gain->selectable && m_sessionActive()
+                                         && m_controller->canChangeOutputColorMode()},
+                                {"requestedPermille", gain->requested.permille()},
+                                {"effectivePermille", gain->effective
+                                         ? Value(gain->effective->permille()) : Value()},
+                                {"confirmedPermille", gain->confirmed.permille()},
+                                {"reason", gain->reason}
+                            }));
+                        }
+                    }
                     outputs.append(std::move(item));
                 }
             }
@@ -401,6 +427,30 @@ void DisplayConfigService::addMethods()
             }));
         }, dbus::ArgumentNames{std::move(inputs), {"operationToken"}});
     }
+    m_object->addMethod("PreviewOutputSoftwareLuminance", "sttsi", "s",
+        [this](dbus::MethodCall &call) {
+            if (!authorizeWrite(call))
+                return;
+            std::string instance, id;
+            uint64_t generation = 0, revision = 0;
+            int32_t permille = 0;
+            if (!call.read(instance, generation, revision, id, permille) || id.empty()
+                || !render::LuminanceGain::fromPermille(permille)) {
+                call.replyError("org.freedesktop.DBus.Error.InvalidArgs", "Specify an output and software gain of 100–1000 permille");
+                return;
+            }
+            const DisplayId display(id);
+            const auto gain = *render::LuminanceGain::fromPermille(permille);
+            call.reply(m_controller->previewOutputColor({instance, generation, revision}, display,
+                call.message().sender(), [this, display, gain](std::string &reason) {
+                    if (!m_stageLuminance) {
+                        reason = "Software dimming unavailable";
+                        return std::shared_ptr<OutputColorPreview>{};
+                    }
+                    return m_stageLuminance(display, gain, reason);
+                }));
+        }, dbus::ArgumentNames{{"instance", "generation", "revision", "id", "gainPermille"}, {"operationToken"}});
+
     m_object->addMethod(
         "PreviewOutputColor", "sttsbi", "s",
         [this](dbus::MethodCall &call) {

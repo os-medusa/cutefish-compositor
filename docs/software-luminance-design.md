@@ -3,8 +3,9 @@
 This stage implements an independent software reduction of final display
 light. It is **not** an exposed brightness control or a hardware DC/PWM
 switch. No automatic setting maps Core's hardware brightness percentage
-to this gain. Until the activation transaction below is implemented and
-qualified, every real output uses identity.
+to this gain. The native opt-in preview described below defaults to identity,
+with acceptance tied to a newly composed kernel flip. Do not offer a Settings
+control where the backend reports no selectable route.
 
 ## Rendering contract
 
@@ -100,12 +101,12 @@ it must not contain the private attenuation.
    `m_carriedFrame`) or use an undimmed scene snapshot, otherwise the
    gain can be baked in and applied twice. A successful modeset alone does
    not certify the pending software change.
-5. **Configuration transaction.** Extend the versioned private
-   `OutputColorSettings` / `DisplayPreferences` parser with an optional
-   integer presentation gain member (absence is identity); validate the
-   integer strictly before narrowing. Preserve other color properties
-   (HDR, SDR reference white, ICC assignment) when updating this one.
-   Add an explicitly versioned method compatible with the existing
+5. **Configuration transaction.** Use the existing layout/ICC owner-bound
+   preview lease and a separate validated per-display software luminance
+   preference (absence is identity), so legacy layout writers cannot erase
+   it. Validate the integer strictly before narrowing. Preserve HDR, SDR
+   reference white and ICC assignment when updating this one.
+   Add an additive method compatible with the existing
    `PreviewOutputColor` / preview-confirm/cancel flow, carrying instance,
    display-generation and layout revision. Keep legacy method signatures
    and semantics stable. Persist only confirmed values after a qualified
@@ -148,3 +149,47 @@ Use the existing surfaceless test target:
 
     cmake --build build --target software_luminance_test hdr_color_pipeline_test capture_pixel_test
     ctest --test-dir build -R 'software_luminance_test|hdr_color_pipeline_test|capture_pixel_test' --output-on-failure
+
+## Native opt-in transaction implementation
+
+The additive session-bus method `PreviewOutputSoftwareLuminance(sttsi) -> s`
+takes compositor instance, topology generation, applied revision, physical
+display ID and integer gain in permille (100–1000). It acquires the same
+owner-bound controller lease as ICC/layout previews, and uses the existing
+result-bearing Confirm/Revert methods. Initial request or successful KMS
+bootstrap is NOT confirmation. The operation succeeds only after the current
+native gain epoch is on a newly composited scene with a genuine kernel page
+flip; a watchdog/fence-only completion, previous epoch, carried image, failed
+ICC resolve/DRM commit, bad cursor retirement, unavailable route or stale
+session cannot accept the candidate. Keep revalidates that proof immediately
+before persistence. Rollback to the previous request waits for actual
+presentation when available; on a lost route it restores local intent and
+reports restoration unconfirmed. A failed restoration can fall back to
+identity without changing the disk preference.
+
+`GetOutputColorState` optionally includes a `softwareLuminance` object:
+`selectable` (boolean), `requestedPermille` (integer), `effectivePermille`
+(integer or null if actual front is not known on an eligible route),
+`confirmedPermille` (integer) and `reason` (string).
+Older clients keep the original fields. This value never overrides the
+physical brightness service or advertises a device modulation switch.
+
+The saved value is a strict decimal plus LF, written atomically only on
+confirmation. It uses a separate `.selection.luminance` file in the
+owner's color-profiles directory, keyed by the existing validated combination
+of DRM device identity, port and EDID hash. Missing/malformed state is
+identity. The compositor waits for an eligible independently rendered,
+unlocked, non-startup-cover identity scene before attempting a saved
+non-identity choice. New topology, unavailable/failing routes, power events
+or lock revoke an outstanding preview; confirmed preferences are not
+overwritten by a safety fallback. The same gain epoch is attached to each
+submitted frame, checked in queue/recovery/carry-over paths and kept separate
+from the ICC epoch; both must match for a live candidate.
+
+Opt-in attenuation forces composition and requires acknowledgment of cursor
+plane retirement before use. Fast-path eligibility is restored after a
+confirmed identity frame, subject to the independently existing HDR/ICC,
+security and layout restrictions. Capture retains neutral presentation
+gain. Actual monitor drive, physical brightness response, energy cost,
+DPMS/lock/hotplug on real hardware and flicker all still require separate
+qualification.

@@ -149,6 +149,14 @@ public:
         notifyChanged();
     }
 
+    void setYuvRepresentation(std::optional<render::yuv420::Metadata> metadata)
+    {
+        if (metadata==m_yuvRepresentation) return;
+        m_yuvRepresentation=metadata;
+        updateColorTag();
+        notifyChanged();
+    }
+
     // Every reader waits on it first.
     const render::SyncFence &acquireFence() const { return m_acquireFence; }
 
@@ -186,10 +194,12 @@ private:
     std::shared_ptr<render::Texture> m_texture;
     render::ColorDescription m_colorDescription;
     render::AlphaMode m_alphaMode = render::AlphaMode::PremultipliedElectrical;
+    std::optional<render::yuv420::Metadata> m_yuvRepresentation;
     void updateColorTag()
     {
         setColorTagged(m_colorDescription != render::ColorDescription{}
-                       || m_alphaMode != render::AlphaMode::PremultipliedElectrical);
+                       || m_alphaMode != render::AlphaMode::PremultipliedElectrical
+                       || m_yuvRepresentation.has_value());
     }
     std::shared_ptr<render::ScanoutBuffer> m_scanoutBuffer;
     render::SyncFence m_acquireFence;

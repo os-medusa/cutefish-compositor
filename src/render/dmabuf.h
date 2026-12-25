@@ -66,6 +66,9 @@ public:
     // The plane fds must outlive the returned texture; null when the import
     // fails.
     virtual std::shared_ptr<Texture> importDmaBuf(const DmaBufAttributes& attributes) = 0;
+    // Optional explicit raw-plane route. Unsupported is null, never the
+    // generic driver-converted external RGB image.
+    virtual std::shared_ptr<Texture> importRawYuv420(const DmaBufAttributes&) { return {}; }
 };
 
 } // namespace cutefish::render

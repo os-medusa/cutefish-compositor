@@ -44,8 +44,10 @@ for first presentation and the following confirmation window are each bounded
 change restore the previous selection. If a disappearing or dark route cannot
 prove the restored frame, the operation reports that instead of claiming a
 physical rollback; the previous saved profile remains authoritative on
-reprobe. Obsolete queued or retained pixels never count as a successful
-preview. A live handoff can keep the cursor on the composited path until
+reprobe. Native route revocation immediately restores the previous local
+intent and invalidates the candidate generation, before any deferred
+controller callback can relight a retained candidate framebuffer.
+Obsolete queued or retained pixels never count as a successful preview. A live handoff can keep the cursor on the composited path until
 reprobe to avoid reintroducing an uncalibrated cursor plane mid-flip.
 
 In the diagnostic object, `configured` means **saved** (including manual
@@ -85,15 +87,43 @@ identity on the same connector cannot be distinguished.
 
 ## Scope and fallback
 
-Only ICC v2/v4 RGB monitor matrix/TRC profiles with XYZ PCS are supported.
-Black/white or gamut/transfer conversion uses LittleCMS's relative-colorimetric
-sRGB-to-display transform, sampled as a 33×33×33 RGB table. This is a gamut
-and transfer conversion, **not** three gains. The final GLES2 pass performs
-trilinear grid interpolation. Input copy and LUT are 8-bit: this path is for
-ordinary SDR and does not promise 10-bit calibration or measurement accuracy.
-Device-link, CLUT, HDR/CICP and `vcgt` calibration profiles are not applied.
-In particular, the compositor cannot guarantee the hardware calibration that
-a `vcgt` profile expects; strip no tags to force it through.
+The ICC conversion supports a bounded subset of v2/v4 **RGB monitor**
+profiles. Matrix/TRC profiles must have XYZ PCS. LUT display profiles may
+have XYZ or Lab PCS and must provide an explicit device-output
+relative-colorimetric `B2A1` transform:
+
+* conventional 3-input/3-output LUT8 or LUT16 tables (`mft1`, `mft2`);
+* v4 `lutBtoA` (`mBA `), including its optional M-curve/matrix stages, and
+  matching `lutAtoB` forward tags (`mAB `) if present;
+* bounded conventional parametric or sampled curves, fixed matrices with
+  coefficients of magnitude at most 16, 8- or 16-bit CLUTs with 2–65 samples
+  per input axis, and exactly one 3D CLUT per LUT tag.
+
+All present A2B/B2A numerical transform tags must be structurally valid
+supported pipelines. Profiles with only perceptual `B2A0`, incomplete
+matrix/TRC data, mismatched channels, overlapping payloads or malformed
+nested ranges are rejected rather than falling back to a different
+rendering intent. Before calling LittleCMS, the parser validates ranges
+and known numerical tags and presents only an allowlisted tag directory
+to the library. This does not edit the profile file: confirm persists the
+original bounded byte snapshot. The private library context reports errors
+without including source paths or parser text, and each floating-point
+output sample is checked for finiteness before quantization. Constant output
+channels are rejected as an unusable display transform.
+
+LittleCMS performs the relative-colorimetric sRGB-to-display transform,
+sampled as a 33×33×33 RGB table. This is gamut and transfer conversion
+(including actual cross-channel input/output LUTs), **not** three gains.
+The final GLES2 pass performs trilinear grid interpolation. Input copy and
+LUT are 8-bit: this path is for ordinary SDR and does not promise 10-bit
+calibration, high-order interpolation or measurement accuracy.
+
+Device-link, non-RGB device classes, HDR/CICP, floating multi-process
+D2B/B2D and `vcgt` calibration profiles are not applied. In particular,
+the compositor cannot guarantee the hardware calibration that a `vcgt`
+profile expects; strip no tags to force it through. The numerical parser
+is bounded, not a separate process security sandbox. The file-read and
+shutdown caveats above still apply.
 
 Missing, unsupported or rejected files, a build without LittleCMS, or GPU
 allocation/shader failure leave the unprofiled rendering path available. Profile

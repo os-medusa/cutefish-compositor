@@ -17,6 +17,7 @@
 
 #include "base/event_loop.h"
 #include "compositor/compositor.h"
+#include "compositor/dmabuf_buffer.h"
 #include "compositor/sub_surface.h"
 #include "compositor/surface_observer.h"
 #include "core/client_work.h"
@@ -672,8 +673,16 @@ void Surface::applyCachedState()
     m_state.damage = damageRegion();
     m_state.bufferDamage = {};
     const base::Size oldSize = contentSize();
+    const bool representationChanged=yuvRepresentation()!=m_cached.basicState.yuvRepresentation;
     const bool colorsChanged = colorDescription() != m_cached.basicState.colorDescription
-            || alphaMode() != m_cached.basicState.alphaMode;
+            || alphaMode() != m_cached.basicState.alphaMode || representationChanged;
+    // Only switching between raw and legacy sampling changes texture view.
+    if (yuvRepresentation().has_value()!=m_cached.basicState.yuvRepresentation.has_value()) {
+        // Do not re-read already released SHM pixels for metadata-only
+        // requests. Only retained DMA-BUF storage can switch import views.
+        if (auto attached=buffer(); attached && attached->retainsClientStorage())
+            m_textureDirty=true;
+    }
     const bool mappingChanged = m_state.basicState.crop != m_cached.basicState.crop
             || m_state.basicState.viewport != m_cached.basicState.viewport
             || m_state.basicState.bufferScale != m_cached.basicState.bufferScale
@@ -761,6 +770,7 @@ void Surface::applyCachedState()
         m_node->setGeometry(base::Rect(m_position, contentSize()));
         m_node->setColorDescription(colorDescription());
         m_node->setAlphaMode(alphaMode());
+        m_node->setYuvRepresentation(yuvRepresentation());
         // The opaque region can change without the buffer, so it is applied
         // here rather than at upload.
         m_node->setOpaque(isFullyOpaque());
@@ -1265,6 +1275,27 @@ bool Surface::updateTexture(render::Renderer &renderer)
 
     m_node->setAcquireFence(buffer->acquireFence().duplicate());
 
+    // The tagged route requires raw planes; never display a fallback external
+    // image with the wrong coefficients, range or chroma positions.
+    if (yuvRepresentation()) {
+        auto *dmabuf=dynamic_cast<DmaBufBuffer *>(buffer.get());
+        auto *device=dynamic_cast<render::DmaBufDevice *>(&renderer);
+        auto raw=dmabuf && device ? dmabuf->rawYuv420Texture(*device) : nullptr;
+        m_node->setScanoutBuffer(nullptr);
+        if (!raw) {
+            m_node->setTexture(nullptr);
+            return false;
+        }
+        // The node must still pin client storage (as a scanout alias would)
+        // even if wl_buffer dies. Another surface may hold the legacy view.
+        struct RetainedRaw {
+            std::shared_ptr<Buffer> buffer;
+            std::shared_ptr<render::Texture> texture;
+        };
+        auto retained=std::make_shared<RetainedRaw>(RetainedRaw{buffer,raw});
+        m_node->setTexture(std::shared_ptr<render::Texture>(retained,raw.get()));
+        return true;
+    }
     // A DMA-BUF is sampled in place, so the release waits for detach instead.
     if (std::shared_ptr<render::Texture> imported = buffer->texture()) {
         m_node->setTexture(std::move(imported));

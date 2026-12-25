@@ -789,7 +789,7 @@ set(CUTEFISH_SHADER_NAMES
     texture_vertex_shader texture_fragment_shader crossfade_fragment_shader
     blur_fragment_shader blur_mask_fragment_shader glass_fragment_shader
     external_fragment_shader external_extension
-    hdr_color hdr_resolve_fragment_shader
+    hdr_color hdr_resolve_fragment_shader yuv420_normalized_fragment_shader
     rounded_clip clipped_precision clipped_main)
 set(CUTEFISH_SHADER_FILES)
 foreach(name IN LISTS CUTEFISH_SHADER_NAMES)
@@ -882,6 +882,7 @@ add_library(cutefish-backend STATIC
     src/backend/drm/drm_framebuffer.cpp
     src/backend/drm/drm_framebuffer.h
     src/backend/drm/drm_output_icc.cpp
+    src/backend/drm/drm_output_luminance.cpp
     src/backend/drm/drm_output.cpp
     src/backend/drm/drm_output.h
     src/backend/drm/drm_properties.cpp

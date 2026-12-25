@@ -13,14 +13,15 @@
 #include "wayland/protocols/image_capture.h"
 #include "wayland/server_util.h"
 #include <GLES2/gl2.h>
-#ifdef CUTEFISH_TEST_ICC
 #include "core/preferences.h"
 #include "display/edid.h"
 #include "render/icc_profile.h"
-#include "icc_test_util.h"
 #include <filesystem>
 #include <fstream>
 #include "base/file.h"
+#ifdef CUTEFISH_TEST_ICC
+#include "icc_test_util.h"
+#include "render/icc_display_pass.h"
 #endif
 #include <algorithm>
 #include <array>
@@ -35,6 +36,27 @@
 #include <string>
 #include <sys/eventfd.h>
 #include <sys/mman.h>
+
+#ifdef CUTEFISH_TEST_ICC
+namespace cutefish::backend {
+class DrmOutputTestAccess {
+public:
+    static bool invalidateIccCopy(DrmOutput &output)
+    {
+        auto *pass = output.m_iccPass.get();
+        if (!pass || !pass->m_copy || pass->m_size.isEmpty())
+            return false;
+        // The managed output resolve must succeed first. Break only the
+        // cached ICC copy destination, so its actual GLES copy fails.
+        glDeleteTextures(1, &pass->m_copy);
+        glGenTextures(1, &pass->m_copy);
+        glBindTexture(GL_TEXTURE_2D, pass->m_copy);
+        glBindTexture(GL_TEXTURE_2D, 0);
+        return pass->m_copy && glGetError() == GL_NO_ERROR;
+    }
+};
+}
+#endif
 
 namespace {
 using Output = backend::DrmOutput;
@@ -403,6 +425,274 @@ protected:
     }
 };
 
+TEST_F(DrmOutputTest, SoftwareLuminancePreviewRequiresNewKernelFrameAndPersistsOnlyOnConfirm)
+{
+    base::file::TemporaryDirectory dir(std::filesystem::temp_directory_path().string());
+    ASSERT_TRUE(dir.isValid());
+    cutefish::setConfigHomeForTesting(dir.path());
+    struct Reset { ~Reset(){ cutefish::setConfigHomeForTesting({}); } } reset;
+    std::string edid(128, '\0');
+    std::fill(edid.begin()+1,edid.begin()+7,char(0xff)); edid.back()=6;
+    initialConfig.edid = edid;
+    const auto path = render::iccSelectionPath(cutefish::preferencesDirectory(), "injected-drm-device",
+            "injected-mst-sibling", display::parseEdid(edid).key) + ".luminance";
+    device.maxCursor = {16,16};
+    auto head = secondOutput();
+    ASSERT_TRUE(head);
+    head->setRenderCallback([](render::Renderer &r, uint64_t) { r.clear({1,1,1,1}); });
+    head->setBeginFrameCallback([](double) { return false; });
+    head->setSoftwareLuminanceAllowed(true);
+    unsigned planned = 0;
+    head->setScanoutPlanner([&](const base::Size &,size_t){++planned;return scene::OverlayPlan{};});
+    recordPixel = true;
+    ASSERT_TRUE(head->enable());
+    flip(0);
+    ASSERT_TRUE(head->softwareLuminanceState().selectable);
+    EXPECT_TRUE(head->scanoutFeedbackEligible());
+    int hintChanges = 0;
+    auto hintSubscription = head->scanoutFeedbackEligibilityChanged.connect([&] { ++hintChanges; });
+    const auto beforePreview = planned;
+    uint8_t cursorPixel[] = {255,255,255,255};
+    const render::CursorImage image{cursorPixel,{1,1},4,{0,0}};
+    ASSERT_TRUE(head->setCursorImage(image));
+    ASSERT_NE(device.cursorHandle,0u);
+    std::string why;
+    // A failed legacy cursor hide must prevent activation, not show an
+    // independently bright cursor on an attenuated primary framebuffer.
+    auto rejected = head->prepareLuminancePreview(*render::LuminanceGain::fromPermille(250),why);
+    ASSERT_TRUE(rejected) << why;
+    device.setCursorFails = true;
+    std::optional<bool> denied;
+    rejected->switchTo(false,[&](bool ok){denied=ok;});
+    ASSERT_EQ(denied,std::optional(false));
+    EXPECT_FALSE(rejected->persist(why));
+    EXPECT_EQ(head->softwareLuminanceState().requested.permille(),1000);
+    EXPECT_FALSE(std::filesystem::exists(path));
+    device.setCursorFails = false;
+    rejected.reset();
+    auto tx = head->prepareLuminancePreview(*render::LuminanceGain::fromPermille(250), why);
+    ASSERT_TRUE(tx) << why;
+    std::optional<bool> ack;
+    tx->switchTo(false,[&](bool ok){ ack=ok; });
+    EXPECT_EQ(device.cursorHandle,0u);
+    EXPECT_FALSE(head->scanoutFeedbackEligible());
+    EXPECT_GT(hintChanges, 0);
+    EXPECT_FALSE(head->sdrIccSelectable()); // one native color-preview lease
+    EXPECT_FALSE(head->prepareIccPreview(-1, true, why));
+    EXPECT_FALSE(head->setCursorImage(image));
+    EXPECT_FALSE(tx->persist(why)); // neither bootstrap nor request is proof
+    EXPECT_FALSE(std::filesystem::exists(path));
+    ASSERT_TRUE(waitEvents(2));
+    EXPECT_FALSE(ack);
+    EXPECT_NEAR(lastPixel[0], 137, 2);
+    EXPECT_EQ(planned, beforePreview); // independent planes never bypass dimming
+    EXPECT_EQ(head->softwareLuminanceState().confirmed.permille(), 1000);
+    flip(1);
+    ASSERT_TRUE(test::runUntil([&]{return ack.has_value();}));
+    ASSERT_TRUE(*ack);
+    ASSERT_TRUE(head->softwareLuminanceState().effective);
+    EXPECT_EQ(head->softwareLuminanceState().effective->permille(), 250);
+    EXPECT_FALSE(std::filesystem::exists(path));
+    ASSERT_TRUE(tx->persist(why)) << why;
+    EXPECT_EQ(base::file::read(path).value_or(""), "250\n");
+    EXPECT_EQ(head->softwareLuminanceState().confirmed.permille(), 250);
+
+    tx = head->prepareLuminancePreview(render::LuminanceGain{}, why);
+    ASSERT_TRUE(tx);
+    ack.reset();
+    bool revoked = false;
+    tx->invalidated = [&]{revoked=true;};
+    tx->switchTo(false,[&](bool ok){ack=ok;});
+    ASSERT_TRUE(waitEvents(3));
+    Output::dispatchPageFlip(events[2],123,456789,43);
+    // Never accept a posted completion after the secure route changed.
+    head->setSecureScanout(true);
+    head->setSecureScanout(false);
+    ASSERT_TRUE(test::runUntil([&]{return revoked && ack.has_value();}));
+    EXPECT_FALSE(*ack);
+    EXPECT_FALSE(tx->persist(why));
+    EXPECT_EQ(base::file::read(path).value_or(""), "250\n");
+    bool restored = false;
+    tx->switchTo(true,[&](bool ok){ restored=ok; });
+    size_t next=3;
+    ASSERT_TRUE(test::runUntil([&]{
+        while (next < events.size())
+            Output::dispatchPageFlip(events[next++],124,456789,44);
+        return restored;
+    }));
+    EXPECT_EQ(head->softwareLuminanceState().requested.permille(), 250);
+    EXPECT_EQ(base::file::read(path).value_or(""), "250\n");
+
+    // The explicit identity choice also needs a rendered frame, but after
+    // confirmation it must restore the independent-plane fast path.
+    tx = head->prepareLuminancePreview(render::LuminanceGain{}, why);
+    ASSERT_TRUE(tx) << why;
+    ack.reset();
+    tx->switchTo(false,[&](bool ok){ack=ok;});
+    const auto drain = [&] {
+        while (next < events.size()) {
+            const auto event = events[next++];
+            Output::dispatchPageFlip(event,125,456789,uint32_t(50+next));
+        }
+    };
+    ASSERT_TRUE(test::runUntil([&]{drain();return ack.has_value();},std::chrono::seconds(8)));
+    ASSERT_TRUE(*ack);
+    ASSERT_TRUE(tx->persist(why)) << why;
+    EXPECT_TRUE(head->setCursorImage(image));
+    EXPECT_TRUE(head->scanoutFeedbackEligible());
+    EXPECT_NE(device.cursorHandle,0u);
+    EXPECT_EQ(base::file::read(path).value_or(""), "1000\n");
+    ASSERT_TRUE(test::runUntil([&]{drain();return planned > beforePreview;},std::chrono::seconds(8)));
+
+    // A real commit rejection cannot establish or persist a new gain.
+    tx = head->prepareLuminancePreview(*render::LuminanceGain::fromPermille(500),why);
+    ASSERT_TRUE(tx) << why;
+    ack.reset();
+    accept = [](const auto &commit){return bool(commit.flags & DRM_MODE_ATOMIC_TEST_ONLY);};
+    tx->switchTo(false,[&](bool ok){ack=ok;});
+    ASSERT_TRUE(test::runUntil([&]{drain();return ack.has_value();},std::chrono::seconds(8)));
+    EXPECT_FALSE(*ack);
+    EXPECT_FALSE(tx->persist(why));
+    EXPECT_EQ(base::file::read(path).value_or(""), "1000\n");
+    accept = {};
+    ack.reset();
+    tx->switchTo(true,[&](bool ok){ack=ok;});
+    ASSERT_TRUE(test::runUntil([&]{drain();return ack.has_value();},std::chrono::seconds(8)));
+    EXPECT_TRUE(*ack);
+}
+
+TEST_F(DrmOutputTest, ReentrantPreviewDoesNotRelabelAnAlreadyDrawnFrame)
+{
+    base::file::TemporaryDirectory dir(std::filesystem::temp_directory_path().string());
+    ASSERT_TRUE(dir.isValid());
+    cutefish::setConfigHomeForTesting(dir.path());
+    struct Reset { ~Reset(){cutefish::setConfigHomeForTesting({});} } reset;
+    std::string edid(128,'\0');
+    std::fill(edid.begin()+1,edid.begin()+7,char(0xff)); edid.back()=6;
+    initialConfig.edid=edid;
+    auto head=secondOutput();
+    ASSERT_TRUE(head);
+    bool arm=false;
+    std::string why;
+    std::optional<bool> ack;
+    std::shared_ptr<display::OutputColorPreview> tx;
+    head->setRenderCallback([&](render::Renderer &r,uint64_t){
+        r.clear({1,1,1,1});
+        if(std::exchange(arm,false)) {
+            tx=head->prepareLuminancePreview(*render::LuminanceGain::fromPermille(250),why);
+            EXPECT_TRUE(tx) << why;
+            if(tx) tx->switchTo(false,[&](bool ok){ack=ok;});
+        }
+    });
+    head->setBeginFrameCallback([](double){return false;});
+    head->setSoftwareLuminanceAllowed(true);
+    recordPixel=true;
+    ASSERT_TRUE(head->enable());flip(0);
+    arm=true;head->warmUp();
+    ASSERT_TRUE(waitEvents(2));
+    ASSERT_TRUE(tx) << why;
+    EXPECT_NEAR(lastPixel[0],255,1);
+    flip(1);
+    EXPECT_FALSE(ack.has_value());
+    EXPECT_FALSE(tx->persist(why));
+    ASSERT_TRUE(waitEvents(3));
+    EXPECT_NEAR(lastPixel[0],137,2);
+    flip(2);
+    ASSERT_TRUE(test::runUntil([&]{return ack.has_value();}));
+    ASSERT_TRUE(*ack);
+    ASSERT_TRUE(tx->persist(why)) << why;
+}
+
+TEST_F(DrmOutputTest, ModesetAndReprobeNeverRetainPreviousDimmedFrameDuringClear)
+{
+    base::file::TemporaryDirectory dir(std::filesystem::temp_directory_path().string());
+    ASSERT_TRUE(dir.isValid());
+    cutefish::setConfigHomeForTesting(dir.path());
+    struct Reset { ~Reset(){ cutefish::setConfigHomeForTesting({}); } } reset;
+    std::string edid(128, '\0');
+    std::fill(edid.begin()+1,edid.begin()+7,char(0xff)); edid.back()=6;
+    initialConfig.edid = edid;
+    auto head = secondOutput();
+    ASSERT_TRUE(head);
+    head->setRenderCallback([](render::Renderer &r,uint64_t){r.clear({1,1,1,1});});
+    head->setBeginFrameCallback([](double){return false;});
+    head->setSoftwareLuminanceAllowed(true);
+    ASSERT_TRUE(head->enable()); flip(0);
+    std::string why;
+    auto gain = head->prepareLuminancePreview(*render::LuminanceGain::fromPermille(250),why);
+    ASSERT_TRUE(gain) << why;
+    std::optional<bool> ack;
+    gain->switchTo(false,[&](bool ok){ack=ok;});
+    ASSERT_TRUE(waitEvents(2)); flip(1);
+    ASSERT_TRUE(test::runUntil([&]{return ack.has_value();}));
+    ASSERT_TRUE(*ack);
+    ASSERT_TRUE(gain->persist(why));
+    auto clear = head->prepareLuminancePreview(render::LuminanceGain{},why);
+    ASSERT_TRUE(clear) << why;
+    clear->switchTo(false,[](bool){});
+    ASSERT_TRUE(waitEvents(3)); // old dimmed FB is still potentially visible
+    device.exportedCrtcs.clear();
+    // Native reconfiguration (e.g. a topology change) is allowed to
+    // supersede the pending preview, never to certify/copy the old pixels.
+    ASSERT_TRUE(Output::configure({{head.get(),head->mode(),true}},false));
+    EXPECT_TRUE(device.exportedCrtcs.empty());
+    EXPECT_FALSE(clear->persist(why));
+    ASSERT_TRUE(head->retireForReprobe(true,true));
+    EXPECT_FALSE(clear->persist(why));
+    EXPECT_FALSE(head->isEnabled());
+}
+
+TEST_F(DrmOutputTest, SavedSoftwareLuminanceSurvivesAnInterveningIccLease)
+{
+    base::file::TemporaryDirectory dir(std::filesystem::temp_directory_path().string());
+    ASSERT_TRUE(dir.isValid());
+    cutefish::setConfigHomeForTesting(dir.path());
+    struct Reset { ~Reset(){ cutefish::setConfigHomeForTesting({}); } } reset;
+    std::string edid(128, '\0');
+    std::fill(edid.begin()+1,edid.begin()+7,char(0xff)); edid.back()=6;
+    initialConfig.edid = edid;
+    const auto path = render::iccSelectionPath(cutefish::preferencesDirectory(), "injected-drm-device",
+            "injected-mst-sibling", display::parseEdid(edid).key) + ".luminance";
+    std::string why;
+    const std::string saved = "250\n";
+    ASSERT_TRUE(render::persistIccProfile(path,std::span<const uint8_t>(
+            reinterpret_cast<const uint8_t *>(saved.data()),saved.size()),why));
+    auto head = secondOutput();
+    ASSERT_TRUE(head);
+    head->setRenderCallback([](render::Renderer &r,uint64_t){r.clear({1,1,1,1});});
+    head->setBeginFrameCallback([](double){return false;});
+    head->setSoftwareLuminanceAllowed(true);
+    ASSERT_TRUE(head->enable()); flip(0);
+    EXPECT_EQ(head->softwareLuminanceState().requested.permille(),1000);
+    head->warmUp();
+    ASSERT_TRUE(waitEvents(2));
+    // This healthy scene posts automatic restoration. Immediately stage
+    // ICC before the posted callback runs; that must defer, not lose, gain.
+    Output::dispatchPageFlip(events[1],123,456789,42);
+    auto icc = head->prepareIccPreview(-1,true,why);
+    ASSERT_TRUE(icc) << why;
+    std::optional<bool> seen;
+    icc->switchTo(false,[&](bool ok){seen=ok;});
+    size_t next=2;
+    const auto drain = [&] {
+        while(next<events.size()) {
+            const auto event=events[next++];
+            Output::dispatchPageFlip(event,124,456789,uint32_t(50+next));
+        }
+    };
+    ASSERT_TRUE(test::runUntil([&]{drain();return seen.has_value();},std::chrono::seconds(8)));
+    ASSERT_TRUE(*seen);
+    EXPECT_EQ(head->softwareLuminanceState().requested.permille(),1000);
+    ASSERT_TRUE(icc->persist(why)) << why;
+    ASSERT_TRUE(test::runUntil([&]{
+        drain();
+        const auto state=head->softwareLuminanceState();
+        return state.effective && state.effective->permille()==250;
+    },std::chrono::seconds(8)));
+    EXPECT_EQ(head->softwareLuminanceState().confirmed.permille(),250);
+    EXPECT_EQ(base::file::read(path).value_or(""),saved);
+}
+
 #ifdef CUTEFISH_TEST_ICC
 TEST_F(DrmOutputTest, ConfiguredSdrDisplayUsesProfileAfterCaptureAndBeforeSoftwareGain)
 {
@@ -549,6 +839,154 @@ TEST_F(DrmOutputTest, LiveIccSetClearRequireConfirmedFlipAndPersistExactFdSnapsh
     EXPECT_TRUE(cancelled);
     EXPECT_FALSE(tx->persist(why));
     EXPECT_EQ(base::file::read(path).value_or(""),"off\n");
+}
+
+TEST_F(DrmOutputTest, FailedIccIsRevokedBeforeConfirmedDimFallbackNotifiesObservers)
+{
+    base::file::TemporaryDirectory dir(std::filesystem::temp_directory_path().string());
+    ASSERT_TRUE(dir.isValid());
+    cutefish::setConfigHomeForTesting(dir.path());
+    struct ResetConfig { ~ResetConfig() { cutefish::setConfigHomeForTesting({}); } } reset;
+    std::string edid(128, 0);
+    std::fill(edid.begin() + 1, edid.begin() + 7, char(0xff));
+    edid.back() = 6;
+    initialConfig.edid = edid;
+    const auto path = render::iccSelectionPath(cutefish::preferencesDirectory(), "injected-drm-device",
+            "injected-mst-sibling", display::parseEdid(edid).key);
+    auto head = secondOutput();
+    ASSERT_TRUE(head);
+    head->setBeginFrameCallback([](double) { return false; });
+    head->setRenderCallback([](render::Renderer &renderer, uint64_t){ renderer.clear({1,1,1,1}); });
+    head->setSoftwareLuminanceAllowed(true);
+    ASSERT_TRUE(head->enable());
+    flip(0);
+    std::string why;
+    auto dim = head->prepareLuminancePreview(*render::LuminanceGain::fromPermille(500), why);
+    ASSERT_TRUE(dim) << why;
+    std::optional<bool> ack;
+    dim->switchTo(false, [&](bool ok){ack=ok;});
+    ASSERT_TRUE(waitEvents(2));
+    flip(1);
+    ASSERT_TRUE(test::runUntil([&]{return ack.has_value();}));
+    ASSERT_TRUE(*ack);
+    ASSERT_TRUE(dim->persist(why)) << why;
+    EXPECT_EQ(head->softwareLuminanceState().confirmed.permille(),500);
+    base::file::TemporaryFile file(dir.path());
+    const auto bytes = icctest::profile(true);
+    ASSERT_TRUE(file.write(std::string_view(reinterpret_cast<const char *>(bytes.data()), bytes.size())));
+    auto icc = head->prepareIccPreview(file.fd(), false, why);
+    ASSERT_TRUE(icc) << why;
+    const auto stage = [&] {
+        ack.reset();
+        icc->failure.clear();
+        icc->switchTo(false,[&](bool ok){ack=ok;});
+    };
+    stage();
+    ASSERT_TRUE(test::runUntil([&]{
+        if (events.size() >= 3) return true;
+        if (ack) {
+            if (*ack || icc->failure != "A previous profile read is still in progress")
+                return true;
+            stage();
+        }
+        return false;
+    },std::chrono::seconds(15)));
+    ASSERT_GE(events.size(),3u) << icc->failure;
+    flip(2);
+    ASSERT_TRUE(test::runUntil([&]{return ack.has_value();}));
+    ASSERT_TRUE(*ack);
+    ASSERT_TRUE(head->sdrIccPreviewPresented());
+    bool invalidated=false, faulted=false;
+    icc->invalidated=[&]{invalidated=true;};
+    std::optional<bool> attempted;
+    auto observer = head->softwareLuminanceChanged.connect([&]{
+        if (!attempted && faulted && head->requestedSoftwareLuminance().isIdentity()) {
+            EXPECT_FALSE(invalidated); // synchronous gain callback precedes posted ICC owner revoke
+            EXPECT_FALSE(head->sdrIccPreviewPresented());
+            attempted = icc->persist(why);
+        }
+    });
+    head->setRenderCallback([&](render::Renderer &renderer, uint64_t){
+        renderer.clear({1,1,1,1});
+        if (!faulted) {
+            faulted = backend::DrmOutputTestAccess::invalidateIccCopy(*head);
+            EXPECT_TRUE(faulted);
+        }
+    });
+    head->warmUp();
+    ASSERT_TRUE(test::runUntil([&]{return attempted.has_value();}));
+    EXPECT_FALSE(*attempted);
+    EXPECT_FALSE(std::filesystem::exists(path));
+    EXPECT_EQ(head->softwareLuminanceState().confirmed.permille(),500);
+    ASSERT_TRUE(test::runUntil([&]{return invalidated;}));
+    head->setRenderCallback({});
+}
+
+TEST_F(DrmOutputTest, InactiveSeatResumeCannotReassertARevokedIccPreview)
+{
+    base::file::TemporaryDirectory dir(std::filesystem::temp_directory_path().string());
+    ASSERT_TRUE(dir.isValid());
+    cutefish::setConfigHomeForTesting(dir.path());
+    struct ResetConfig { ~ResetConfig() { cutefish::setConfigHomeForTesting({}); } } reset;
+    std::string edid(128, 0);
+    std::fill(edid.begin() + 1, edid.begin() + 7, char(0xff));
+    edid.back() = 6;
+    initialConfig.edid = edid;
+    const auto path = render::iccSelectionPath(cutefish::preferencesDirectory(), "injected-drm-device",
+            "injected-mst-sibling", display::parseEdid(edid).key);
+    auto head = secondOutput();
+    ASSERT_TRUE(head);
+    head->setBeginFrameCallback([](double) { return false; });
+    head->setRenderCallback([](render::Renderer &renderer, uint64_t) {
+        renderer.clear({.5f,.5f,.5f,1.f});
+    });
+    recordPixel = true;
+    ASSERT_TRUE(head->enable());
+    flip(0);
+    base::file::TemporaryFile file(dir.path());
+    const auto bytes = icctest::profile(true);
+    ASSERT_TRUE(file.write(std::string_view(reinterpret_cast<const char *>(bytes.data()), bytes.size())));
+    std::string why;
+    auto tx = head->prepareIccPreview(file.fd(), false, why);
+    ASSERT_TRUE(tx) << why;
+    std::optional<bool> ack;
+    const auto stage = [&] {
+        ack.reset();
+        tx->failure.clear();
+        tx->switchTo(false, [&](bool ok) { ack = ok; });
+    };
+    stage();
+    ASSERT_TRUE(test::runUntil([&] {
+        if (events.size() >= 2)
+            return true;
+        if (ack) {
+            if (*ack || tx->failure != "A previous profile read is still in progress")
+                return true;
+            stage();
+        }
+        return false;
+    }, std::chrono::seconds(15)));
+    ASSERT_GE(events.size(),2u) << tx->failure;
+    flip(1);
+    ASSERT_TRUE(test::runUntil([&] {return ack.has_value();}));
+    ASSERT_TRUE(*ack);
+    ASSERT_TRUE(head->sdrIccPreviewPresented());
+    EXPECT_NEAR(lastPixel[0], 55, 2);
+    bool invalidated=false;
+    tx->invalidated = [&] { invalidated=true; };
+    active = false;
+    head->disable(); // old active FB retained while DRM master is unavailable
+    EXPECT_FALSE(head->sdrIccPreviewPresented());
+    active = true;
+    const auto before = device.realCommitCount();
+    ASSERT_TRUE(head->enable()); // before the controller receives invalidated
+    EXPECT_FALSE(invalidated);
+    EXPECT_GE(device.realCommitCount(), before+2); // blocking detach and a new FB
+    EXPECT_NEAR(lastPixel[0], 128, 2);
+    EXPECT_FALSE(head->sdrIccActive());
+    EXPECT_FALSE(tx->persist(why));
+    EXPECT_FALSE(std::filesystem::exists(path));
+    ASSERT_TRUE(test::runUntil([&] {return invalidated;}));
 }
 
 TEST_F(DrmOutputTest, FailedGpuProfileRevokesAConfirmBeforePostedInvalidation)
@@ -1288,6 +1726,9 @@ TEST_F(DrmOutputTest, FailedCompensationRetainsActuallyCommittedCandidate)
     EXPECT_FALSE(Output::configure({{drm.get(), mode, true}, {second.get(), mode, true}}, false,
                                    &status));
     EXPECT_EQ(status, backend::DrmCommitStatus::RollbackFailed);
+    EXPECT_EQ(drm->presentationState().crtc, display::CrtcState::Unknown);
+    EXPECT_EQ(drm->presentationState().route, display::PresentationRoute::Unknown);
+    EXPECT_EQ(second->presentationState().route, display::PresentationRoute::Sdr);
     EXPECT_EQ(drm->size(), base::Size(12, 16));
     EXPECT_EQ(second->size(), base::Size(16, 16));
     EXPECT_EQ(released, before + 2);
@@ -1617,15 +2058,20 @@ TEST_F(DrmOutputTest, ALostFlipEventStopsHoldingLaterFrames)
 
 TEST_F(DrmOutputTest, UncertainFullBufferPoolParksBeforeShowingOnlyFreshSecurePixels)
 {
+    using display::CrtcState;
+    using display::PresentationRoute;
+    EXPECT_EQ(drm->presentationState().crtc, CrtcState::Unknown);
     drm->setBeginFrameCallback([](double) { return false; });
     ASSERT_TRUE(drm->enable());
     flip(0);
+    EXPECT_EQ(drm->presentationState().crtc, CrtcState::Enabled);
+    EXPECT_EQ(drm->presentationState().route, PresentationRoute::Sdr);
     drm->setFlipTimeout(std::chrono::milliseconds(50));
     drm->warmUp();
     ASSERT_TRUE(waitEvents(2));
     const int held = released;
-    bool permitPark = false, lockReady = false;
-    int parkAttempts = 0;
+    bool permitPark = false, lockReady = false, permitReenable = false;
+    int parkAttempts = 0, reenableAttempts = 0;
     const auto lost = drm->frameDiscarded.connect([&](uint64_t frame) {
         if (frame == events[1].frame) {
             hasFreeBuffer = false;
@@ -1640,22 +2086,80 @@ TEST_F(DrmOutputTest, UncertainFullBufferPoolParksBeforeShowingOnlyFreshSecurePi
             ++parkAttempts;
             return permitPark;
         }
+        if (present && active) {
+            ++reenableAttempts;
+            return permitReenable;
+        }
         return true;
     };
     ASSERT_TRUE(test::runUntil([&] { return parkAttempts > 0; }, std::chrono::seconds(2)));
     EXPECT_EQ(released, held); // Failed disable cannot release either possible front.
     EXPECT_FALSE(drm->lastPresentedFrameWasSecure());
+    EXPECT_EQ(drm->presentationState().crtc, CrtcState::Enabled);
+    EXPECT_EQ(drm->presentationState().route, PresentationRoute::Unknown);
     permitPark = true;
     drm->warmUp();
     ASSERT_TRUE(test::runUntil([&] { return released > held; }, std::chrono::seconds(2)));
     EXPECT_FALSE(drm->lastPresentedFrameWasSecure());
     EXPECT_EQ(events.size(), 2u); // Park accepted; unready lock cannot re-enable.
+    EXPECT_EQ(drm->presentationState().crtc, CrtcState::Disabled);
+    EXPECT_EQ(drm->presentationState().route, PresentationRoute::None);
     lockReady = true;
+    drm->warmUp();
+    ASSERT_TRUE(test::runUntil([&] { return reenableAttempts > 0; }, std::chrono::seconds(2)));
+    EXPECT_EQ(drm->presentationState().crtc, CrtcState::Disabled);
+    EXPECT_EQ(drm->presentationState().route, PresentationRoute::None);
+    permitReenable = true;
     drm->warmUp();
     ASSERT_TRUE(waitEvents(3));
     EXPECT_TRUE(device.commits.back().flags & DRM_MODE_ATOMIC_ALLOW_MODESET);
     EXPECT_EQ(propertyValue(device.commits.back().request, 7, 21), 1u);
     EXPECT_TRUE(drm->lastPresentedFrameWasSecure());
+    EXPECT_EQ(drm->presentationState().route, PresentationRoute::Sdr);
+}
+
+TEST_F(DrmOutputTest, PresentationDiagnosticsDistinguishSoftwareBlankAndConfirmedCrtcDisable)
+{
+    using display::CrtcState;
+    using display::PresentationRoute;
+    EXPECT_EQ(drm->presentationState().crtc, CrtcState::Unknown);
+    ASSERT_TRUE(drm->enable());
+    flip(0);
+    EXPECT_EQ(drm->presentationState().route, PresentationRoute::Sdr);
+    const auto mode = drm->mode();
+    ASSERT_TRUE(Output::configure({{drm.get(), mode, true, true, false}}, false));
+    EXPECT_EQ(drm->presentationState().crtc, CrtcState::Enabled);
+    EXPECT_EQ(drm->presentationState().route, PresentationRoute::Blanked);
+    ASSERT_TRUE(Output::configure({{drm.get(), mode, false, false, false}}, false));
+    EXPECT_EQ(drm->presentationState().crtc, CrtcState::Disabled);
+    EXPECT_EQ(drm->presentationState().route, PresentationRoute::None);
+    EXPECT_FALSE(drm->presentationState().configuredHdrTransport.value_or(true));
+
+    // Even a previously confirmed disabled route is no longer authoritative
+    // once we have lost the seat to another master.
+    active = false;
+    EXPECT_EQ(drm->presentationState().crtc, CrtcState::Unknown);
+    EXPECT_EQ(drm->presentationState().route, PresentationRoute::Unknown);
+}
+
+TEST_F(DrmOutputTest, FailedDetachAndReprobeNeverClaimPhysicalDarkOrSdr)
+{
+    using display::CrtcState;
+    using display::PresentationRoute;
+    ASSERT_TRUE(drm->enable());
+    flip(0);
+    accept = [](const auto &) { return false; };
+    drm->disable(); // Real atomic disable was refused.
+    EXPECT_EQ(drm->presentationState().crtc, CrtcState::Unknown);
+    EXPECT_EQ(drm->presentationState().route, PresentationRoute::Unknown);
+    accept = {};
+    ASSERT_TRUE(drm->enable());
+    EXPECT_EQ(drm->presentationState().route, PresentationRoute::Sdr);
+    accept = [](const auto &) { return false; };
+    EXPECT_FALSE(drm->retireForReprobe(true, false));
+    EXPECT_EQ(drm->presentationState().route, PresentationRoute::Unknown);
+    EXPECT_FALSE(drm->presentationState().configuredHdrTransport.has_value());
+    accept = {};
 }
 
 TEST_F(DrmOutputTest, ReprobeCannotCarryAnUnconfirmedPreviouslyDirectPrimary)
@@ -2461,10 +2965,12 @@ TEST_F(DrmOutputTest, ReprobeBlanksARouteWithPotentiallyBakedPixels)
 {
     ASSERT_TRUE(drm->enable());
     flip(0);
+    EXPECT_TRUE(drm->scanoutFeedbackEligible());
     device.blobFails = true;
     drm->setOutputColorRequest({.gains = {1, 0.5f, 0.25f}});
     ASSERT_TRUE(waitEvents(2));
     ASSERT_EQ(drm->colorPlan().path, render::OutputColorPath::Compositor);
+    EXPECT_FALSE(drm->scanoutFeedbackEligible());
     const auto before = device.realCommitCount();
     ASSERT_TRUE(drm->retireForReprobe(true, true));
     ASSERT_EQ(device.realCommitCount(), before + 1);
@@ -2967,6 +3473,7 @@ struct HdrHead {
     int acquired = 0;
     int released = 0;
     bool readPixel = false;
+    bool hasFreeBuffer = true;
     std::vector<uint8_t> red;
     std::vector<std::array<uint8_t,3>> samples;
     std::unique_ptr<Output> output;
@@ -3030,7 +3537,7 @@ struct HdrHead {
             fb->primary.sourceRect = base::Rect(base::Size(16,16));
             fb->release = [this] { ++released; };
             return fb;
-        }, make);
+        }, make, [this] { return hasFreeBuffer; });
     }
 };
 }
@@ -3258,6 +3765,51 @@ TEST(DrmHdrTransaction, InheritedHdrIsNeverClaimedAsARestorableCrossDeviceRoute)
     EXPECT_EQ(std::count(a.destroyedBlobs.begin(), a.destroyedBlobs.end(), 77u), 0);
 }
 
+TEST(DrmHdrTransaction, RetainedHdrConfigurationDoesNotClaimPresentationWhileCrtcParked)
+{
+    auto renderer = render::EglRendererTestAccess::create(2);
+    if (!renderer || !render::EglRenderTarget::configHasTenBitColor(renderer->eglDisplay(),
+                                                                    renderer->eglConfig())
+        || !renderer->supportsManagedColor())
+        GTEST_SKIP() << "No managed ten-bit EGL renderer";
+    using display::CrtcState;
+    using display::PresentationRoute;
+    cutefish::testing::FakeDrmDevice device;
+    HdrHead head;
+    ASSERT_TRUE(head.init(device, *renderer, 1, true));
+    ASSERT_TRUE(Output::configure({{head.output.get(), head.output->mode(), true, false, true}}, false));
+    ASSERT_EQ(head.output->presentationState().route, PresentationRoute::HdrPq);
+    bool lockReady = false, revoked = false, sawUnconfirmed = false;
+    head.output->setBeginFrameCallback([](double) { return false; });
+    head.output->setFlipTimeout(std::chrono::milliseconds(50));
+    const auto lost = head.output->frameDiscarded.connect([&](uint64_t) {
+        if (revoked)
+            return;
+        revoked = true;
+        sawUnconfirmed = head.output->presentationState().route == PresentationRoute::Unknown;
+        // Mock an HDR→SDR lock transition that could not be completed.
+        head.hasFreeBuffer = false;
+        head.output->setSecureContentCheck([&](double) { return lockReady; });
+        head.output->setSecureScanout(true);
+    });
+    head.output->warmUp();
+    ASSERT_TRUE(test::runUntil([&] {
+        return head.output->presentationState().crtc == CrtcState::Disabled;
+    }, std::chrono::seconds(3)));
+    EXPECT_TRUE(sawUnconfirmed);
+    EXPECT_EQ(head.output->presentationState().route, PresentationRoute::None);
+    EXPECT_TRUE(head.output->presentationState().configuredHdrTransport.value_or(false));
+    EXPECT_TRUE(head.output->hdrActive()); // Internal retained renderer mode, not external presentation.
+    EXPECT_FALSE(head.output->lastPresentedFrameWasSecure());
+    lockReady = true;
+    head.output->warmUp();
+    ASSERT_TRUE(test::runUntil([&] {
+        return head.output->presentationState().route == PresentationRoute::HdrPq;
+    }, std::chrono::seconds(3)));
+    EXPECT_EQ(head.output->presentationState().crtc, CrtcState::Enabled);
+    EXPECT_TRUE(head.output->lastPresentedFrameWasSecure());
+}
+
 TEST(DrmHdrTransaction, NightLightUsesPqColorResolveAndRestoresLatestSdrPlanWithoutHdrModeset)
 {
     auto renderer = render::EglRendererTestAccess::create(2);
@@ -3271,6 +3823,9 @@ TEST(DrmHdrTransaction, NightLightUsesPqColorResolveAndRestoresLatestSdrPlanWith
     head.output->setOutputColorRequest(render::nightLightRequest(.2));
     ASSERT_TRUE(Output::configure({{head.output.get(), head.output->mode(), true, false, true}}, false));
     ASSERT_TRUE(head.output->hdrActive());
+    EXPECT_EQ(head.output->presentationState().crtc, display::CrtcState::Enabled);
+    EXPECT_EQ(head.output->presentationState().route, display::PresentationRoute::HdrPq);
+    EXPECT_TRUE(head.output->presentationState().configuredHdrTransport.value_or(false));
     bool found = false;
     EXPECT_EQ(propertyValue(device.commits.back().request, 21, 16, &found), 0u);
     EXPECT_TRUE(found);
@@ -3302,6 +3857,8 @@ TEST(DrmHdrTransaction, NightLightUsesPqColorResolveAndRestoresLatestSdrPlanWith
     head.format = DRM_FORMAT_XRGB8888;
     ASSERT_TRUE(Output::configure({{head.output.get(), head.output->mode(), true, false, false}}, false));
     ASSERT_FALSE(head.output->hdrActive());
+    EXPECT_EQ(head.output->presentationState().route, display::PresentationRoute::Sdr);
+    EXPECT_FALSE(head.output->presentationState().configuredHdrTransport.value_or(true));
     const auto ctm = propertyValue(device.commits.back().request,21,16);
     ASSERT_NE(ctm,0u); // Restore the latest SDR request, not the pre-HDR .2.
     const auto matrix = device.blobAs<drm_color_ctm>(uint32_t(ctm));

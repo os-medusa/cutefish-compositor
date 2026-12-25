@@ -48,6 +48,16 @@ DmaBufBuffer::DmaBufBuffer(render::DmaBufAttributes attributes,
 
 DmaBufBuffer::~DmaBufBuffer() = default;
 
+std::shared_ptr<render::Texture> DmaBufBuffer::rawYuv420Texture(render::DmaBufDevice &device)
+{
+    // Lazy, so all existing untagged video takes precisely the old route.
+    if (m_rawDevice!=&device) {
+        m_rawDevice=&device;
+        m_rawYuvTexture=device.importRawYuv420(m_attributes);
+    }
+    return m_rawYuvTexture;
+}
+
 int DmaBufBuffer::stride() const
 {
     return m_attributes.planes.empty() ? 0 : static_cast<int>(m_attributes.planes[0].stride);

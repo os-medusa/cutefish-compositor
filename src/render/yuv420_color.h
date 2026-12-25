@@ -17,6 +17,21 @@ enum class Range { Full, Limited };
 enum class Layout { Nv12, P010 };
 enum class Siting { Type0, Type1, Type2, Type3, Type4, Type5 };
 
+// Per-surface metadata; storage layout belongs to the buffer, not clients.
+struct Metadata {
+    Matrix matrix;
+    Range range;
+    Siting siting;
+    bool operator==(const Metadata &) const = default;
+};
+
+constexpr bool validMetadata(Metadata m)
+{
+    return (m.matrix==Matrix::Bt601 || m.matrix==Matrix::Bt709 || m.matrix==Matrix::Bt2020Ncl)
+            && (m.range==Range::Full || m.range==Range::Limited)
+            && m.siting>=Siting::Type0 && m.siting<=Siting::Type5;
+}
+
 struct Description {
     Matrix matrix;
     Range range;

@@ -147,3 +147,16 @@ with whether the panel and driver independently reported actual HDR/10 bpc.
   strength is used, and return to HDR. Repeat with two independently driven
   outputs and a lock/DPMS cycle. A failed atomic HDR operation must retain
   the previous usable image, not expose PQ bytes to the SDR CTM/LUT.
+
+## Presentation evidence during recovery
+
+Record both the configured transport and the confirmed CRTC/presentation
+state from `cutefish-displayctl hdr --json`. A missing page flip without a
+signaled CRTC fence can leave `crtcState=enabled` and
+`presentationRoute=unknown`. A confirmed park before a fresh lock frame may
+leave `configuredHdrTransport=true` alongside
+`crtcState=disabled,presentationRoute=none`. A refused re-enable must not
+change those latter confirmed-dark states. Verify that a new confirmed
+modeset/flip restores the appropriate route, and that unsupported or stale
+native topology yields unknown rather than invented SDR. These are kernel
+transaction/route diagnostics, not instrumented physical measurements.

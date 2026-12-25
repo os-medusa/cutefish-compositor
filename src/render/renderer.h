@@ -21,6 +21,7 @@
 #include "render/glass.h"
 #include "render/output_render_context.h"
 #include "render/alpha_mode.h"
+#include "render/yuv420_color.h"
 #include "render/presentation.h"
 #include "render/rounded_shape.h"
 #include "render/sync_fence.h"
@@ -126,10 +127,16 @@ public:
     void setSourceColorDescription(ColorDescription color) { m_sourceColorDescription = color; }
     AlphaMode sourceAlphaMode() const { return m_sourceAlphaMode; }
     void setSourceAlphaMode(AlphaMode mode) { m_sourceAlphaMode = mode; }
+    std::optional<yuv420::Metadata> sourceYuvRepresentation() const { return m_sourceYuv; }
+    void setSourceYuvRepresentation(std::optional<yuv420::Metadata> source)
+    {
+        m_sourceYuv = source;
+    }
     bool sourceRequiresManagedColor() const
     {
         return m_sourceColorDescription != ColorDescription{}
-                || m_sourceAlphaMode != AlphaMode::PremultipliedElectrical;
+                || m_sourceAlphaMode != AlphaMode::PremultipliedElectrical
+                || m_sourceYuv.has_value();
     }
 
     base::PointF pixelAligned(const base::PointF &logical) const
@@ -473,6 +480,7 @@ private:
     OutputRenderContext m_outputContext;
     ColorDescription m_sourceColorDescription;
     AlphaMode m_sourceAlphaMode = AlphaMode::PremultipliedElectrical;
+    std::optional<yuv420::Metadata> m_sourceYuv;
 
     struct CachedTextures {
         std::string key;

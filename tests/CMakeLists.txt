@@ -331,6 +331,8 @@ target_include_directories(yuv420_color_test PRIVATE ${PROJECT_SOURCE_DIR}/src)
 target_compile_definitions(yuv420_color_test PRIVATE
     CUTEFISH_YUV_SHADER="${PROJECT_SOURCE_DIR}/src/render/shaders/yuv420_decode.glsl")
 set_tests_properties(yuv420_color_test PROPERTIES TIMEOUT 90)
+cutefish_add_test(yuv420_import_test cutefish-render cutefish-compositor-core)
+set_tests_properties(yuv420_import_test PROPERTIES TIMEOUT 180)
 set_tests_properties(hdr_color_pipeline_test PROPERTIES ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;EGL_PLATFORM=surfaceless")
 cutefish_add_test(software_luminance_test cutefish-render)
 set_tests_properties(software_luminance_test PROPERTIES ENVIRONMENT "LIBGL_ALWAYS_SOFTWARE=1;EGL_PLATFORM=surfaceless")

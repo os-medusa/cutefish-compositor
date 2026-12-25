@@ -13,15 +13,14 @@ namespace cutefish::backend {
 
 bool DrmOutput::sdrIccSelectable() const
 {
-    return iccRouteUsable() && !m_iccRestoring && m_liveIcc.expired();
+    return iccRouteUsable() && !m_iccRestoring && m_liveIcc.expired()
+            && !m_luminanceRestoring && m_liveLuminance.expired();
 }
 
 bool DrmOutput::iccRouteUsable() const
 {
-    return m_iccCapable && m_target && m_enabled && !m_blanked && !hdrActive()
-            && !m_retiring && !m_secureScanout && !m_scanoutUncertain && !m_needsRecoveryModeset
-            && !m_scanoutFrame.planes.empty()
-            && m_sessionActive && m_sessionActive();
+    return m_iccCapable && m_target && !m_secureScanout && !m_needsRecoveryModeset
+            && presentationState().route == display::PresentationRoute::Sdr;
 }
 
 bool DrmOutput::sdrIccPreviewPresented() const
@@ -36,17 +35,29 @@ void DrmOutput::rejectIccAck()
         core::mainLoop()->post([callback = std::move(callback)] { callback(false); });
 }
 
+void DrmOutput::revokeIccCandidate()
+{
+    rejectIccAck();
+    auto tx = m_liveIcc.lock();
+    if (!tx && !m_iccRollbackIntent)
+        return;
+    // Invalidate the local intent before any callback can resume the CRTC.
+    // Restoring the request is synchronous; proving a replacement frame and
+    // notifying the owner still happen through the deferred controller.
+    m_iccRevoked = true;
+    if (auto rollback = std::exchange(m_iccRollbackIntent, {}))
+        rollback();
+    if (tx && tx->invalidated)
+        core::mainLoop()->post(std::exchange(tx->invalidated, {}));
+}
+
 void DrmOutput::updateIccTransaction()
 {
-    // KMS callbacks also run from inside atomic multi-output publication. Never
-    // call back into the controller/DBus or start a rollback inside that stack.
-    if (!iccRouteUsable()) {
-        rejectIccAck();
-        if (auto tx = m_liveIcc.lock()) {
-            m_iccRevoked = true;
-            if (tx->invalidated)
-                core::mainLoop()->post(std::exchange(tx->invalidated, {}));
-        }
+    // KMS callbacks also run from inside atomic multi-output publication.
+    // Restore local intent without invoking the controller or submitting a
+    // modeset in that stack. A later owner callback waits for the actual frame.
+    if (!iccRouteUsable() || (m_iccRollbackIntent && m_liveIcc.expired())) {
+        revokeIccCandidate();
         return;
     }
     if (m_scanoutFrame.iccEpoch == m_iccEpoch && m_scanoutFrame.profiled == bool(m_iccPass))
@@ -92,6 +103,7 @@ std::shared_ptr<display::IccPreview> DrmOutput::prepareIccPreview(int fd, bool c
         // Revoking an unfinished worker never changes a displayed frame.
         if (restore && !*applied) {
             self->m_iccPreparing = self->m_iccRevoked = false;
+            self->m_iccRollbackIntent = {};
             self->m_liveIcc.reset();
             self->notifyIccChange();
             done(true);
@@ -106,10 +118,33 @@ std::shared_ptr<display::IccPreview> DrmOutput::prepareIccPreview(int fd, bool c
             self->m_scanout->setHardwareCursor(false);
             self->iccCursorCompositionChanged();
         }
+        // A synchronous cursor-composition observer may have invalidated
+        // the route while the cursor was retired.
+        if (!self || (!restore && (!self->iccRouteUsable() || self->m_iccRevoked))) {
+            done(false);
+            return;
+        }
         self->m_iccPreparing = self->m_iccRevoked = false;
         self->m_iccRestoring = restore;
         self->m_liveIcc = restore ? std::weak_ptr<display::IccPreview>() : choice;
         self->rejectIccAck();
+        if (restore) {
+            self->m_iccRollbackIntent = {};
+        } else {
+            self->m_iccRollbackIntent = [self, previous] {
+                if (!self)
+                    return;
+                self->m_iccPass = previous.pass;
+                self->m_iccConfigured = previous.configured;
+                self->m_iccDiagnostic = previous.error;
+                ++self->m_iccEpoch; // stale pending/retained FBs can never reassert this preview
+                self->m_untintedRepaints = 4;
+                self->m_retryFullRepaint = true;
+                if (self->m_enabled && !self->m_blanked && !self->m_retiring
+                    && self->m_sessionActive && self->m_sessionActive())
+                    self->warmUp();
+            };
+        }
         self->m_iccPass = selected.pass;
         self->m_iccConfigured = selected.configured;
         self->m_iccDiagnostic = selected.error;
@@ -192,6 +227,7 @@ std::shared_ptr<display::IccPreview> DrmOutput::prepareIccPreview(int fd, bool c
         if (!render::saveIccSelection(self->m_iccPath, *bytes, clear, error))
             return false;
         self->m_iccSavedConfigured = !clear;
+        self->m_iccRollbackIntent = {};
         self->m_liveIcc.reset();
         self->notifyIccChange();
         return true;

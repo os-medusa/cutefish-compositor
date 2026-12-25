@@ -135,14 +135,18 @@ void SurfaceNode::paint(render::Renderer &renderer, const base::Rect &absoluteGe
             render::Renderer &renderer;
             render::ColorDescription previous;
             render::AlphaMode previousAlpha;
+            std::optional<render::yuv420::Metadata> previousYuv;
             ~RestoreSourceColor()
             {
                 renderer.setSourceColorDescription(previous);
                 renderer.setSourceAlphaMode(previousAlpha);
+                renderer.setSourceYuvRepresentation(previousYuv);
             }
-        } restore {renderer, renderer.sourceColorDescription(), renderer.sourceAlphaMode()};
+        } restore {renderer, renderer.sourceColorDescription(), renderer.sourceAlphaMode(),
+                   renderer.sourceYuvRepresentation()};
         renderer.setSourceColorDescription(m_colorDescription);
         renderer.setSourceAlphaMode(m_alphaMode);
+        renderer.setSourceYuvRepresentation(m_yuvRepresentation);
         if (m_contentShape) {
             const auto region = *m_contentShape & base::Region(base::Rect(base::Point(), absoluteGeometry.size()));
             for (const auto &rect : region) {

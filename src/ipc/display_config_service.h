@@ -20,6 +20,7 @@
 #include "display/display_configuration_controller.h"
 #include "display/hdr_state.h"
 #include "display/sdr_icc_state.h"
+#include "display/software_luminance_state.h"
 #include "ipc/display_dbus_types.h"
 
 namespace cutefish::display::ipc {
@@ -54,6 +55,14 @@ public:
 
     using StageIcc = std::function<std::shared_ptr<IccPreview>(const DisplayId &, int, bool, std::string &)>;
     void setSdrIccStager(StageIcc stage) { m_stageIcc = std::move(stage); }
+    using ReadLuminance = std::function<std::optional<SoftwareLuminanceSnapshot>(const DisplayId &)>;
+    using StageLuminance = std::function<std::shared_ptr<OutputColorPreview>(
+            const DisplayId &, render::LuminanceGain, std::string &)>;
+    void setSoftwareLuminanceHandlers(ReadLuminance read, StageLuminance stage)
+    {
+        m_readLuminance = std::move(read);
+        m_stageLuminance = std::move(stage);
+    }
     using ReadHdr = std::function<HdrOutputState(const DisplayId &)>;
     using WriteHdr = std::function<HdrRequestResult(const DisplayId &, bool)>;
 
@@ -80,6 +89,8 @@ private:
     NightLightHandler m_nightLight;
     ReadSdrIcc m_readIcc;
     StageIcc m_stageIcc;
+    ReadLuminance m_readLuminance;
+    StageLuminance m_stageLuminance;
     ReadHdr m_readHdr;
     WriteHdr m_writeHdr;
     std::string m_serviceName;

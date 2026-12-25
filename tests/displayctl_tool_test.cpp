@@ -177,6 +177,10 @@ TEST_F(DisplayctlToolTest, FilteredColorJsonDoesNotReportLinkDepth)
     const auto output = (*doc)["outputs"].toArray().front();
     EXPECT_EQ(output["id"].toString(), "internal");
     EXPECT_TRUE(output["linkBitsPerChannel"].isNull());
+    EXPECT_TRUE(output["configuredHdrTransport"].isNull());
+    EXPECT_EQ(output["crtcState"].toString(), "unknown");
+    EXPECT_EQ(output["presentationRoute"].toString(), "unknown");
+    EXPECT_EQ(output["outputEncoding"].toString(), "Unknown");
 }
 
 TEST_F(DisplayctlToolTest, ColorPreviewCanBeDeclinedOrConfirmedOnTheSameConnection)

@@ -278,6 +278,13 @@ void EglRenderer::drawCrossFade(Texture *from, const base::RectF &fromTarget, Te
 {
     auto *fromGl = dynamic_cast<GlTexture *>(from);
     auto *toGl = dynamic_cast<GlTexture *>(to);
+    if ((fromGl && fromGl->rawYuvLayout) || (toGl && toGl->rawYuvLayout)) {
+        // Different surfaces may share storage yet use distinct YUV metadata.
+        // Only crossfade their already-managed optical snapshots, never their
+        // raw views using one shared source description.
+        m_frameFailed=true;
+        return;
+    }
     if (!m_current || !m_crossFadeProgram || !fromGl || !toGl || fromTarget.isEmpty()
         || toTarget.isEmpty() || fromGl->target() != GL_TEXTURE_2D
         || toGl->target() != GL_TEXTURE_2D) {
@@ -612,24 +619,42 @@ void EglRenderer::drawTextureTriangles(GlTexture *glTexture, const float *vertic
     const bool external = glTexture->target() == GL_TEXTURE_EXTERNAL_OES;
     if (external && !m_externalProgram)
         return;
-    if (!glTexture->namedColorRgb && sourceRequiresManagedColor()) {
+    const bool rawYuv=glTexture->rawYuvLayout.has_value();
+    const auto representation=sourceYuvRepresentation();
+    const bool managed = colorManaged();
+    const auto size=glTexture->size();
+    const bool completeRaw=rawYuv && glTexture->rawYuvChroma
+            && glTexture->target()==GL_TEXTURE_2D
+            && glTexture->rawYuvChroma->target()==GL_TEXTURE_2D
+            && glTexture->rawYuvChroma->size()==base::Size(size.width()/2+size.width()%2,
+                                                          size.height()/2+size.height()%2)
+            && (*glTexture->rawYuvLayout==yuv420::Layout::Nv12
+                || *glTexture->rawYuvLayout==yuv420::Layout::P010);
+    if ((rawYuv && (!representation || !yuv420::validMetadata(*representation)
+                    || !completeRaw || !managed || !ensureYuvProgram()))
+        || (representation && !rawYuv && !glTexture->workingColor)) {
+        // A raw plane is never a red-channel RGB image, and an explicitly
+        // represented buffer is never a driver-selected external conversion.
+        m_frameFailed=true;
+        return;
+    }
+    if (!rawYuv && !glTexture->namedColorRgb && sourceRequiresManagedColor()) {
         if (!std::exchange(glTexture->warnedUnsupportedColor, true))
             CF_WARNING(cfRender) << "A tagged DMA-BUF needs explicit color representation; skipping this layer";
         return;
     }
 
-    const bool managed = colorManaged();
     if (!managed && sourceRequiresManagedColor()) {
         m_frameFailed = true;
         return;
     }
     const bool convert = managed || glTexture->workingColor.has_value();
-    const GlProgram &program = convert
+    const GlProgram &program = rawYuv ? m_managedYuvProgram : (convert
             ? (external ? m_managedExternalProgram : m_managedTextureProgram)
-            : (external ? m_externalProgram : m_textureProgram);
-    TextureUniforms &uniforms = convert
+            : (external ? m_externalProgram : m_textureProgram));
+    TextureUniforms &uniforms = rawYuv ? m_yuvUniforms.layer : (convert
             ? (external ? m_managedExternalUniforms : m_managedTextureUniforms)
-            : (external ? m_externalUniforms : m_textureUniforms);
+            : (external ? m_externalUniforms : m_textureUniforms));
     if (!program)
         return;
     glUseProgram(program);
@@ -641,6 +666,22 @@ void EglRenderer::drawTextureTriangles(GlTexture *glTexture, const float *vertic
         glUniform1f(uniforms.destinationPeak, outputContext().colorMode == OutputColorMode::Sdr
                      ? 1.0f : outputContext().peakLuminance/100.0f);
         glUniform1f(uniforms.encodeSdr, managed ? 0.0f : 1.0f);
+    }
+    if (rawYuv) {
+        const auto layout=*glTexture->rawYuvLayout;
+        const auto &uv=*glTexture->rawYuvChroma;
+        const auto [kr,kb]=yuv420::weights(representation->matrix);
+        const auto [dx,dy]=yuv420::offset(representation->siting);
+        const bool p010=layout==yuv420::Layout::P010;
+        glUniform1i(m_yuvUniforms.chroma,1);
+        glUniform2f(m_yuvUniforms.chromaSize,uv.size().width(),uv.size().height());
+        glUniform2f(m_yuvUniforms.krKb,kr,kb);
+        glUniform2f(m_yuvUniforms.siting,dx,dy);
+        glUniform4f(m_yuvUniforms.words,p010?65535.f:255.f,p010?64.f:1.f,
+                    p010?1023.f:255.f,p010?4.f:1.f);
+        glUniform1f(m_yuvUniforms.limited,representation->range==yuv420::Range::Limited?1.f:0.f);
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D,uv.name());
     }
     applyRoundedClip(program);
     glActiveTexture(GL_TEXTURE0);
@@ -695,6 +736,11 @@ void EglRenderer::drawTextureTriangles(GlTexture *glTexture, const float *vertic
     glDisableVertexAttribArray(positionAttr);
     glDisableVertexAttribArray(coordAttr);
     glBindTexture(glTexture->target(), 0);
+    if (rawYuv) {
+        glActiveTexture(GL_TEXTURE1);
+        glBindTexture(GL_TEXTURE_2D,0);
+        glActiveTexture(GL_TEXTURE0);
+    }
 }
 
 bool EglRenderer::keepsBackdrop(uint64_t scope, uint64_t owner) const

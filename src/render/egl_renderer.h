@@ -165,6 +165,7 @@ public:
     dev_t dmaBufScanoutDevice() const override { return m_importer.scanoutDevice(); }
 
     std::shared_ptr<Texture> importDmaBuf(const DmaBufAttributes &attributes) override;
+    std::shared_ptr<Texture> importRawYuv420(const DmaBufAttributes &attributes) override;
 
     base::Size viewportSize() const override { return m_pass.viewport(); }
 
@@ -186,6 +187,7 @@ private:
                       const char *externalOverride = nullptr,
                       const char *backdropOverride = nullptr);
     bool initializeManagedColor();
+    bool ensureYuvProgram();
     bool ensureWorkingFramebuffer(const base::Size &size);
     void releaseWorkingFramebuffer();
     void trimWorkingBuffers();
@@ -299,10 +301,16 @@ private:
     GlProgram m_crossFadeProgram;
     GlProgram m_externalProgram;
     GlProgram m_managedTextureProgram;
+    GlProgram m_managedYuvProgram;
+    bool m_yuvProgramAttempted = false;
     GlProgram m_managedCrossFadeProgram;
     GlProgram m_managedExternalProgram;
     GlProgram m_colorResolveProgram;
     TextureUniforms m_managedTextureUniforms;
+    struct YuvUniforms {
+        TextureUniforms layer;
+        GLint chroma=-1, chromaSize=-1, krKb=-1, siting=-1, words=-1, limited=-1;
+    } m_yuvUniforms;
     TextureUniforms m_managedExternalUniforms;
     CrossFadeUniforms m_managedCrossFadeUniforms;
     std::optional<bool> m_managedSupported;

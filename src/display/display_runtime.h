@@ -8,6 +8,7 @@
 #include "display/display_identity.h"
 #include "display/hdr_state.h"
 #include "display/sdr_icc_state.h"
+#include "display/software_luminance_state.h"
 #include "display/icc_preview.h"
 #include "base/timer.h"
 #include "core/main_loop.h"
@@ -92,6 +93,9 @@ public:
     std::optional<SdrIccOutputSnapshot> getSdrIccState(const DisplayId &id) const;
     std::shared_ptr<IccPreview> prepareIccPreview(const DisplayId &id, int fd, bool clear,
                                                   std::string &error);
+    std::optional<SoftwareLuminanceSnapshot> getSoftwareLuminanceState(const DisplayId &id) const;
+    std::shared_ptr<OutputColorPreview> prepareLuminancePreview(const DisplayId &id,
+            render::LuminanceGain gain, std::string &error);
     HdrOutputState getHdrState(const DisplayId &id) const;
     HdrRequestResult setHdrEnabled(const DisplayId &id, bool enabled);
 
@@ -104,6 +108,7 @@ public:
     std::function<void()> lockRequested;
     // An effective transport or eligibility change without a layout revision.
     std::function<void()> outputColorChanged;
+    bool presentationTopologyCurrent() const;
     // A rotation's transition waits for it as for the desktop window.
     std::function<bool()> backgroundReady;
     std::function<bool(const std::string &)> capturePending;
@@ -164,6 +169,7 @@ private:
     backend::DrmOutput *nativeOutput(const DisplayId &id) const;
     std::vector<DisplayId> activeHdrOutputs() const;
     void rememberHdrReversions(const std::vector<DisplayId> &outputs, const char *reason);
+    bool softwareLuminanceRouteEligible(const DisplayId &id) const;
     bool independentColorRoutes(const std::vector<DisplayId> &destinations) const;
     std::string hdrEnableBlocker(const DisplayId &id, const backend::DrmOutput *output) const;
     HdrRequestResult changeHdr(const DisplayId &id, backend::DrmOutput &output, bool enabled);
@@ -203,6 +209,9 @@ private:
 
     DisplayManager &displayManager;
     backend::DrmBackend *backend;
+    // Hardware invalidation precedes publication of new display IDs. Until
+    // a successful reprobe, previous native indices/route proof are stale.
+    uint64_t nativePresentationEpoch = 0;
     std::vector<compositor::Output *> outputModels;
     std::vector<wl_global *> &outputGlobals;
     wl_global *&outputGlobal;

@@ -26,6 +26,7 @@
 #include "compositor/menu_model.h"
 #include "render/color_description.h"
 #include "render/alpha_mode.h"
+#include "render/yuv420_color.h"
 #include "render/glass.h"
 #include "render/presentation.h"
 #include "ui/path.h"
@@ -282,6 +283,14 @@ public:
     void setColorDescription(render::ColorDescription description);
 
     void setAlphaMode(render::AlphaMode mode) { m_pending.basicState.alphaMode = mode; }
+    // Internal raw-plane path, not advertised to Wayland clients yet.
+    bool setYuvRepresentation(std::optional<render::yuv420::Metadata> metadata)
+    {
+        if (metadata && !render::yuv420::validMetadata(*metadata))
+            return false;
+        m_pending.basicState.yuvRepresentation = metadata;
+        return true;
+    }
     // Only on a qualified RGB-only color representation server. Any chroma
     // location is incompatible with a non-empty RGB buffer.
     void setChromaLocation(bool set) { m_pending.basicState.chromaLocation = set; }
@@ -362,10 +371,15 @@ public:
     render::ColorDescription colorDescription() const { return m_state.basicState.colorDescription; }
 
     render::AlphaMode alphaMode() const { return m_state.basicState.alphaMode; }
+    std::optional<render::yuv420::Metadata> yuvRepresentation() const
+    {
+        return m_state.basicState.yuvRepresentation;
+    }
     bool requiresManagedColor() const
     {
         return colorDescription() != render::ColorDescription{}
-                || alphaMode() != render::AlphaMode::PremultipliedElectrical;
+                || alphaMode() != render::AlphaMode::PremultipliedElectrical
+                || yuvRepresentation().has_value();
     }
 
     double clientScale() const { return m_state.basicState.clientScale; }
@@ -497,6 +511,7 @@ private:
         Transform bufferTransform = Transform::Normal;
         render::ColorDescription colorDescription;
         render::AlphaMode alphaMode = render::AlphaMode::PremultipliedElectrical;
+        std::optional<render::yuv420::Metadata> yuvRepresentation;
         bool chromaLocation = false;
         base::Point offset;
     };

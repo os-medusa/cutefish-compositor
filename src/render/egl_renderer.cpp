@@ -98,6 +98,7 @@ EglRenderer::~EglRenderer()
     m_crossFadeProgram.reset();
     m_externalProgram.reset();
     m_managedTextureProgram.reset();
+    m_managedYuvProgram.reset();
     m_managedExternalProgram.reset();
     m_managedCrossFadeProgram.reset();
     m_colorResolveProgram.reset();
@@ -301,6 +302,40 @@ bool EglRenderer::initializeManagedColor()
     return true;
 }
 
+bool EglRenderer::ensureYuvProgram()
+{
+    if (m_yuvProgramAttempted)
+        return bool(m_managedYuvProgram);
+    m_yuvProgramAttempted = true;
+    if (!initializeManagedColor())
+        return false;
+    GLint exponentRange[2]{},precision=0;
+    glGetShaderPrecisionFormat(GL_FRAGMENT_SHADER,GL_HIGH_FLOAT,exponentRange,&precision);
+    // Normalized 16-bit words must round-trip exactly before unpacking
+    // P010. Don't qualify a shader implementation with weaker precision.
+    if (precision<23)
+        return false;
+    auto program=GlProgram::create(shaders::texture_vertex_shader,
+                        managedFragment(shaders::yuv420_normalized_fragment_shader).c_str());
+    if (!program)
+        return false;
+    m_managedYuvProgram=std::move(program);
+    auto &u=m_yuvUniforms;
+    resolveTextureUniforms(u.layer,m_managedYuvProgram);
+    u.layer.description=m_managedYuvProgram.uniform("uColorDescription");
+    u.layer.size=m_managedYuvProgram.uniform("uTextureSize");
+    u.layer.white=m_managedYuvProgram.uniform("uReferenceWhite");
+    u.layer.destinationPeak=m_managedYuvProgram.uniform("uDestinationPeak");
+    u.layer.encodeSdr=m_managedYuvProgram.uniform("uEncodeSdr");
+    u.chroma=m_managedYuvProgram.uniform("uChroma");
+    u.chromaSize=m_managedYuvProgram.uniform("uChromaSize");
+    u.krKb=m_managedYuvProgram.uniform("uKrKb");
+    u.siting=m_managedYuvProgram.uniform("uChromaSiting");
+    u.words=m_managedYuvProgram.uniform("uRawWords");
+    u.limited=m_managedYuvProgram.uniform("uLimitedRange");
+    return true;
+}
+
 bool EglRenderer::ensureWorkingFramebuffer(const base::Size &size)
 {
     if (m_workingFramebuffer && size == m_workingSize)
@@ -497,6 +532,13 @@ std::shared_ptr<Texture> EglRenderer::importDmaBuf(const DmaBufAttributes &attri
     if (!makeContextCurrent() || !m_externalProgram)
         return nullptr;
     return m_importer.import(attributes);
+}
+
+std::shared_ptr<Texture> EglRenderer::importRawYuv420(const DmaBufAttributes &attributes)
+{
+    if (!makeContextCurrent() || !ensureYuvProgram())
+        return {};
+    return m_importer.importRawYuv420(attributes);
 }
 
 std::unique_ptr<Texture> EglRenderer::captureTransitionTexture(EglRenderTarget *output,

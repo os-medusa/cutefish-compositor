@@ -1299,13 +1299,14 @@ bool CompositorShell::initDrm()
             // Match the actual scanout planner; a tagged/PQ output and a
             // multi-head scene require composition, not a scanout tranche.
             const auto &applied = m_displayManager.applied();
-            if (!applied || applied->logicalDisplays.size() != 1 ||
-                applied->logicalDisplays.front().destinations.size() != 1)
+            if (!m_displayRuntime || !m_displayRuntime->presentationTopologyCurrent()
+                || !applied || applied->logicalDisplays.size() != 1
+                || applied->logicalDisplays.front().destinations.size() != 1)
                 return {};
             const auto &name = applied->logicalDisplays.front().waylandName;
             for (auto *output : m_backend->allOutputs())
-                if (output->publicName() == name && !output->hdrActive() && output->isEnabled()
-                    && !output->isBlanked() && !output->backend()->usesForeignRenderer())
+                if (output->publicName() == name && output->scanoutFeedbackEligible()
+                    && !output->backend()->usesForeignRenderer())
                     return output->primaryPlaneFormats();
             return {};
         });
@@ -1469,6 +1470,12 @@ bool CompositorShell::initDisplay()
                 });
         m_backendSubscriptions.push_back(m_backend->outputsInvalidated.connect([this] {
             m_topologyCoordinator->invalidate();
+            // Epoch changes invalidate the older presentation proof before
+            // the new hardware snapshot/IDs are published.
+            if (m_displayService)
+                m_displayService->notifyOutputColorChanged({});
+            if (m_dmabufGlobal)
+                m_dmabufGlobal->feedbackManager()->refreshScanoutTranches();
         }));
         m_backendSubscriptions.push_back(
                 m_topologyCoordinator->reconciled.connect([this](bool succeeded) {
@@ -1499,6 +1506,11 @@ bool CompositorShell::initDisplay()
     m_displayService->setSdrIccStager([this](const auto &id, int fd, bool clear, std::string &error) {
         return m_displayRuntime->prepareIccPreview(id, fd, clear, error);
     });
+    m_displayService->setSoftwareLuminanceHandlers(
+        [this](const auto &id) { return m_displayRuntime->getSoftwareLuminanceState(id); },
+        [this](const auto &id, auto gain, std::string &error) {
+            return m_displayRuntime->prepareLuminancePreview(id, gain, error);
+        });
     m_displayService->setHdrHandlers(
             [this](const auto &id) { return m_displayRuntime->getHdrState(id); },
             [this](const auto &id, bool enabled) {

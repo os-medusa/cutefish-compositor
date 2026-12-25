@@ -25,7 +25,9 @@
 #include "base/weak_ptr.h"
 #include "compositor/output.h"
 #include "core/main_loop.h"
+#include "display/hdr_state.h"
 #include "display/icc_preview.h"
+#include "display/software_luminance_state.h"
 #include "backend/drm/drm_plane.h"
 #include "backend/drm/drm_properties.h"
 #include "backend/drm/presentation_tracker.h"
@@ -178,7 +180,17 @@ public:
     bool sdrIccActive() const;
     std::string_view sdrIccStatus() const;
     base::Signal<> sdrIccChanged;
+    render::LuminanceGain requestedSoftwareLuminance() const { return m_luminanceRequested; }
+    void setSoftwareLuminanceAllowed(bool allowed);
+    display::SoftwareLuminanceSnapshot softwareLuminanceState() const;
+    std::shared_ptr<display::OutputColorPreview> prepareLuminancePreview(render::LuminanceGain, std::string &);
+    base::Signal<> softwareLuminanceChanged;
     bool hdrActive() const { return m_enabled && !m_blanked && m_hdrMetadataBlob; }
+    display::OutputPresentationState presentationState() const;
+    base::Signal<> presentationStateChanged;
+    // A hint, never proof that a particular buffer can be promoted.
+    bool scanoutFeedbackEligible() const;
+    base::Signal<> scanoutFeedbackEligibilityChanged;
     float requestedHdrNightLightStrength() const
     {
         return float(m_colorRequest.hdrNightLightStrength.value_or(0.));
@@ -310,6 +322,7 @@ public:
     base::Signal<> destroyed;
 
 private:
+    friend class DrmOutputTestAccess;
     struct SubmittedFrame {
         render::PresentationSubmission presentation;
         std::vector<PlaneContent> planes;
@@ -325,6 +338,12 @@ private:
         bool secure = false;
         bool profiled = false;
         uint64_t iccEpoch = 0;
+        // A separate monotonic epoch for the gain. Both epochs must match
+        // when reusing pixels; the native preview lease prevents concurrent changes.
+        uint64_t luminanceEpoch = 0;
+        render::LuminanceGain presentationLuminance;
+        bool luminanceScene = false;
+        bool luminancePresented = false;
     };
 
     // KMS holds one flip per CRTC, so this is committed the moment the pending
@@ -346,16 +365,18 @@ private:
     // primary FB might be returned by GETCRTC, or inherited by a new route.
     bool scanoutMayHaveBakedColor() const
     {
-        // A clear preview can unset the requested profile while the previous
-        // calibrated FB still scans out. Neither request state nor a neutral
-        // pending FB can cleanse those pixels for copying or handoff.
+        // The currently requested neutral state cannot cleanse any held
+        // framebuffer. Reject every possibly visible old ICC/tint/gain image.
         const auto nonNeutral = [this](const SubmittedFrame &frame) {
             return !frame.planes.empty() && (!frame.bakedGains.isIdentity() || frame.profiled
                     || (frame.iccEpoch && frame.iccEpoch != m_iccEpoch)
-                    || frame.hdrNightLightStrength != 0.f);
+                    || frame.hdrNightLightStrength != 0.f
+                    || !frame.presentationLuminance.isIdentity()
+                    || (frame.luminanceEpoch && frame.luminanceEpoch != m_luminanceEpoch));
         };
         return nonNeutral(m_scanoutFrame) || nonNeutral(m_pendingFrame)
-                || (m_uncertainPrior && nonNeutral(*m_uncertainPrior));
+                || (m_uncertainPrior && nonNeutral(*m_uncertainPrior))
+                || (m_queuedFrame && nonNeutral(m_queuedFrame->submitted));
     }
     // Returns their tokens for frameDiscarded once the caller's state is
     // consistent.
@@ -383,6 +404,7 @@ private:
     std::vector<uint32_t> hdrFormats() const;
     void destroyHdrBlob();
     void notifyIccChange();
+    void notifyPresentationState();
     void noteHdrFailure();
     bool createModeBlob();
     void destroyModeBlob();
@@ -435,16 +457,46 @@ private:
     std::string m_iccPath;
     uint64_t m_iccEpoch = 1;
     display::IccPreview::Done m_iccAck;
+    std::function<void()> m_iccRollbackIntent;
     bool m_iccCapable = false, m_iccSavedConfigured = false, m_iccRestoring = false;
     bool m_iccPreparing = false, m_iccRevoked = false;
     bool m_reportedIccSelectable = false, m_reportedIccConfigured = false;
     bool iccRouteUsable() const;
     void updateIccTransaction();
     void rejectIccAck();
+    void revokeIccCandidate();
     std::string m_iccDiagnostic;
     std::string m_reportedIccStatus = "Not configured";
     bool m_iccConfigured = false;
     bool m_reportedIccActive = false;
+    std::string m_luminancePath, m_luminanceReason;
+    render::LuminanceGain m_luminanceConfirmed, m_luminanceRequested, m_luminancePrevious;
+    uint64_t m_luminanceEpoch = 1;
+    std::weak_ptr<display::OutputColorPreview> m_liveLuminance;
+    display::OutputColorPreview::Done m_luminanceAck;
+    std::optional<display::SoftwareLuminanceSnapshot> m_reportedLuminance;
+    bool m_luminanceCapable = false, m_luminanceRestoring = false, m_luminanceAllowed = false;
+    bool m_luminanceRevoked = false, m_restoreSavedLuminance = false;
+    bool m_luminanceRestorePosted = false;
+    bool m_luminanceCursorBlocked = false;
+    void initializeSoftwareLuminance();
+    bool luminanceRouteUsable() const;
+    bool luminanceSelectable() const;
+    bool luminancePresented() const;
+    bool setLuminanceGain(render::LuminanceGain);
+    void updateLuminanceTransaction();
+    void rejectLuminanceAck();
+    void failLuminanceFrame();
+    void publishLuminanceState();
+    bool m_reportedScanoutFeedbackEligible = false;
+    void notifyScanoutFeedbackEligibility();
+    bool needsLuminanceComposition() const
+    {
+        return !m_luminanceRequested.isIdentity() || m_luminanceCursorBlocked
+                || m_luminanceRestoring || m_luminanceAck || !m_liveLuminance.expired()
+                || (m_restoreSavedLuminance && m_luminanceAllowed);
+    }
+
     std::unique_ptr<DrmCursor> m_cursor;
     // Cleared once the frame is committed, so a later fallback composites them
     // again.
@@ -478,6 +530,11 @@ private:
     // KMS accepted a nonblocking commit, but neither its event nor a
     // successfully signaled CRTC out-fence confirmed what is now visible.
     bool m_scanoutUncertain = false;
+    display::CrtcState m_crtcState = display::CrtcState::Unknown;
+    // A flip proves framebuffer latching, not connector encoding. A lost
+    // native route/failed compensation needs a new confirmed modeset.
+    bool m_transportConfirmed = false;
+    display::OutputPresentationState m_reportedPresentationState;
     bool m_needsRecoveryModeset = false;
     uint64_t m_directScanoutFrames = 0, m_overlayFrames = 0;
 

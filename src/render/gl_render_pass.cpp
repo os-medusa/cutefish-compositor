@@ -92,6 +92,7 @@ public:
         , m_context(renderer.outputContext())
         , m_sourceColor(renderer.sourceColorDescription())
         , m_sourceAlpha(renderer.sourceAlphaMode())
+        , m_sourceYuv(renderer.sourceYuvRepresentation())
         , m_scale(renderer.rasterScale())
         , m_submission(renderer.presentationSubmission)
         , m_capturing(renderer.capturing)
@@ -101,6 +102,7 @@ public:
         renderer.presentationSubmission = nullptr;
         renderer.setSourceColorDescription({});
         renderer.setSourceAlphaMode(AlphaMode::PremultipliedElectrical);
+        renderer.setSourceYuvRepresentation({});
     }
 
     ~RendererState()
@@ -109,6 +111,7 @@ public:
         m_renderer.setRasterScale(m_scale);
         m_renderer.setSourceColorDescription(m_sourceColor);
         m_renderer.setSourceAlphaMode(m_sourceAlpha);
+        m_renderer.setSourceYuvRepresentation(m_sourceYuv);
         m_renderer.presentationSubmission = m_submission;
         m_renderer.capturing = m_capturing;
         m_renderer.backdropScope = m_backdropScope;
@@ -123,6 +126,7 @@ private:
     OutputRenderContext m_context;
     ColorDescription m_sourceColor;
     AlphaMode m_sourceAlpha;
+    std::optional<yuv420::Metadata> m_sourceYuv;
     double m_scale;
     PresentationSubmission *m_submission;
     bool m_capturing;

@@ -474,3 +474,33 @@ TEST(DisplayIccPreview, CancelTimeoutTopologyAndPersistenceFailureRestorePreviou
         EXPECT_EQ(saved,scenario == 4 ? 1 : 0);
     }
 }
+
+TEST(DisplayOutputColorPreview, SoftwareLuminanceAndIccShareOneOwnerLease)
+{
+    Fixture f;
+    auto &ctl = *f.controller;
+    auto gain = std::make_shared<display::OutputColorPreview>();
+    display::OutputColorPreview::Done shown, undo;
+    gain->switchTo = [&](bool restore,auto done){(restore ? undo : shown) = std::move(done);};
+    unsigned saves = 0;
+    gain->persist = [&](std::string &){++saves;return true;};
+    std::map<std::string,display::ConfigurationResult> results;
+    auto sub = ctl.operationFinished.connect([&](const auto &op,const auto &r){results[op]=r;});
+    const auto base = request(f.snapshot).base;
+    const auto op = ctl.previewOutputColor(base,id("internal"),":1.7",
+            [&](std::string &){return gain;});
+    EXPECT_TRUE(ctl.previewToken().empty());
+    const auto blocked = ctl.previewIcc(base,id("external"),":1.8",[&](std::string &){return gain;});
+    EXPECT_EQ(results[blocked].error.code,display::DisplayErrorCode::Busy);
+    EXPECT_FALSE(results.contains(op));
+    shown(true);
+    ASSERT_TRUE(results[op].succeeded);
+    ASSERT_FALSE(ctl.previewToken().empty());
+    EXPECT_FALSE(results[ctl.confirm(ctl.previewToken(),":1.8")].succeeded);
+    ctl.ownerDisconnected(":1.7");
+    ASSERT_TRUE(undo);
+    undo(true);
+    EXPECT_EQ(saves,0u);
+    EXPECT_TRUE(ctl.canChangeOutputColorMode());
+    EXPECT_TRUE(ctl.previewToken().empty());
+}

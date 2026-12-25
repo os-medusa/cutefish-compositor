@@ -8,6 +8,8 @@
 #include "render/gl_program.h"
 #include "render/icc_profile.h"
 
+namespace cutefish::backend { class DrmOutputTestAccess; }
+
 namespace cutefish::render {
 
 // Optional final physical SDR scanout pass; never used for capture or as an
@@ -19,6 +21,7 @@ public:
     ~IccDisplayPass();
     bool draw(const base::Size &size, const ColorTransform &encodedGains);
 private:
+    friend class cutefish::backend::DrmOutputTestAccess;
     explicit IccDisplayPass(std::shared_ptr<EglContext> context) : m_context(std::move(context)) {}
     bool ensureCopy(const base::Size &size, GLenum format);
     std::shared_ptr<EglContext> m_context;

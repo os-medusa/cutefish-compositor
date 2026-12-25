@@ -50,6 +50,19 @@ public:
                        : nullptr;
     }
 
+    static bool frameFailed(const EglRenderer &renderer) { return renderer.m_frameFailed; }
+
+    static std::shared_ptr<GlTexture> adoptRawPlane(EglRenderer &renderer,EGLImageKHR image,
+                                                    const RawYuvPlane &plane)
+    {
+        return renderer.m_importer.adoptNormalizedPlane(image,plane);
+    }
+
+    static const DmaBufFormats &rawPlaneFormats(const EglRenderer &renderer)
+    {
+        return renderer.m_importer.texture2DFormats();
+    }
+
     static GLuint workingTexture(const EglRenderer &renderer)
     {
         return renderer.m_workingTexture;
