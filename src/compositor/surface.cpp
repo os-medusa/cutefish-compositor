@@ -733,8 +733,12 @@ void Surface::applyCachedState()
         for (const base::Rect &rect : m_cached.damage)
             m_uploadDamage += surfaceRectToBuffer(rect);
     }
-    m_state.damage += m_cached.damage;
-    m_state.bufferDamage += m_cached.bufferDamage;
+    // Keep cumulative upload damage, but publish only the damage belonging
+    // to this applied commit. A later empty commit must not invalidate pixels
+    // from an earlier commit again (even if no texture upload cleared them).
+    base::Region commitDamage = m_cached.damage;
+    for (const base::Rect &rect : m_cached.bufferDamage)
+        commitDamage += bufferRectToSurface(rect);
     m_cached.damage = {};
     m_cached.bufferDamage = {};
     m_state.frameCallbacks.insert(m_state.frameCallbacks.end(),
@@ -744,12 +748,11 @@ void Surface::applyCachedState()
     if (colorsChanged || ((mappingChanged || m_cached.fullDamage)
                           && (!oldSize.isEmpty() || m_state.basicState.crop
                               || m_state.basicState.viewport))) {
-        m_state.damage += base::Rect(base::Point(), oldSize);
-        m_state.damage += base::Rect(base::Point(), contentSize());
+        commitDamage += base::Rect(base::Point(), oldSize);
+        commitDamage += base::Rect(base::Point(), contentSize());
     }
     m_cached.fullDamage = false;
-    m_state.damage = damageRegion();
-    m_state.bufferDamage = {};
+    m_state.damage += commitDamage;
     if (m_node)
         m_node->setTextureMapping(textureMapping());
     for (const SubSurfaceEntry &entry : m_cachedSubSurfaces) {
@@ -781,8 +784,12 @@ void Surface::applyCachedState()
         m_node->setContentGlass(contentGlassItems(), contentGlass());
     }
     if (m_node)
-        m_node->notifyDamage(damageRegion());
-    if (m_compositor && m_node && m_node->isEffectivelyVisible())
+        m_node->notifyDamage(commitDamage);
+    // Node setters already queue scene work for actual geometry/metadata
+    // changes. Empty commits still notify role observers but need no output
+    // wakeup unless there is buffer, frame-callback or presentation work.
+    if (m_compositor && m_node && m_node->isEffectivelyVisible()
+        && (m_textureDirty || !commitDamage.isEmpty() || awaitsFrame()))
         m_compositor->scheduleRepaint();
     if (colorsChanged) {
         for (SurfaceObserver *observer : std::vector<SurfaceObserver *>(m_observers)) {
@@ -1377,6 +1384,13 @@ bool Surface::awaitsFrame() const
         return false;
     const auto presentation = m_node->presentationContent();
     return !m_state.frameCallbacks.empty() || (presentation && presentation->isPending());
+}
+
+bool Surface::requiresFrameRender() const
+{
+    const auto presentation = m_node ? m_node->presentationContent() : nullptr;
+    return m_textureDirty || (presentation && presentation->isPending())
+            || !m_inFlightFrameCallbacks.empty();
 }
 
 bool Surface::isShownOnAnyOutput() const

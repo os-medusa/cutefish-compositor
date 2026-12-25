@@ -283,6 +283,32 @@ bool Compositor::awaitsFrame(const base::Rect &viewport) const
     });
 }
 
+bool Compositor::completeCallbackOnlyFrame(const base::Rect &viewport, uint32_t timeMs,
+                                           uint64_t generation)
+{
+    if (!generation || (m_contentProducer && m_contentProducer->hasPendingContent(viewport)))
+        return false;
+
+    ViewportCoverage coverage(viewport);
+    for (const Surface *surface : m_surfaces) {
+        const auto *node = surface->node();
+        if (!node || !node->parent() || !surface->isMapped() || !node->isEffectivelyVisible()
+            || !node->absoluteGeometry().intersects(viewport))
+            continue;
+        if (coverage.covered(*node)
+            && !(m_extraVisibility && m_extraVisibility(*node, VisibilityUse::FrameCallbacks)))
+            continue;
+        if (surface->requiresFrameRender())
+            return false;
+    }
+
+    // Snapshot the same visible committed callbacks as for a genuine render.
+    // In particular, do not send wp_presentation feedback for this slot.
+    frameSubmittedForOutput(viewport, generation);
+    frameDrawn(timeMs, generation);
+    return true;
+}
+
 void Compositor::setUnlitViews(std::vector<std::string> ids)
 {
     if (m_unlitViews == ids)

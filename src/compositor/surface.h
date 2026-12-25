@@ -408,6 +408,9 @@ public:
     size_t inFlightFrameCallbackCount() const { return m_inFlightFrameCallbacks.size(); }
 
     bool awaitsFrame() const;
+    // A callback-only output slot must not bypass buffer imports, release
+    // ownership, pending presentation feedback or already submitted callbacks.
+    bool requiresFrameRender() const;
     bool isShownOnAnyOutput() const;
 
     // Returns whether that changed since the last call.
