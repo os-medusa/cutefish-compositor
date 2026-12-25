@@ -440,7 +440,7 @@ TEST_F(DrmOutputTest, SoftwareLuminancePreviewRequiresNewKernelFrameAndPersistsO
     auto head = secondOutput();
     ASSERT_TRUE(head);
     head->setRenderCallback([](render::Renderer &r, uint64_t) { r.clear({1,1,1,1}); });
-    head->setBeginFrameCallback([](double) { return false; });
+    head->setBeginFrameCallback([](double, bool) { return false; });
     head->setSoftwareLuminanceAllowed(true);
     unsigned planned = 0;
     head->setScanoutPlanner([&](const base::Size &,size_t){++planned;return scene::OverlayPlan{};});
@@ -584,7 +584,7 @@ TEST_F(DrmOutputTest, ReentrantPreviewDoesNotRelabelAnAlreadyDrawnFrame)
             if(tx) tx->switchTo(false,[&](bool ok){ack=ok;});
         }
     });
-    head->setBeginFrameCallback([](double){return false;});
+    head->setBeginFrameCallback([](double, bool){return false;});
     head->setSoftwareLuminanceAllowed(true);
     recordPixel=true;
     ASSERT_TRUE(head->enable());flip(0);
@@ -615,7 +615,7 @@ TEST_F(DrmOutputTest, ModesetAndReprobeNeverRetainPreviousDimmedFrameDuringClear
     auto head = secondOutput();
     ASSERT_TRUE(head);
     head->setRenderCallback([](render::Renderer &r,uint64_t){r.clear({1,1,1,1});});
-    head->setBeginFrameCallback([](double){return false;});
+    head->setBeginFrameCallback([](double, bool){return false;});
     head->setSoftwareLuminanceAllowed(true);
     ASSERT_TRUE(head->enable()); flip(0);
     std::string why;
@@ -660,7 +660,7 @@ TEST_F(DrmOutputTest, SavedSoftwareLuminanceSurvivesAnInterveningIccLease)
     auto head = secondOutput();
     ASSERT_TRUE(head);
     head->setRenderCallback([](render::Renderer &r,uint64_t){r.clear({1,1,1,1});});
-    head->setBeginFrameCallback([](double){return false;});
+    head->setBeginFrameCallback([](double, bool){return false;});
     head->setSoftwareLuminanceAllowed(true);
     ASSERT_TRUE(head->enable()); flip(0);
     EXPECT_EQ(head->softwareLuminanceState().requested.permille(),1000);
@@ -741,7 +741,7 @@ TEST_F(DrmOutputTest, ConfiguredSdrDisplayUsesProfileAfterCaptureAndBeforeSoftwa
     EXPECT_EQ(stateChanges, 1);
     flip(0);
     managed->setFlipTimeout(std::chrono::milliseconds(50));
-    managed->setBeginFrameCallback([](double) { return false; });
+    managed->setBeginFrameCallback([](double, bool) { return false; });
     managed->warmUp();
     ASSERT_TRUE(waitEvents(2));
     EXPECT_EQ(planned, 0);
@@ -769,7 +769,7 @@ TEST_F(DrmOutputTest, LiveIccSetClearRequireConfirmedFlipAndPersistExactFdSnapsh
                                              display::parseEdid(edid).key);
     auto head = secondOutput();
     ASSERT_TRUE(head);
-    head->setBeginFrameCallback([](double){ return false; });
+    head->setBeginFrameCallback([](double, bool){ return false; });
     head->setRenderCallback([](render::Renderer &, uint64_t){
         glDisable(GL_SCISSOR_TEST); glClearColor(.5,.5,.5,1); glClear(GL_COLOR_BUFFER_BIT);
     });
@@ -855,7 +855,7 @@ TEST_F(DrmOutputTest, FailedIccIsRevokedBeforeConfirmedDimFallbackNotifiesObserv
             "injected-mst-sibling", display::parseEdid(edid).key);
     auto head = secondOutput();
     ASSERT_TRUE(head);
-    head->setBeginFrameCallback([](double) { return false; });
+    head->setBeginFrameCallback([](double, bool) { return false; });
     head->setRenderCallback([](render::Renderer &renderer, uint64_t){ renderer.clear({1,1,1,1}); });
     head->setSoftwareLuminanceAllowed(true);
     ASSERT_TRUE(head->enable());
@@ -936,7 +936,7 @@ TEST_F(DrmOutputTest, InactiveSeatResumeCannotReassertARevokedIccPreview)
             "injected-mst-sibling", display::parseEdid(edid).key);
     auto head = secondOutput();
     ASSERT_TRUE(head);
-    head->setBeginFrameCallback([](double) { return false; });
+    head->setBeginFrameCallback([](double, bool) { return false; });
     head->setRenderCallback([](render::Renderer &renderer, uint64_t) {
         renderer.clear({.5f,.5f,.5f,1.f});
     });
@@ -1003,7 +1003,7 @@ TEST_F(DrmOutputTest, FailedGpuProfileRevokesAConfirmBeforePostedInvalidation)
             "injected-mst-sibling", display::parseEdid(edid).key);
     auto head = secondOutput();
     ASSERT_TRUE(head);
-    head->setBeginFrameCallback([](double) { return false; });
+    head->setBeginFrameCallback([](double, bool) { return false; });
     ASSERT_TRUE(head->enable());
     flip(0);
     base::file::TemporaryFile file(dir.path());
@@ -1142,7 +1142,7 @@ TEST_F(DrmOutputTest, RevokedIccCannotAcknowledgeAnAlreadyPostedFlip)
     initialConfig.edid=edid;
     auto head=secondOutput();
     ASSERT_TRUE(head);
-    head->setBeginFrameCallback([](double){return false;});
+    head->setBeginFrameCallback([](double, bool){return false;});
     ASSERT_TRUE(head->enable());
     flip(0);
     std::string why;
@@ -1175,7 +1175,7 @@ TEST_F(DrmOutputTest, RejectedKmsAndLockDoNotCommitLiveIccChoice)
     ASSERT_TRUE(render::persistIccProfile(path,data,why));
     auto head=secondOutput();
     ASSERT_TRUE(head);
-    head->setBeginFrameCallback([](double){return false;});
+    head->setBeginFrameCallback([](double, bool){return false;});
     ASSERT_TRUE(head->enable()); flip(0);
     auto tx = head->prepareIccPreview(-1,true,why);
     ASSERT_TRUE(tx) << why;
@@ -2061,7 +2061,7 @@ TEST_F(DrmOutputTest, UncertainFullBufferPoolParksBeforeShowingOnlyFreshSecurePi
     using display::CrtcState;
     using display::PresentationRoute;
     EXPECT_EQ(drm->presentationState().crtc, CrtcState::Unknown);
-    drm->setBeginFrameCallback([](double) { return false; });
+    drm->setBeginFrameCallback([](double, bool) { return false; });
     ASSERT_TRUE(drm->enable());
     flip(0);
     EXPECT_EQ(drm->presentationState().crtc, CrtcState::Enabled);
@@ -2227,9 +2227,11 @@ TEST_F(DrmOutputTest, MissingFlipNeverReleasesAStillPossiblyVisibleClientBuffer)
 TEST_F(DrmOutputTest, AFrameWithNothingToDrawBeginsButIsNeitherDrawnNorFlipped)
 {
     std::vector<double> begun;
+    std::vector<bool> forced;
     bool needed = false;
-    drm->setBeginFrameCallback([&](double frameTime) {
+    drm->setBeginFrameCallback([&](double frameTime, bool forceRender) {
         begun.push_back(frameTime);
+        forced.push_back(forceRender);
         return needed;
     });
     const auto settle = [] {
@@ -2246,6 +2248,7 @@ TEST_F(DrmOutputTest, AFrameWithNothingToDrawBeginsButIsNeitherDrawnNorFlipped)
     drm->scheduleFrame();
     settle();
     EXPECT_EQ(begun.size(), began + 1);
+    EXPECT_FALSE(forced.back());
     EXPECT_EQ(prepared, drawn);
     EXPECT_EQ(events.size(), 2u);
     needed = true;
@@ -2256,6 +2259,7 @@ TEST_F(DrmOutputTest, AFrameWithNothingToDrawBeginsButIsNeitherDrawnNorFlipped)
     needed = false;
     drm->setSecureScanout(true);
     ASSERT_TRUE(waitEvents(4));
+    EXPECT_TRUE(forced.back());
 }
 
 TEST_F(DrmOutputTest, OnlyDrawnFramesAfterACompositorChangeAreCounted)
@@ -2265,7 +2269,7 @@ TEST_F(DrmOutputTest, OnlyDrawnFramesAfterACompositorChangeAreCounted)
         ++counted;
     };
     bool needed = true;
-    drm->setBeginFrameCallback([&](double) {
+    drm->setBeginFrameCallback([&](double, bool) {
         return needed;
     });
     update();
@@ -2293,7 +2297,7 @@ TEST_F(DrmOutputTest, OnlyDrawnFramesAfterACompositorChangeAreCounted)
 
 TEST_F(DrmOutputTest, ATintFlipsWithNothingNewToDrawAndSurvivesAWake)
 {
-    drm->setBeginFrameCallback([](double) {
+    drm->setBeginFrameCallback([](double, bool) {
         return false;
     });
     const auto settle = [] {
@@ -2331,7 +2335,7 @@ TEST_F(DrmOutputTest, ATintFlipsWithNothingNewToDrawAndSurvivesAWake)
 
 TEST_F(DrmOutputTest, RejectedQueuedCommitRetriesWithoutNewDamage)
 {
-    drm->setBeginFrameCallback([&](double) {
+    drm->setBeginFrameCallback([&](double, bool) {
         return scene.hasDamage({output.name, base::Rect(drm->size()), drm->size(), 1, 0, 0});
     });
     ASSERT_TRUE(drm->enable());
@@ -2371,7 +2375,7 @@ TEST_F(DrmOutputTest, RejectedQueuedCommitRetriesWithoutNewDamage)
 
 TEST_F(DrmOutputTest, ARejectedCtmRepaintsAnIdleSceneOnceWithTheCompositor)
 {
-    drm->setBeginFrameCallback([](double) { return false; });
+    drm->setBeginFrameCallback([](double, bool) { return false; });
     drm->setRenderCallback([](render::Renderer &renderer, uint64_t) {
         renderer.clear({0.8f, 0.8f, 0.8f, 1});
     });
@@ -3780,7 +3784,7 @@ TEST(DrmHdrTransaction, RetainedHdrConfigurationDoesNotClaimPresentationWhileCrt
     ASSERT_TRUE(Output::configure({{head.output.get(), head.output->mode(), true, false, true}}, false));
     ASSERT_EQ(head.output->presentationState().route, PresentationRoute::HdrPq);
     bool lockReady = false, revoked = false, sawUnconfirmed = false;
-    head.output->setBeginFrameCallback([](double) { return false; });
+    head.output->setBeginFrameCallback([](double, bool) { return false; });
     head.output->setFlipTimeout(std::chrono::milliseconds(50));
     const auto lost = head.output->frameDiscarded.connect([&](uint64_t) {
         if (revoked)

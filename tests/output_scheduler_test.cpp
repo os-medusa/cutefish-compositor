@@ -933,17 +933,20 @@ TEST_F(ScheduledSceneTest, CoveredCallbackWaitsForRevealButNotForAnUncoveredOutp
     cover->setTexture(renderer.createTexture(left.size(), pixels.data(), 64, render::PixelFormat::Rgba8888));
     cover->setOpaque(true);
     ASSERT_TRUE(window->occludesViewport(left));
+    compositor.updateTextures(renderer);
 
+    using FrameWork = compositor::Compositor::FrameWork;
     int done = 0;
     s->requestFrameCallback([&](auto t) { if (t) ++done; });
     s->commit();
     EXPECT_FALSE(compositor.awaitsFrame(left));
     EXPECT_TRUE(compositor.awaitsFrame(right));
+    EXPECT_EQ(compositor.frameWorkForOutput(left), FrameWork::Idle);
+    EXPECT_EQ(compositor.frameWorkForOutput(right), FrameWork::CallbacksOnly);
     EXPECT_TRUE(s->isShownOnAnyOutput());
     compositor.setUnlitViews({"right"});
     EXPECT_FALSE(s->isShownOnAnyOutput());
-    compositor.frameSubmittedForOutput(left, 10);
-    compositor.frameDrawn(0, 10);
+    EXPECT_EQ(compositor.beginOutputFrame(left, false, 0, 10), FrameWork::Idle);
     EXPECT_EQ(done, 0);
     EXPECT_EQ(s->committedFrameCallbackCount(), 1u);
 
@@ -953,6 +956,7 @@ TEST_F(ScheduledSceneTest, CoveredCallbackWaitsForRevealButNotForAnUncoveredOutp
         return use == compositor::Compositor::VisibilityUse::FrameCallbacks;
     });
     EXPECT_TRUE(compositor.awaitsFrame(left));
+    EXPECT_EQ(compositor.frameWorkForOutput(left), FrameWork::CallbacksOnly);
     EXPECT_FALSE(s->isShownOnAnyOutput());
     compositor.setExtraVisibility({});
 
@@ -961,10 +965,8 @@ TEST_F(ScheduledSceneTest, CoveredCallbackWaitsForRevealButNotForAnUncoveredOutp
     cover->setAlpha(.5f);
     EXPECT_TRUE(compositor.awaitsFrame(left));
     EXPECT_TRUE(s->isShownOnAnyOutput());
-    compositor.frameSubmittedForOutput(left, 11);
-    compositor.frameDrawn(0, 11);
-    compositor.frameSubmittedForOutput(right, 12);
-    compositor.frameDrawn(0, 12);
+    EXPECT_EQ(compositor.beginOutputFrame(left, false, 0, 11), FrameWork::CallbacksOnly);
+    EXPECT_EQ(compositor.beginOutputFrame(right, false, 0, 12), FrameWork::Idle);
     EXPECT_EQ(done, 1);
 }
 

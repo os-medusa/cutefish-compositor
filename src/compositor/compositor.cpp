@@ -47,6 +47,17 @@ class ViewportCoverage
 public:
     explicit ViewportCoverage(const base::Rect &viewport) : m_viewport(viewport) {}
 
+    bool visible(const Surface &surface, Compositor::VisibilityUse use,
+                 const Compositor::ExtraVisibility &extra)
+    {
+        const auto *node = surface.node();
+        if (!node || !node->parent() || !surface.isMapped() || !node->isEffectivelyVisible()
+            || !node->absoluteGeometry().intersects(m_viewport))
+            return false;
+        return !covered(*node) || (extra && extra(*node, use));
+    }
+
+private:
     bool covered(const scene::Node &node)
     {
         for (const scene::Node *part = &node; part->parent(); part = part->parent()) {
@@ -71,7 +82,6 @@ public:
         return false;
     }
 
-private:
     base::Rect m_viewport;
     std::unordered_set<const scene::Node *> m_visited;
     std::unordered_set<const scene::Node *> m_hidden;
@@ -174,13 +184,8 @@ void Compositor::frameSubmittedForOutput(const base::Rect &viewport, uint64_t ge
 {
     ViewportCoverage coverage(viewport);
     for (Surface *surface : m_surfaces) {
-        const auto *node = surface->node();
-        if (!surface->committedFrameCallbackCount() || !node || !node->parent()
-            || !node->isEffectivelyVisible()
-            || !node->absoluteGeometry().intersects(viewport))
-            continue;
-        if (!coverage.covered(*node)
-            || (m_extraVisibility && m_extraVisibility(*node, VisibilityUse::FrameCallbacks)))
+        if (surface->committedFrameCallbackCount()
+            && coverage.visible(*surface, VisibilityUse::FrameCallbacks, m_extraVisibility))
             surface->frameSubmitted(generation);
     }
 }
@@ -269,44 +274,47 @@ std::vector<std::shared_ptr<Surface *>> Compositor::takeMovedSurfaces()
     return moved;
 }
 
-bool Compositor::awaitsFrame(const base::Rect &viewport) const
+Compositor::FrameWork Compositor::frameWorkForOutput(const base::Rect &viewport,
+                                                       bool renderRequired) const
 {
-    if (m_contentProducer && m_contentProducer->hasPendingContent(viewport))
-        return true;
+    if (renderRequired || (m_contentProducer && m_contentProducer->hasPendingContent(viewport)))
+        return FrameWork::Render;
+
     ViewportCoverage coverage(viewport);
-    return std::any_of(m_surfaces.begin(), m_surfaces.end(), [&](const Surface *surface) {
-        const auto *node = surface->node();
-        return node && node->parent() && surface->awaitsFrame()
-                && node->absoluteGeometry().intersects(viewport)
-                && (!coverage.covered(*node)
-                    || (m_extraVisibility && m_extraVisibility(*node, VisibilityUse::FrameCallbacks)));
-    });
+    bool awaiting = false;
+    bool needsRender = false;
+    for (const Surface *surface : m_surfaces) {
+        if (!coverage.visible(*surface, VisibilityUse::FrameCallbacks, m_extraVisibility))
+            continue;
+        awaiting |= surface->awaitsFrame();
+        needsRender |= surface->requiresFrameRender();
+        if (awaiting && needsRender)
+            return FrameWork::Render;
+    }
+    return awaiting ? FrameWork::CallbacksOnly : FrameWork::Idle;
 }
 
-bool Compositor::completeCallbackOnlyFrame(const base::Rect &viewport, uint32_t timeMs,
-                                           uint64_t generation)
+bool Compositor::awaitsFrame(const base::Rect &viewport) const
 {
-    if (!generation || (m_contentProducer && m_contentProducer->hasPendingContent(viewport)))
-        return false;
+    return frameWorkForOutput(viewport) != FrameWork::Idle;
+}
 
-    ViewportCoverage coverage(viewport);
-    for (const Surface *surface : m_surfaces) {
-        const auto *node = surface->node();
-        if (!node || !node->parent() || !surface->isMapped() || !node->isEffectivelyVisible()
-            || !node->absoluteGeometry().intersects(viewport))
-            continue;
-        if (coverage.covered(*node)
-            && !(m_extraVisibility && m_extraVisibility(*node, VisibilityUse::FrameCallbacks)))
-            continue;
-        if (surface->requiresFrameRender())
-            return false;
-    }
+Compositor::FrameWork Compositor::beginOutputFrame(const base::Rect &viewport,
+                                                  bool renderRequired, uint32_t timeMs,
+                                                  uint64_t generation)
+{
+    const auto work = frameWorkForOutput(viewport, renderRequired);
+    if (work != FrameWork::CallbacksOnly)
+        return work;
+    if (!generation)
+        return FrameWork::Render;
 
-    // Snapshot the same visible committed callbacks as for a genuine render.
-    // In particular, do not send wp_presentation feedback for this slot.
+    // A wl_surface.frame marks the next rendering opportunity, not a
+    // presentation. Use the same visible callbacks as a normal submission
+    // but do not report presentation feedback or advance KMS.
     frameSubmittedForOutput(viewport, generation);
     frameDrawn(timeMs, generation);
-    return true;
+    return FrameWork::CallbacksOnly;
 }
 
 void Compositor::setUnlitViews(std::vector<std::string> ids)
@@ -319,16 +327,11 @@ void Compositor::setUnlitViews(std::vector<std::string> ids)
 
 bool Compositor::isShownOnAnyOutput(const Surface &surface) const
 {
-    const auto *node = surface.node();
-    if (!surface.isMapped() || !node || !node->parent() || !node->isEffectivelyVisible())
-        return false;
-    const auto bounds = node->absoluteGeometry();
     for (const auto &output : m_outputViews) {
-        if (!bounds.intersects(output.bounds)
-            || std::find(m_unlitViews.begin(), m_unlitViews.end(), output.id) != m_unlitViews.end())
+        if (std::find(m_unlitViews.begin(), m_unlitViews.end(), output.id) != m_unlitViews.end())
             continue;
-        if (!ViewportCoverage(output.bounds).covered(*node)
-            || (m_extraVisibility && m_extraVisibility(*node, VisibilityUse::OnScreen)))
+        if (ViewportCoverage(output.bounds).visible(surface, VisibilityUse::OnScreen,
+                                                    m_extraVisibility))
             return true;
     }
     return false;
