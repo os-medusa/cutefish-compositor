@@ -25,6 +25,7 @@
 #include "base/weak_ptr.h"
 #include "compositor/output.h"
 #include "core/main_loop.h"
+#include "display/icc_preview.h"
 #include "backend/drm/drm_plane.h"
 #include "backend/drm/drm_properties.h"
 #include "backend/drm/presentation_tracker.h"
@@ -168,11 +169,20 @@ public:
     gbm_surface *createSurface(const base::Size &size, uint32_t format = 0) const;
 
     bool supportsHdr() const;
-    bool sdrIccConfigured() const { return m_iccConfigured; }
+    bool sdrIccConfigured() const { return m_iccSavedConfigured; }
+    bool sdrIccSelectable() const;
+    bool sdrIccPreviewing() const { return m_iccRestoring || !m_liveIcc.expired(); }
+    bool sdrIccPreviewPresented() const;
+    std::shared_ptr<display::IccPreview> prepareIccPreview(int fd, bool clear, std::string &why);
+    base::Signal<> iccCursorCompositionChanged;
     bool sdrIccActive() const;
     std::string_view sdrIccStatus() const;
     base::Signal<> sdrIccChanged;
     bool hdrActive() const { return m_enabled && !m_blanked && m_hdrMetadataBlob; }
+    float requestedHdrNightLightStrength() const
+    {
+        return float(m_colorRequest.hdrNightLightStrength.value_or(0.));
+    }
     // Carry our saved SDR cap across reprobe while the HDR link is still lit.
     std::optional<uint64_t> hdrOriginalMaxBpc() const
     {
@@ -311,8 +321,10 @@ private:
         render::GpuTimer::Mark drawnMark;
         render::SyncFence drawnFence;
         render::ColorTransform bakedGains;
+        float hdrNightLightStrength = 0.f;
         bool secure = false;
         bool profiled = false;
+        uint64_t iccEpoch = 0;
     };
 
     // KMS holds one flip per CRTC, so this is committed the moment the pending
@@ -334,8 +346,16 @@ private:
     // primary FB might be returned by GETCRTC, or inherited by a new route.
     bool scanoutMayHaveBakedColor() const
     {
-        return !m_scanoutFrame.bakedGains.isIdentity()
-                || !m_pendingFrame.bakedGains.isIdentity();
+        // A clear preview can unset the requested profile while the previous
+        // calibrated FB still scans out. Neither request state nor a neutral
+        // pending FB can cleanse those pixels for copying or handoff.
+        const auto nonNeutral = [this](const SubmittedFrame &frame) {
+            return !frame.planes.empty() && (!frame.bakedGains.isIdentity() || frame.profiled
+                    || (frame.iccEpoch && frame.iccEpoch != m_iccEpoch)
+                    || frame.hdrNightLightStrength != 0.f);
+        };
+        return nonNeutral(m_scanoutFrame) || nonNeutral(m_pendingFrame)
+                || (m_uncertainPrior && nonNeutral(*m_uncertainPrior));
     }
     // Returns their tokens for frameDiscarded once the caller's state is
     // consistent.
@@ -410,7 +430,17 @@ private:
     std::unique_ptr<ScanoutController> m_scanout;
     // Local SDR profile loaded once per connector incarnation. A reprobe
     // revalidates the new display identity before any profile is used.
-    std::unique_ptr<render::IccDisplayPass> m_iccPass;
+    std::shared_ptr<render::IccDisplayPass> m_iccPass;
+    std::weak_ptr<display::IccPreview> m_liveIcc;
+    std::string m_iccPath;
+    uint64_t m_iccEpoch = 1;
+    display::IccPreview::Done m_iccAck;
+    bool m_iccCapable = false, m_iccSavedConfigured = false, m_iccRestoring = false;
+    bool m_iccPreparing = false, m_iccRevoked = false;
+    bool m_reportedIccSelectable = false, m_reportedIccConfigured = false;
+    bool iccRouteUsable() const;
+    void updateIccTransaction();
+    void rejectIccAck();
     std::string m_iccDiagnostic;
     std::string m_reportedIccStatus = "Not configured";
     bool m_iccConfigured = false;
@@ -435,6 +465,7 @@ private:
     bool m_directScanoutEnabled = true;
     render::OutputColorRequest m_colorRequest;
     render::OutputColorPlan m_colorPlan;
+    bool m_sdrColorPending = false; // Request changed while PQ bypasses SDR stages.
     // Full repaints still owed after a blended tint ends, one per buffer the
     // GBM surface may still hold tinted.
     int m_untintedRepaints = 0;

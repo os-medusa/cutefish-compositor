@@ -73,13 +73,13 @@ vec3 fitGamut(vec3 rgb, vec3 weights, float maximum)
     return clamp(vec3(neutral) + saturation * (rgb - neutral), 0.0, maximum);
 }
 
-// vec4(primaries, transfer, shoulder knee, inverse span or signed-power exponent).
+// vec4(primaries + 4 * alpha mode, transfer, shoulder knee, inverse span or signed-power exponent).
 // Negative transfer indices are *internal* surface snapshots, not source TFs.
 vec4 decodeLayer(vec4 texel, float swizzle, float hasAlpha, vec4 desc, float white,
                  float peak)
 {
     vec3 rgb = mix(texel.rgb, texel.bgr, swizzle);
-    float alpha = mix(1.0, texel.a, hasAlpha);
+    float alpha = clamp(mix(1.0, texel.a, hasAlpha),0.0,1.0);
     if (alpha <= 0.0)
         return vec4(0.0);
     if (desc.y < -0.5) {
@@ -89,7 +89,11 @@ vec4 decodeLayer(vec4 texel, float swizzle, float hasAlpha, vec4 desc, float whi
             rgb = rollHighlights(rgb / (alpha * max(desc.x, 0.01)), 1.0, 0.75) * alpha;
         return vec4(rgb, alpha);
     }
-    rgb /= alpha;
+    float alphaMode = floor(desc.x / 4.0);
+    float primaries = mod(desc.x, 4.0);
+    // Electrical alpha is normalized before EOTF; optical alpha after EOTF.
+    if (alphaMode < 0.5)
+        rgb /= alpha;
     vec3 x=clamp(rgb,0.,1.);
     if (desc.y < .5)
         rgb=srgbDecode(x)*white;
@@ -114,11 +118,13 @@ vec4 decodeLayer(vec4 texel, float swizzle, float hasAlpha, vec4 desc, float whi
         rgb*=.8; // Signed Windows-scRGB, 1.0 = 80 cd/m².
     else
         rgb=sign(rgb)*min(pow(abs(rgb),vec3(desc.w))*white,vec3(1e30));
-    if (desc.x < .5)
+    if (alphaMode > 0.5 && alphaMode < 1.5)
+        rgb /= alpha;
+    if (primaries < .5)
         rgb=srgbToBt2020*rgb;
-    else if (desc.x > 2.5)
+    else if (primaries > 2.5)
         rgb=dciP3ToBt2020*rgb;
-    else if (desc.x > 1.5)
+    else if (primaries > 1.5)
         rgb=displayP3ToBt2020*rgb;
     if (desc.y > 2.5 && desc.y < 3.5)
         rgb *= 10.*pow(max(0.,dot(rgb,bt2020Luma)),.2);

@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <optional>
+
 #include "render/color_transform.h"
 
 namespace cutefish::render {
@@ -14,9 +16,21 @@ enum class ColorDomain { OutputEncoded, DisplayLinear };
 struct OutputColorRequest {
     ColorDomain domain = ColorDomain::OutputEncoded;
     ColorTransform gains;
+    // An explicit paired Night Light intent, never inferred from arbitrary
+    // encoded gains. HDR consumes only this linear-light white-shift intent.
+    std::optional<double> hdrNightLightStrength;
 
     friend bool operator==(const OutputColorRequest &, const OutputColorRequest &) = default;
 };
+
+// Preserve the established SDR appearance exactly.
+[[nodiscard]] inline OutputColorRequest nightLightRequest(double strength)
+{
+    if (strength == 0)
+        return {};
+    return {ColorDomain::OutputEncoded,
+            {1.0f, float(1.0 - 0.5 * strength), float(1.0 - strength)}, strength};
+}
 
 // Capabilities of one output for this operation, not a global GPU feature
 // list. Advertise CTM/LUT only when the KMS stages operate on the same
@@ -43,6 +57,12 @@ struct OutputColorPlan {
 [[nodiscard]] inline bool isSupportedOutputColorRequest(const OutputColorRequest &request)
 {
     const auto &gains = request.gains;
+    if (request.hdrNightLightStrength) {
+        const double strength = *request.hdrNightLightStrength;
+        if (!(strength > 0 && strength <= 1)
+            || request != nightLightRequest(strength))
+            return false;
+    }
     if (request.domain == ColorDomain::DisplayLinear)
         return gains.isIdentity(); // No decoding is needed for a true no-op.
 
@@ -50,6 +70,12 @@ struct OutputColorPlan {
     const auto attenuation = [](float gain) { return gain >= 0 && gain <= 1; };
     return request.domain == ColorDomain::OutputEncoded && attenuation(gains.red)
             && attenuation(gains.green) && attenuation(gains.blue);
+}
+
+[[nodiscard]] inline bool supportsHdrOutputColor(const OutputColorRequest &request)
+{
+    return isSupportedOutputColorRequest(request)
+            && (request.gains.isIdentity() || request.hdrNightLightStrength.has_value());
 }
 
 [[nodiscard]] inline OutputColorPlan compileOutputColor(const OutputColorRequest &request,

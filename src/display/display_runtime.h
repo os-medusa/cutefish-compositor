@@ -8,6 +8,7 @@
 #include "display/display_identity.h"
 #include "display/hdr_state.h"
 #include "display/sdr_icc_state.h"
+#include "display/icc_preview.h"
 #include "base/timer.h"
 #include "core/main_loop.h"
 #include "display/native_display_delegate.h"
@@ -89,6 +90,8 @@ public:
     // Set only after verifying the GL working target and Wayland protocol.
     void setExperimentalHdrEnabled(bool enabled) { experimentalHdrEnabled = enabled; }
     std::optional<SdrIccOutputSnapshot> getSdrIccState(const DisplayId &id) const;
+    std::shared_ptr<IccPreview> prepareIccPreview(const DisplayId &id, int fd, bool clear,
+                                                  std::string &error);
     HdrOutputState getHdrState(const DisplayId &id) const;
     HdrRequestResult setHdrEnabled(const DisplayId &id, bool enabled);
 

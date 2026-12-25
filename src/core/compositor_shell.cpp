@@ -89,6 +89,7 @@
 #include "wayland/input_method_launcher.h"
 #include "wayland/privileged_client.h"
 #include "wayland/protocol_globals.h"
+#include "wayland/protocols/color_representation.h"
 #include "wayland/protocols/image_capture.h"
 #include "wayland/protocols/input_method.h"
 #include "wayland/protocols/dmabuf_feedback_manager.h"
@@ -1276,6 +1277,10 @@ bool CompositorShell::initDrm()
         m_hdrColorManagementRegistered = renderer && renderer->supportsManagedColor()
                 && m_globals->registerColorManagement();
         m_compositor.setPackedRgb10ShmEnabled(m_hdrColorManagementRegistered);
+        if (m_hdrColorManagementRegistered
+            && wayland::colorRepresentationSupportsFormats(renderer->dmaBufFormats())) {
+            m_globals->registerColorRepresentation(renderer->dmaBufFormats());
+        }
         if (!m_hdrColorManagementRegistered)
             CF_WARNING(cfWayland) << "Managed color unavailable; keeping displays in SDR";
     }
@@ -1491,6 +1496,9 @@ bool CompositorShell::initDisplay()
                 return !m_session || m_session->isActive();
             });
     m_displayService->setSdrIccReader([this](const auto &id) { return m_displayRuntime->getSdrIccState(id); });
+    m_displayService->setSdrIccStager([this](const auto &id, int fd, bool clear, std::string &error) {
+        return m_displayRuntime->prepareIccPreview(id, fd, clear, error);
+    });
     m_displayService->setHdrHandlers(
             [this](const auto &id) { return m_displayRuntime->getHdrState(id); },
             [this](const auto &id, bool enabled) {

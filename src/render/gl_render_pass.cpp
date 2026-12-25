@@ -91,6 +91,7 @@ public:
         : m_renderer(renderer)
         , m_context(renderer.outputContext())
         , m_sourceColor(renderer.sourceColorDescription())
+        , m_sourceAlpha(renderer.sourceAlphaMode())
         , m_scale(renderer.rasterScale())
         , m_submission(renderer.presentationSubmission)
         , m_capturing(renderer.capturing)
@@ -99,6 +100,7 @@ public:
     {
         renderer.presentationSubmission = nullptr;
         renderer.setSourceColorDescription({});
+        renderer.setSourceAlphaMode(AlphaMode::PremultipliedElectrical);
     }
 
     ~RendererState()
@@ -106,6 +108,7 @@ public:
         m_renderer.Renderer::setOutputContext(m_context);
         m_renderer.setRasterScale(m_scale);
         m_renderer.setSourceColorDescription(m_sourceColor);
+        m_renderer.setSourceAlphaMode(m_sourceAlpha);
         m_renderer.presentationSubmission = m_submission;
         m_renderer.capturing = m_capturing;
         m_renderer.backdropScope = m_backdropScope;
@@ -119,6 +122,7 @@ private:
     Renderer &m_renderer;
     OutputRenderContext m_context;
     ColorDescription m_sourceColor;
+    AlphaMode m_sourceAlpha;
     double m_scale;
     PresentationSubmission *m_submission;
     bool m_capturing;
@@ -257,7 +261,11 @@ std::unique_ptr<GlTexture> GlRenderPass::captureTexture(Renderer &renderer,
     m_targetTexture = nullptr;
     OutputRenderContext sdrContext = context;
     sdrContext.colorMode = OutputColorMode::Sdr;
+    sdrContext.hdrNightLightStrength = 0.f;
     sdrContext.hasHdrContent = managed;
+    // Captures and transition snapshots are content, not the physical output.
+    // Never bake an output's presentation attenuation into reusable images.
+    sdrContext.presentationLuminance = {};
     renderer.Renderer::setOutputContext(sdrContext);
     // Letterboxed content keeps its place in the buffer, as on the display.
     const base::Rect content = context.nativeContentRect.isEmpty() ? base::Rect(base::Point(), size)

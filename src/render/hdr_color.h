@@ -8,6 +8,8 @@
 #include <cmath>
 
 #include "render/color_description.h"
+#include "render/luminance_gain.h"
+#include "render/alpha_mode.h"
 
 namespace cutefish::render::hdr {
 
@@ -48,6 +50,23 @@ inline constexpr Matrix kDciP3ToBt2020 {{
     { .0416151636, .9498416297, .0085432067},
     {-.0008447284, .0191095072, .9817352212},
 }};
+
+// User comfort effect, not a calibration profile. Choose a warm white
+// chromaticity (CIE 1931 x=.437, y=.404). From the BT.2020/D65 RGB-to-XYZ
+// matrix, inverse(M) * (x/y, 1, (1-x-y)/y), normalized by its maximum
+// component, gives these nonamplifying linear primary weights. Interpolate
+// emission from exact D65 (all ones) to that white, never boosting a primary.
+// This is an output-primary attenuation, not Bradford adaptation of content.
+inline constexpr Rgb kWarmWhiteBt2020 {1., .643278597551873, .247657371186715};
+
+inline Rgb nightLightGains(double strength)
+{
+    // A malformed strength cannot change the output.
+    if (!(strength >= 0. && strength <= 1.))
+        return {1., 1., 1.};
+    return {1., 1. + strength * (kWarmWhiteBt2020[1] - 1.),
+                1. + strength * (kWarmWhiteBt2020[2] - 1.)};
+}
 
 inline double dot(const Rgb &a, const Rgb &b)
 {
@@ -183,7 +202,8 @@ inline Rgb mapSource(Rgb rgb, Shoulder curve, double peak)
 }
 
 inline Rgba toWorking(const Rgba &encoded, ColorDescription description, OutputColorMode mode,
-                      double referenceWhiteNits, double peakNits = 1000.)
+                      double referenceWhiteNits, double peakNits = 1000.,
+                      AlphaMode alphaMode = AlphaMode::PremultipliedElectrical)
 {
     const double alpha = std::clamp(encoded[3], 0.0, 1.0);
     if (alpha == 0.0) return {};
@@ -191,7 +211,8 @@ inline Rgba toWorking(const Rgba &encoded, ColorDescription description, OutputC
     const double white = (hdrOutput ? referenceWhiteNits : kSdrPeak) / kNitsPerUnit;
     Rgb rgb {};
     for (size_t i=0; i<3; ++i) {
-        const double component=encoded[i]/alpha;
+        const double component=alphaMode == AlphaMode::PremultipliedElectrical
+                ? encoded[i]/alpha : encoded[i];
         const double x=std::clamp(component,0.,1.);
         switch (description.transfer) {
         case ColorTransfer::Srgb: rgb[i]=srgbToLinear(x)*white; break;
@@ -217,6 +238,10 @@ inline Rgba toWorking(const Rgba &encoded, ColorDescription description, OutputC
         }
         }
     }
+    // Decode optical-premultiplied sources before normalizing alpha. In
+    // particular HLG's OOTF and HDR mapping operate on unassociated light.
+    if (alphaMode == AlphaMode::PremultipliedOptical)
+        for (auto &v : rgb) v /= alpha;
     switch(description.primaries) {
     case ColorPrimaries::Srgb: rgb=transform(kSrgbToBt2020,rgb);break;
     case ColorPrimaries::DisplayP3: rgb=transform(kDisplayP3ToBt2020,rgb);break;
@@ -245,7 +270,8 @@ inline Rgba sourceOver(const Rgba &source, const Rgba &destination)
     return output;
 }
 
-inline Rgba resolve(const Rgba &working, OutputColorMode mode, double peakNits, double /*referenceWhiteNits*/)
+inline Rgba resolve(const Rgba &working, OutputColorMode mode, double peakNits,
+                    double /*referenceWhiteNits*/, LuminanceGain presentation = {}, double nightLightStrength = 0.)
 {
     const double alpha = std::clamp(working[3], 0.0, 1.0);
     if (alpha == 0.0)
@@ -253,12 +279,16 @@ inline Rgba resolve(const Rgba &working, OutputColorMode mode, double peakNits, 
     Rgb rgb {working[0] / alpha, working[1] / alpha, working[2] / alpha};
     if (mode == OutputColorMode::HdrPq) {
         rgb = fitGamut(rgb, kBt2020Luma, peakNits / kNitsPerUnit);
-        for (double &x : rgb)
-            x = nitsToPq(x * kNitsPerUnit);
+        const auto gains = nightLightGains(nightLightStrength);
+        // Map the blended scene into the signal gamut/peak first. Diagonal
+        // attenuation cannot raise peak, negative components or saturation
+        // beyond the destination primary volume; never multiply PQ codes.
+        for (size_t i = 0; i < rgb.size(); ++i)
+            rgb[i] = nitsToPq(rgb[i] * gains[i] * presentation.factor() * kNitsPerUnit);
     } else {
         rgb = fitGamut(transform(kBt2020ToSrgb, rgb), kSrgbLuma, 1.0);
         for (double &x : rgb)
-            x = linearToSrgb(x);
+            x = linearToSrgb(x * presentation.factor());
     }
     return {rgb[0] * alpha, rgb[1] * alpha, rgb[2] * alpha, alpha};
 }

@@ -1,6 +1,6 @@
 # Per-output SDR adjustment and HDR transport
 
-Night Light supplies a diagonal gain on **output-encoded SDR values**. This is
+On SDR, Night Light supplies a diagonal gain on **output-encoded SDR values**. This is
 not display-linear exposure, a panel backlight, a profile or an HDR mode. A
 non-identity display-linear request is unsupported rather than reinterpreted.
 Each native output chooses a single executor: CRTC CTM, then gamma LUT, then
@@ -33,7 +33,25 @@ Night Light adjustment.
 
 HDR10 keeps its own FP16/PQ renderer and atomic connector negotiation.
 Entering HDR explicitly neutralizes SDR CRTC stages; a pending SDR adjustment
-is not applied to normal HDR flips. Rejection of an HDR modeset is not retried
+is not applied to normal HDR flips. Ordinary Night Light has an explicit
+paired HDR intent: it attenuates the BT.2020 linearly emitted primaries of the
+already tone/gamut-mapped scene, before ST 2084 encoding. Strength 0 is exact
+D65, strength 1 moves a neutral white to nominal CIE 1931 xy=(.437,.404).
+The matrix derived from [ITU-R BT.2020-2, Table 3](https://www.itu.int/rec/R-REC-BT.2020-2-201510-I/en)
+RGB primaries and D65 determines the warm-white endpoint;
+normalizing to its largest primary and interpolating from unity avoids
+amplification, excess peak or negative output. The post-gamut diagonal
+attenuation needs no further gamut/peak mapping. This is a user comfort
+effect, not an ICC profile, calibrated CCT, or physical backlight control.
+Only Night Light's validated paired intent has this route; arbitrary encoded
+gains retain the SDR-only safety policy. HDR reference-white/headroom values
+describe the configured *untinted* target, not measured output brightness.
+
+The complete HDR surface/cursor remains composited. Changing Night Light
+strength invalidates appropriate output damage but does not allocate changing
+SDR blobs or renegotiate connector metadata. The SDR executor is prepared
+from the latest request on return to SDR. Capture uses its independent
+untinted SDR resolve; it must not be warmed by the physical output's effect. Rejection of an HDR modeset is not retried
 with the same pixels labeled as SDR. Returning to SDR applies the current
 SDR request. See [native HDR validation](hdr-hardware-validation.md) for
 hardware testing; mock DRM transactions are not evidence about a physical
@@ -54,7 +72,8 @@ monitor.
    Night Light once, *after* that transform. A profiled output uses software
    composition for the cursor and all application planes.
 4. **Physical HDR output:** the existing HDR10 route bypasses both the SDR ICC
-   pass and SDR Night Light stages. Connector metadata and the framebuffer are
+   pass and SDR Night Light stages (the separate HDR Night Light intent runs
+   on fit BT.2020 linear output, before PQ). Connector metadata and the framebuffer are
    committed together; EDID data describes capability, not actual scanout or
    measured luminance.
 5. **Panel controls:** [physical brightness and HDR headroom](experimental-hdr-controls.md)

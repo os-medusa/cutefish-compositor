@@ -45,6 +45,7 @@ public:
     void setTint(const render::ColorTransform& tint);
 
     void hide();
+    bool hideForComposition();
 
     // `position` is where the hotspot should land, in output pixels.
     void move(const base::Point& position);

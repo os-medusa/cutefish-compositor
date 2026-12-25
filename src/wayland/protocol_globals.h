@@ -7,6 +7,7 @@
 
 #include <memory>
 #include <string>
+#include "render/dmabuf.h"
 
 #include "base/signal.h"
 
@@ -93,6 +94,7 @@ public:
     // Opt in only after the production renderer has initialized both HDR and
     // SDR color paths. False if protocol XML was not available at build time.
     bool registerColorManagement(bool windowsScRgb = false);
+    bool registerColorRepresentation(const render::DmaBufFormats &formats);
 
     // Releases the globals. Must run after the clients are gone and before the
     // display is destroyed.
@@ -137,6 +139,7 @@ private:
         void operator()(wl_global *global) const;
     };
     std::unique_ptr<wl_global, ColorGlobalDeleter> m_colorManagementGlobal;
+    std::unique_ptr<wl_global, ColorGlobalDeleter> m_colorRepresentationGlobal;
 
     // Declaration order is destruction order reversed, and it matters.
     std::unique_ptr<PrivilegedClients> m_privileged;

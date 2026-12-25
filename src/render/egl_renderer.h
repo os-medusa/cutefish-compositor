@@ -71,6 +71,7 @@ public:
     void setOutputContext(OutputRenderContext context) override;
     bool beginFrame(RenderTarget *target) override;
     bool endFrame() override;
+    bool canStageIcc(const base::Size &size) const;
     std::unique_ptr<IccDisplayPass> createIccPass(const IccLut &lut, const base::Size &size);
     // Calibration is display-only; never call this from a readback or an HDR resolve.
     bool endDisplayFrame(IccDisplayPass *profile, const ColorTransform &gains, bool &iccFailed);

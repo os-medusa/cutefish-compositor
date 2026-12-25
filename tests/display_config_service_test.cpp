@@ -3,6 +3,8 @@
 // found in the LICENSE file.
 
 #include <gtest/gtest.h>
+#include <unistd.h>
+#include "base/file.h"
 #include "base/json.h"
 
 #include <chrono>
@@ -334,4 +336,40 @@ TEST_F(DisplayConfigServiceTest, ColorDiagnosticsNeverInventPhysicalLinkDepth)
                      hdr.id.value(), true, int32_t(203)).isError());
     EXPECT_TRUE(call("PreviewOutputColor", std::string("instance"), uint64_t(1), uint64_t(0),
                      hdr.id.value(), true, int32_t(401)).isError());
+}
+
+TEST_F(DisplayConfigServiceTest, IccPreviewPassesUnixFdAndClearNeedsNoDummyDescriptor)
+{
+    HdrService h;
+    ASSERT_TRUE(h.installDisplay());
+    ASSERT_TRUE(h.manager.installApplied({"instance",1,1,h.manager.hardware()->displays,
+        {{h.id,{h.id},"DP-1",{0,0,1920,1080},{0,0,1920,1080},{},display::DisplayRotation::Normal,true}}, {}}));
+    ASSERT_TRUE(h.service.registerService(kService));
+    h.service.setSdrIccReader([&](const auto &) {return display::SdrIccOutputSnapshot{false,false,"idle",true};});
+    bool received=false, cleared=false, saved=false;
+    h.service.setSdrIccStager([&](const auto &id, int fd, bool clear, std::string &)->std::shared_ptr<display::IccPreview>{
+        EXPECT_EQ(id,h.id);
+        if (clear) { EXPECT_EQ(fd,-1); cleared=true; }
+        else { char b=0; EXPECT_EQ(pread(fd,&b,1,0),1); EXPECT_EQ(b,'P'); received=true; }
+        auto tx=std::make_shared<display::IccPreview>();
+        tx->switchTo=[](bool,auto done){done(true);};
+        tx->persist=[&](std::string&){saved=true; return true;};
+        return tx;
+    });
+    const auto json = base::json::Value::parse(call("GetOutputColorState").value<std::string>().value_or(""));
+    ASSERT_TRUE(json);
+    EXPECT_TRUE((*json)["outputs"].toArray().front()["iccSelectable"].toBool());
+    base::file::TemporaryFile file("/tmp");
+    ASSERT_TRUE(file.write("P"));
+    const auto fd = dbus::UnixFd::duplicate(file.fd());
+    std::string op;
+    ASSERT_TRUE(call("PreviewOutputIcc",std::string("instance"),uint64_t(1),uint64_t(1),h.id.value(),fd).read(op));
+    EXPECT_TRUE(received); EXPECT_FALSE(saved);
+    ASSERT_FALSE(h.controller.previewToken().empty());
+    ASSERT_TRUE(call("ConfirmConfigurationWithResult",h.controller.previewToken()).read(op));
+    EXPECT_TRUE(saved);
+    ASSERT_TRUE(call("PreviewClearOutputIcc",std::string("instance"),uint64_t(1),uint64_t(2),h.id.value()).read(op));
+    EXPECT_TRUE(cleared);
+    ASSERT_TRUE(call("RevertConfigurationWithResult",h.controller.previewToken()).read(op));
+    EXPECT_EQ(h.manager.applied()->revision,4);
 }

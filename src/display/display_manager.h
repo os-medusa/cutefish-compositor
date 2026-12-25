@@ -79,6 +79,10 @@ public:
     std::optional<DestinationMapping> mappingFor(const DisplayId &destination) const;
     std::optional<DisplayTransform> transformFor(const DisplayId &id) const;
 
+    // Only display color changed. Advance stale-request protection without
+    // re-publishing geometry, resetting lock coverage, or disturbing clients.
+    bool advanceColorRevision(uint64_t generation);
+    base::Signal<uint64_t, uint64_t> colorRevisionChanged;
     base::Signal<> displayChangeStarted;
     // The topology generation and the applied revision.
     base::Signal<uint64_t, uint64_t> displaysChanged;

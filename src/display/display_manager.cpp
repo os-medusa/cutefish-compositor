@@ -184,6 +184,16 @@ bool DisplayManager::installApplied(AppliedConfiguration configuration, DisplayE
     return true;
 }
 
+bool DisplayManager::advanceColorRevision(uint64_t generation)
+{
+    if (m_publishing || !m_applied || !m_hardware || m_applied->topologyGeneration != generation
+        || m_hardware->topologyGeneration != generation)
+        return false;
+    base::AutoReset<bool> publishing(m_publishing, true);
+    colorRevisionChanged(generation, ++m_applied->revision);
+    return true;
+}
+
 void DisplayManager::clearApplied(uint64_t topologyGeneration)
 {
     if (m_publishing)

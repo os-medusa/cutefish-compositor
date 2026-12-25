@@ -82,6 +82,102 @@ TEST(HdrWorkingColor, HdrMasterWithinPeakIsNotCompressedTwice)
               hdr::sourceShoulder({P::Bt2020,T::Pq,1000,100},400,203).knee);
 }
 
+TEST(HdrWorkingColor, NightLightWarmsTheD65DisplayVolumeInLinearLight)
+{
+    const hdr::Rgba white{2.03, 2.03, 2.03, 1.};
+    const auto neutral = hdr::resolve(white, OutputColorMode::HdrPq, 1000, 203);
+    EXPECT_EQ(neutral, hdr::resolve(white, OutputColorMode::HdrPq, 1000, 203, {}, 0.));
+    auto full = hdr::resolve(white, OutputColorMode::HdrPq, 1000, 203, {}, 1.);
+    hdr::Rgb linear;
+    for (size_t i = 0; i < 3; ++i)
+        linear[i] = hdr::pqToNits(full[i]);
+    EXPECT_NEAR(linear[0], 203., .0001);
+    EXPECT_NEAR(linear[1], 130.5855553, .0001);
+    EXPECT_NEAR(linear[2], 50.27444635, .0001);
+    // Reconstruct physical chromaticity from independently specified BT.2020
+    // primary XYZ columns, not from the tint calculation itself.
+    const double X = .6369580483*linear[0] + .1446169036*linear[1] + .1688809752*linear[2];
+    const double Y = .2627002120*linear[0] + .6779980715*linear[1] + .0593017165*linear[2];
+    const double Z = .0280726930*linear[1] + 1.0609850577*linear[2];
+    EXPECT_NEAR(X/(X+Y+Z), .437, 1e-8);
+    EXPECT_NEAR(Y/(X+Y+Z), .404, 1e-8);
+    EXPECT_NEAR(Y, 144.8462587, .0001);
+    EXPECT_NEAR(hdr::pqToNits(full[1]), hdr::pqToNits(neutral[1]) * .643278597551873, .0001);
+    EXPECT_EQ(hdr::resolve(white, OutputColorMode::Sdr, 100, 203, {}, 1.),
+              hdr::resolve(white, OutputColorMode::Sdr, 100, 203));
+}
+
+TEST(HdrWorkingColor, NightLightDoesNotBoostComponentsOrBreakAlphaBlackOrPeak)
+{
+    for (const hdr::Rgba &color : {hdr::Rgba{0., 0., 0., 1.},
+                                   hdr::Rgba{10., 10., 10., 1.},
+                                   hdr::Rgba{13., -1., 2., 1.},
+                                   hdr::Rgba{-.25, .25, 2., .5},
+                                   hdr::Rgba{3., 4., 5., 0.}}) {
+        auto prior = hdr::resolve(color, OutputColorMode::HdrPq, 600, 203);
+        EXPECT_EQ(prior, hdr::resolve(color, OutputColorMode::HdrPq, 600, 203, {}, -1.));
+        EXPECT_EQ(prior, hdr::resolve(color, OutputColorMode::HdrPq, 600, 203, {}, NAN));
+        for (double strength : {.1, .3, .5, .8, 1.}) {
+            const auto next = hdr::resolve(color, OutputColorMode::HdrPq, 600, 203, {}, strength);
+            EXPECT_EQ(next[3], color[3]);
+            for (size_t i = 0; i < 3; ++i) {
+                EXPECT_TRUE(std::isfinite(next[i]));
+                EXPECT_GE(next[i], 0.);
+                EXPECT_LE(next[i], prior[i]);
+                EXPECT_LE(next[i], hdr::nitsToPq(600) * color[3]);
+            }
+            prior = next;
+        }
+    }
+}
+
+TEST(HdrWorkingColorGl, NightLightResolveUsesLinearLightAndCannotLeakToSdrCapture)
+{
+    auto renderer = EglRendererTestAccess::create();
+    ASSERT_TRUE(renderer);
+    if (!renderer->supportsManagedColor())
+        GTEST_SKIP() << "No managed FP16 path";
+    auto target = EglRenderTarget::createPbuffer(renderer->eglDisplay(), renderer->eglConfig(), {16,16});
+    ASSERT_TRUE(target);
+    TargetRetirement retire{renderer.get(),target.get()};
+    OutputRenderContext context;
+    context.logicalViewport = base::Rect(0,0,16,16);
+    context.nativeTargetSize = {16,16};
+    context.hasHdrContent = true;
+    renderer->setOutputContext(context);
+    ASSERT_TRUE(renderer->beginFrame(target.get()));
+    renderer->clear({1,1,1,1}); // 100 cd/m² in the FP16 working buffer.
+    const auto texture = EglRendererTestAccess::workingTexture(*renderer);
+    glBindFramebuffer(GL_FRAMEBUFFER, 0);
+    auto read = [&](OutputRenderContext ctx) {
+        EXPECT_TRUE(resolveWorkingColor(EglRendererTestAccess::colorResolveProgram(*renderer),
+                                       texture,{16,16},ctx));
+        std::array<uint8_t,4> rgba{};
+        glReadPixels(3,3,1,1,GL_RGBA,GL_UNSIGNED_BYTE,rgba.data());
+        EXPECT_EQ(glGetError(),GL_NO_ERROR);
+        return rgba;
+    };
+    // Probe the shader in an ordinary pbuffer; not a transport test.
+    context.colorMode = OutputColorMode::HdrPq;
+    const auto d65 = read(context);
+    context.hdrNightLightStrength = 1.f;
+    const auto warm = read(context);
+    EXPECT_NEAR(warm[0], d65[0], 1.);
+    EXPECT_LT(warm[1], d65[1]);
+    EXPECT_LT(warm[2], warm[1]);
+    const auto expected = hdr::resolve({1.,1.,1.,1.},OutputColorMode::HdrPq,1000,203, {}, 1.);
+    for (size_t i = 0; i < 3; ++i)
+        EXPECT_NEAR(warm[i], expected[i]*255., 1.5);
+    context.colorMode = OutputColorMode::Sdr;
+    const auto capture = read(context);
+    for (size_t i = 0; i < 3; ++i)
+        EXPECT_GE(capture[i],254);
+    context.colorMode = OutputColorMode::HdrPq;
+    context.hdrNightLightStrength = 0.f;
+    EXPECT_EQ(read(context), d65); // another output cannot inherit the previous gain
+    renderer->cancelFrame();
+}
+
 // Sample an actual GL_RGBA16F client-style 2D texture, including values
 // that cannot exist in an 8/10-bit UNORM fixture. Exercise production shader
 // binding, FP16 blending and both destination policies without a DRM output.

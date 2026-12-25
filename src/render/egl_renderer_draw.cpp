@@ -21,7 +21,7 @@ namespace cutefish::render {
 namespace {
 
 std::array<float, 4> layerDescription(const GlTexture &texture, ColorDescription source,
-                                      const OutputRenderContext &context)
+                                      AlphaMode alphaMode, const OutputRenderContext &context)
 {
     if (texture.workingColor) {
         if (*texture.workingColor == OutputColorMode::HdrPq && context.colorMode == OutputColorMode::Sdr)
@@ -33,12 +33,16 @@ std::array<float, 4> layerDescription(const GlTexture &texture, ColorDescription
     // Relative power sources have no HDR shoulder. Use its otherwise unused
     // fourth component for the exponent (no packing or extra texture fetch).
     if (source.transfer == ColorTransfer::Power)
-        return {static_cast<float>(source.primaries), static_cast<float>(source.transfer),
+        return {static_cast<float>(source.primaries) + 4.0f*static_cast<float>(alphaMode),
+                static_cast<float>(source.transfer),
                 -1.0f, float(source.powerExponentE4) / 10000.0f};
     const bool hdrOutput=context.colorMode==OutputColorMode::HdrPq;
     const auto curve=hdr::sourceShoulder(source,hdrOutput?context.peakLuminance:hdr::kSdrPeak,
                                          hdrOutput?context.referenceWhite:0.);
-    return {static_cast<float>(source.primaries), static_cast<float>(source.transfer),
+    // Four existing primary indices (0..3), then two bits of alpha metadata.
+    // Snapshot descriptors have negative y and do not use this packing.
+    return {static_cast<float>(source.primaries) + 4.0f*static_cast<float>(alphaMode),
+            static_cast<float>(source.transfer),
             float(curve.knee), float(curve.inverseSpan)};
 }
 
@@ -281,7 +285,7 @@ void EglRenderer::drawCrossFade(Texture *from, const base::RectF &fromTarget, Te
         return;
     }
     const bool managed = colorManaged();
-    if (!managed && sourceColorDescription() != ColorDescription()) {
+    if (!managed && sourceRequiresManagedColor()) {
         m_frameFailed = true;
         return;
     }
@@ -359,8 +363,8 @@ void EglRenderer::drawCrossFade(Texture *from, const base::RectF &fromTarget, Te
     glUniform1f(uniforms.blend, std::clamp(blend, 0.0f, 1.0f));
     glUniform1f(uniforms.alpha, alpha);
     if (convert) {
-        const auto fromColor = layerDescription(*fromGl, sourceColorDescription(), outputContext());
-        const auto toColor = layerDescription(*toGl, sourceColorDescription(), outputContext());
+        const auto fromColor = layerDescription(*fromGl, sourceColorDescription(), sourceAlphaMode(), outputContext());
+        const auto toColor = layerDescription(*toGl, sourceColorDescription(), sourceAlphaMode(), outputContext());
         glUniform4fv(uniforms.fromDescription, 1, fromColor.data());
         glUniform4fv(uniforms.toDescription, 1, toColor.data());
         glUniform4f(uniforms.sizes, float(fromGl->size().width()), float(fromGl->size().height()),
@@ -608,14 +612,14 @@ void EglRenderer::drawTextureTriangles(GlTexture *glTexture, const float *vertic
     const bool external = glTexture->target() == GL_TEXTURE_EXTERNAL_OES;
     if (external && !m_externalProgram)
         return;
-    if (!glTexture->namedColorRgb && sourceColorDescription() != ColorDescription()) {
+    if (!glTexture->namedColorRgb && sourceRequiresManagedColor()) {
         if (!std::exchange(glTexture->warnedUnsupportedColor, true))
             CF_WARNING(cfRender) << "A tagged DMA-BUF needs explicit color representation; skipping this layer";
         return;
     }
 
     const bool managed = colorManaged();
-    if (!managed && sourceColorDescription() != ColorDescription()) {
+    if (!managed && sourceRequiresManagedColor()) {
         m_frameFailed = true;
         return;
     }
@@ -630,7 +634,7 @@ void EglRenderer::drawTextureTriangles(GlTexture *glTexture, const float *vertic
         return;
     glUseProgram(program);
     if (convert) {
-        const auto color = layerDescription(*glTexture, sourceColorDescription(), outputContext());
+        const auto color = layerDescription(*glTexture, sourceColorDescription(), sourceAlphaMode(), outputContext());
         glUniform4fv(uniforms.description, 1, color.data());
         glUniform2f(uniforms.size, float(glTexture->size().width()), float(glTexture->size().height()));
         glUniform1f(uniforms.white, workingReferenceWhite(outputContext()));

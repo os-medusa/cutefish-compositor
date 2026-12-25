@@ -25,6 +25,7 @@
 #include "compositor/buffer.h"
 #include "compositor/menu_model.h"
 #include "render/color_description.h"
+#include "render/alpha_mode.h"
 #include "render/glass.h"
 #include "render/presentation.h"
 #include "ui/path.h"
@@ -280,6 +281,13 @@ public:
     void setBufferTransform(Transform transform);
     void setColorDescription(render::ColorDescription description);
 
+    void setAlphaMode(render::AlphaMode mode) { m_pending.basicState.alphaMode = mode; }
+    // Only on a qualified RGB-only color representation server. Any chroma
+    // location is incompatible with a non-empty RGB buffer.
+    void setChromaLocation(bool set) { m_pending.basicState.chromaLocation = set; }
+    bool pendingChromaLocation() const { return m_pending.basicState.chromaLocation; }
+    bool pendingCommitHasContents() const;
+
     bool hasColorManagement() const { return m_hasColorManagement; }
     void setHasColorManagement(bool value) { m_hasColorManagement = value; }
 
@@ -352,6 +360,13 @@ public:
     int bufferScale() const { return m_state.basicState.bufferScale; }
 
     render::ColorDescription colorDescription() const { return m_state.basicState.colorDescription; }
+
+    render::AlphaMode alphaMode() const { return m_state.basicState.alphaMode; }
+    bool requiresManagedColor() const
+    {
+        return colorDescription() != render::ColorDescription{}
+                || alphaMode() != render::AlphaMode::PremultipliedElectrical;
+    }
 
     double clientScale() const { return m_state.basicState.clientScale; }
 
@@ -481,6 +496,8 @@ private:
         double clientScale = 1;
         Transform bufferTransform = Transform::Normal;
         render::ColorDescription colorDescription;
+        render::AlphaMode alphaMode = render::AlphaMode::PremultipliedElectrical;
+        bool chromaLocation = false;
         base::Point offset;
     };
 
@@ -532,6 +549,7 @@ private:
     std::shared_ptr<Buffer> m_uploadBuffer;
     bool m_textureDirty = false;
     bool m_hasColorManagement = false;
+    bool m_lastSubmittedHasContents = false;
     // In buffer pixels.
     base::Region m_uploadDamage;
     bool m_uploadAll = true;

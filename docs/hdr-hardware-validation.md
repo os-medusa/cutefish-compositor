@@ -129,3 +129,21 @@ saved test configuration if necessary. A software rollback cannot guarantee
 recovery from a kernel/driver hang or a disconnected monitor. Record the
 failing operation, applied versus requested state and recovery used, along
 with whether the panel and driver independently reported actual HDR/10 bpc.
+
+## Simultaneous Night Light and HDR
+- After confirming a working HDR mode, enable Night Light and vary its strength.
+  On the same output the compositor must retain the active RGB10/PQ route and
+  metadata, without a modeset per animation step. Move and animate the cursor:
+  it must receive the same output attenuation. Disable Night Light to recover
+  the unchanged neutral transfer/white.
+- Check SDR graphics, gray PQ steps and tagged wide-gamut content. The intended
+  warm endpoint is nominal CIE xy=(.437,.404) in BT.2020; it is not a promise
+  of physical CCT or calibrated panel white. The brightest red component
+  remains unchanged; other neutral components decrease monotonically in
+  linear light. HDR highlight/gamut mapping remains enabled. Capture the same
+  source at zero and maximum strength: its independent SDR rendering must
+  remain untinted.
+- With Night Light active, switch back to SDR, verify that the latest SDR
+  strength is used, and return to HDR. Repeat with two independently driven
+  outputs and a lock/DPMS cycle. A failed atomic HDR operation must retain
+  the previous usable image, not expose PQ bytes to the SDR CTM/LUT.

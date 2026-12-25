@@ -16,6 +16,7 @@
 #include "compositor/surface.h"
 #include "core/logging.h"
 #include "wayland/protocols/wl_shm.h"
+#include "wayland/protocols/color_representation.h"
 #include "wayland/server_util.h"
 #include "wayland/server.h"
 
@@ -163,7 +164,9 @@ void surface_set_input_region(wl_client* client, wl_resource* resource,
 
 void surface_commit(wl_client*, wl_resource* resource)
 {
-    getUserDataAs<compositor::Surface>(resource)->commit();
+    auto *surface = getUserDataAs<compositor::Surface>(resource);
+    if (validateColorRepresentationCommit(surface))
+        surface->commit();
 }
 
 void surface_set_buffer_transform(wl_client*, wl_resource* resource, int32_t transform)

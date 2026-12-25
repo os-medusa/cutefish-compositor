@@ -5,7 +5,65 @@ single physical output. The input is the compositor's resolved SDR sRGB
 image; the output is RGB in the display's encoding. This is not a Wayland
 client profile protocol, a monitor calibration tool or an HDR output profile.
 
-## Enable or remove a profile
+## Live selection
+
+On a supported, lit and unlocked native SDR output, clients can request a
+preview through the session interface `org.cutefish.DisplayConfig1`.
+Check `GetOutputColorState` for `iccSelectable` on the **physical** output.
+The legacy brightness, HDR and layout method signatures do not change.
+
+* `PreviewOutputIcc(instance, generation, revision, outputId, fd) → operationToken`.
+  Pass a readable regular-file Unix FD (D-Bus type `h`), not a pathname. The
+  server duplicates the FD, reads and compiles its bounded snapshot on a
+  worker, then stages GPU resources on the rendering thread. Callers can close
+  their FD after the method reply; subsequent modification after a successful
+  preview cannot change the displayed or saved bytes. Only one ICC reader may
+  be in flight, including a cancelled reader stuck on a remote filesystem.
+  The preview's deadline and the renderer's responsiveness do not imply a
+  deadline on the operating system's file I/O. A filesystem read that never
+  returns can keep that worker busy, even delaying normal process shutdown
+  when the compositor joins its worker pool. Use trusted local files; durable
+  confirmation also performs local atomic-write/fsync operations, which may
+  block on unhealthy storage. Shutdown under pathological filesystem stalls
+  has not been qualified.
+* `PreviewClearOutputIcc(instance, generation, revision, outputId) → operationToken`.
+  No dummy FD is needed. The saved file remains in place during the preview.
+* The operation's successful `OperationFinished` and owner-bound preview token
+  become available only after an accepted blocking modeset or a proven flip
+  showing the requested generation. A timeout alone is never proof. Use the
+  existing `ConfirmConfigurationWithResult` / `RevertConfigurationWithResult`.
+  A rejected write keeps the preview token and remaining time: the caller can
+  retry or revert; a failure reported before the atomic rename/unlink leaves
+  the committed file unchanged. A successful rename is the visibility commit;
+  persistence through power loss is not guaranteed if the filesystem cannot
+  flush the directory afterwards.
+
+Selection shares the single display transaction with mode changes. The wait
+for first presentation and the following confirmation window are each bounded
+(default 15 s). Expiry, disconnect, lock, failed presentation or a topology
+change restore the previous selection. If a disappearing or dark route cannot
+prove the restored frame, the operation reports that instead of claiming a
+physical rollback; the previous saved profile remains authoritative on
+reprobe. Obsolete queued or retained pixels never count as a successful
+preview. A live handoff can keep the cursor on the composited path until
+reprobe to avoid reintroducing an uncalibrated cursor plane mid-flip.
+
+In the diagnostic object, `configured` means **saved** (including manual
+configuration), while `active` describes the last proven physical scanout.
+During a first unsaved preview, the latter can be true while the former is
+false. `previewing` also covers a restoration awaiting its replacement frame;
+`previewPresented` means the requested preview itself was actually presented.
+
+Confirmed live choices are associated with the EDID identity and the stable
+GPU sysfs device / physical connector route, not the boot-dependent DRM card
+number. A clear records an explicit **off** choice: an old manually installed
+profile cannot silently reappear at the next login. The setting does not remove
+a manual file. A missing stable GPU/port/EDID binding disables live selection;
+a damaged selection is reported, not silently replaced by a different profile.
+
+## Manual configuration
+
+If no live selection has been confirmed for this device and port:
 
 1. Run `cutefish-displayctl list` and find the physical display. Use its
    connector name and the 64 lowercase hexadecimal characters after `edid:`
@@ -18,8 +76,7 @@ client profile protocol, a monitor calibration tool or an HDR output profile.
    ```
 3. Restart the compositor or reconnect the display so its output is created
    again. Remove the file and repeat that step to restore the normal path.
-   The compositor does not watch files, switch profiles during a frame,
-   select a file from an application, or send a filename over D-Bus.
+   The compositor does not watch these files or send a filename over D-Bus.
 
 No valid EDID identity means no association. Each mirrored output is processed
 separately. A different connector or a changed monitor identity requires a new

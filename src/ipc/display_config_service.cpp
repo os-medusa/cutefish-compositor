@@ -75,6 +75,10 @@ DisplayConfigService::DisplayConfigService(DisplayManager* manager,
                 if (m_object)
                     m_object->emitSignal("StateChanged", generation, revision);
             }));
+    m_subscriptions.push_back(m_manager->colorRevisionChanged.connect([this](uint64_t gen, uint64_t rev) {
+        if (m_object)
+            m_object->emitSignal("StateChanged", gen, rev);
+    }));
     m_subscriptions.push_back(m_controller->previewChanged.connect(
             [this](const std::string& token, int64_t deadline) {
                 if (m_object)
@@ -348,12 +352,18 @@ void DisplayConfigService::addMethods()
                         { "targetPeakLuminance",
                             state.peakLuminance ? Value(state.peakLuminance) : Value() },
                         { "outputEncoding", state.active ? "BT.2020 RGB / ST 2084 (PQ)" : "SDR" },
-                        { "iccSelectable", false } });
+                        });
+                    bool selectable = false;
                     if (m_readIcc) {
-                        if (auto icc = m_readIcc(output.sessionId))
+                        if (auto icc = m_readIcc(output.sessionId)) {
+                            selectable = bool(m_stageIcc) && icc->selectable && m_sessionActive()
+                                    && m_controller->canChangeOutputColorMode();
                             item.insert("sdrIcc", Value::object({{ "configured", icc->configured },
-                                { "active", icc->active }, { "status", std::move(icc->status) }}));
+                                { "active", icc->active }, { "status", std::move(icc->status) },
+                                { "previewing", icc->previewing }, { "previewPresented", icc->previewPresented }}));
+                        }
                     }
+                    item.insert("iccSelectable", selectable);
                     outputs.append(std::move(item));
                 }
             }
@@ -365,6 +375,32 @@ void DisplayConfigService::addMethods()
                 .serialize();
         },
         dbus::ArgumentNames { {}, { "json" } });
+    for (const bool clear : {false, true}) {
+        std::vector<std::string> inputs{"instance", "generation", "revision", "id"};
+        if (!clear)
+            inputs.push_back("profile");
+        m_object->addMethod(clear ? "PreviewClearOutputIcc" : "PreviewOutputIcc",
+                clear ? "stts" : "sttsh", "s", [this, clear](dbus::MethodCall &call) {
+            if (!authorizeWrite(call))
+                return;
+            std::string instance, id;
+            uint64_t generation = 0, revision = 0;
+            dbus::UnixFd descriptor;
+            const bool read = clear ? call.read(instance, generation, revision, id)
+                                    : call.read(instance, generation, revision, id, descriptor);
+            if (!read || id.empty() || (!clear && descriptor.fd() < 0)) {
+                call.replyError("org.freedesktop.DBus.Error.InvalidArgs", "Specify a display and a regular ICC file");
+                return;
+            }
+            const DisplayId display(id);
+            call.reply(m_controller->previewIcc({instance,generation,revision}, display,
+                    call.message().sender(), [this, display, clear, fd = descriptor.fd()](std::string &reason) {
+                if (!m_stageIcc) { reason = "Profile selection unavailable"; return std::shared_ptr<IccPreview>{}; }
+                // Native preparation duplicates the message FD before returning.
+                return m_stageIcc(display, fd, clear, reason);
+            }));
+        }, dbus::ArgumentNames{std::move(inputs), {"operationToken"}});
+    }
     m_object->addMethod(
         "PreviewOutputColor", "sttsbi", "s",
         [this](dbus::MethodCall &call) {

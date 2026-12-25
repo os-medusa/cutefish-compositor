@@ -20,6 +20,7 @@
 #include "render/dmabuf.h"
 #include "render/glass.h"
 #include "render/output_render_context.h"
+#include "render/alpha_mode.h"
 #include "render/presentation.h"
 #include "render/rounded_shape.h"
 #include "render/sync_fence.h"
@@ -117,12 +118,19 @@ public:
 
     bool colorManaged() const
     {
-        return m_outputContext.hasHdrContent || m_outputContext.colorMode == OutputColorMode::HdrPq;
+        return m_outputContext.requiresColorManagement();
     }
 
     // A property of the submitted layer, not of a reusable texture or buffer.
     ColorDescription sourceColorDescription() const { return m_sourceColorDescription; }
     void setSourceColorDescription(ColorDescription color) { m_sourceColorDescription = color; }
+    AlphaMode sourceAlphaMode() const { return m_sourceAlphaMode; }
+    void setSourceAlphaMode(AlphaMode mode) { m_sourceAlphaMode = mode; }
+    bool sourceRequiresManagedColor() const
+    {
+        return m_sourceColorDescription != ColorDescription{}
+                || m_sourceAlphaMode != AlphaMode::PremultipliedElectrical;
+    }
 
     base::PointF pixelAligned(const base::PointF &logical) const
     {
@@ -464,6 +472,7 @@ private:
     double m_rasterScale = 1;
     OutputRenderContext m_outputContext;
     ColorDescription m_sourceColorDescription;
+    AlphaMode m_sourceAlphaMode = AlphaMode::PremultipliedElectrical;
 
     struct CachedTextures {
         std::string key;

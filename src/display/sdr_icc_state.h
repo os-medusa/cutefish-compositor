@@ -12,6 +12,9 @@ struct SdrIccOutputSnapshot {
     bool configured = false;
     bool active = false;
     std::string status;
+    bool selectable = false;
+    bool previewing = false;
+    bool previewPresented = false;
 };
 
 } // namespace cutefish::display

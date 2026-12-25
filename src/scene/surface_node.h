@@ -136,7 +136,16 @@ public:
         if (m_colorDescription == description)
             return;
         m_colorDescription = description;
-        setColorTagged(description != render::ColorDescription{});
+        updateColorTag();
+        notifyChanged();
+    }
+
+    void setAlphaMode(render::AlphaMode mode)
+    {
+        if (m_alphaMode == mode)
+            return;
+        m_alphaMode = mode;
+        updateColorTag();
         notifyChanged();
     }
 
@@ -176,6 +185,12 @@ private:
     base::AffineTransform m_textureMapping;
     std::shared_ptr<render::Texture> m_texture;
     render::ColorDescription m_colorDescription;
+    render::AlphaMode m_alphaMode = render::AlphaMode::PremultipliedElectrical;
+    void updateColorTag()
+    {
+        setColorTagged(m_colorDescription != render::ColorDescription{}
+                       || m_alphaMode != render::AlphaMode::PremultipliedElectrical);
+    }
     std::shared_ptr<render::ScanoutBuffer> m_scanoutBuffer;
     render::SyncFence m_acquireFence;
     base::Rect m_blurRect;

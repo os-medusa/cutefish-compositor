@@ -52,6 +52,8 @@ public:
     using ReadSdrIcc = std::function<std::optional<SdrIccOutputSnapshot>(const DisplayId &)>;
     void setSdrIccReader(ReadSdrIcc read) { m_readIcc = std::move(read); }
 
+    using StageIcc = std::function<std::shared_ptr<IccPreview>(const DisplayId &, int, bool, std::string &)>;
+    void setSdrIccStager(StageIcc stage) { m_stageIcc = std::move(stage); }
     using ReadHdr = std::function<HdrOutputState(const DisplayId &)>;
     using WriteHdr = std::function<HdrRequestResult(const DisplayId &, bool)>;
 
@@ -77,6 +79,7 @@ private:
     SessionActive m_sessionActive;
     NightLightHandler m_nightLight;
     ReadSdrIcc m_readIcc;
+    StageIcc m_stageIcc;
     ReadHdr m_readHdr;
     WriteHdr m_writeHdr;
     std::string m_serviceName;

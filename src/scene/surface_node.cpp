@@ -134,9 +134,15 @@ void SurfaceNode::paint(render::Renderer &renderer, const base::Rect &absoluteGe
         struct RestoreSourceColor {
             render::Renderer &renderer;
             render::ColorDescription previous;
-            ~RestoreSourceColor() { renderer.setSourceColorDescription(previous); }
-        } restore {renderer, renderer.sourceColorDescription()};
+            render::AlphaMode previousAlpha;
+            ~RestoreSourceColor()
+            {
+                renderer.setSourceColorDescription(previous);
+                renderer.setSourceAlphaMode(previousAlpha);
+            }
+        } restore {renderer, renderer.sourceColorDescription(), renderer.sourceAlphaMode()};
         renderer.setSourceColorDescription(m_colorDescription);
+        renderer.setSourceAlphaMode(m_alphaMode);
         if (m_contentShape) {
             const auto region = *m_contentShape & base::Region(base::Rect(base::Point(), absoluteGeometry.size()));
             for (const auto &rect : region) {

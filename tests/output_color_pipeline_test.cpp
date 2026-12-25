@@ -76,4 +76,22 @@ TEST(OutputColorPipeline, UnknownDomainIsNeverAUsableRequest)
     EXPECT_EQ(compileOutputColor({unknown, kWarm.gains}, kAll).path, OutputColorPath::Unsupported);
 }
 
+TEST(OutputColorPipeline, OnlyAnExplicitPairedNightLightIntentCanTintHdr)
+{
+    EXPECT_TRUE(supportsHdrOutputColor({}));
+    EXPECT_FALSE(supportsHdrOutputColor(kWarm));
+    const auto request = nightLightRequest(.5);
+    ASSERT_TRUE(supportsHdrOutputColor(request));
+    EXPECT_FLOAT_EQ(request.gains.green, .75f);
+    EXPECT_FLOAT_EQ(request.gains.blue, .5f);
+    EXPECT_EQ(compileOutputColor(request, kAll).path, OutputColorPath::Ctm);
+    for (double invalid : {-1., 2., std::numeric_limits<double>::quiet_NaN()}) {
+        EXPECT_FALSE(isSupportedOutputColorRequest(nightLightRequest(invalid)));
+        EXPECT_FALSE(supportsHdrOutputColor(nightLightRequest(invalid)));
+    }
+    auto forged = request;
+    forged.gains.red = .8f;
+    EXPECT_FALSE(supportsHdrOutputColor(forged));
+}
+
 } // namespace

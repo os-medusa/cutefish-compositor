@@ -14,7 +14,7 @@ namespace cutefish::render {
 
 inline bool requiresColorManagement(const OutputRenderContext &context)
 {
-    return context.hasHdrContent || context.colorMode == OutputColorMode::HdrPq;
+    return context.requiresColorManagement();
 }
 
 inline float workingReferenceWhite(const OutputRenderContext &context)
@@ -50,7 +50,11 @@ inline bool resolveWorkingColor(const GlProgram &program, GLuint texture, const 
     glUniform1i(program.uniform("uTexture"), 0);
     glUniform1f(program.uniform("uPqOutput"), pq ? 1.0f : 0.0f);
     glUniform1f(program.uniform("uPeak"), peak);
+    glUniform1f(program.uniform("uLuminanceGain"), float(context.presentationLuminance.factor()));
     glUniform3f(program.uniform("uOutputGains"), gains.red, gains.green, gains.blue);
+    const auto hdrGains = hdr::nightLightGains(pq ? context.hdrNightLightStrength : 0.);
+    glUniform3f(program.uniform("uHdrNightLightGains"), float(hdrGains[0]),
+                float(hdrGains[1]), float(hdrGains[2]));
     glActiveTexture(GL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, texture);
     glVertexAttribPointer(GlProgram::kPositionAttribute, 2, GL_FLOAT, GL_FALSE, 0, positions);

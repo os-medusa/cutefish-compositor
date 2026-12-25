@@ -12,6 +12,7 @@
 #include <string>
 #include "base/geometry.h"
 #include "render/color_description.h"
+#include "render/luminance_gain.h"
 
 namespace cutefish::render {
 
@@ -27,6 +28,18 @@ struct OutputRenderContext {
     float peakLuminance = 1000.0f; // cd/m²
     float referenceWhite = 203.0f; // cd/m² for SDR graphics on an HDR output
     bool hasHdrContent = false; // Non-default descriptions also need managed composition on SDR.
+    // Display-only comfort effect, ignored for SDR and capture.
+    // App image descriptions and working reference white remain unchanged.
+    float hdrNightLightStrength = 0.f;
+    // A private display-referred transform; set only on presented contexts.
+    // Content/reference-white metadata and retained working textures remain undimmed.
+    LuminanceGain presentationLuminance {};
+
+    bool requiresColorManagement() const
+    {
+        return hasHdrContent || colorMode == OutputColorMode::HdrPq
+                || !presentationLuminance.isIdentity();
+    }
 };
 
 } // namespace cutefish::render

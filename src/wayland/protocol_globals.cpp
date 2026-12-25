@@ -18,6 +18,7 @@
 #include "wayland/protocols/main_menu.h"
 #include "wayland/protocols/cursor_shape.h"
 #include "wayland/protocols/color_management.h"
+#include "wayland/protocols/color_representation.h"
 #include "wayland/protocols/cutefish_computer_control.h"
 #include "wayland/protocols/cutefish_shell.h"
 #include "wayland/protocols/data_control.h"
@@ -91,6 +92,13 @@ bool ProtocolGlobals::registerColorManagement(bool windowsScRgb)
     if (!m_colorManagementGlobal && colorManagementProtocolAvailable())
         m_colorManagementGlobal.reset(createColorManagerGlobal(m_deps.server->display(), windowsScRgb));
     return m_colorManagementGlobal != nullptr;
+}
+
+bool ProtocolGlobals::registerColorRepresentation(const render::DmaBufFormats &formats)
+{
+    if (!m_colorRepresentationGlobal && colorRepresentationProtocolAvailable())
+        m_colorRepresentationGlobal.reset(createColorRepresentationGlobal(m_deps.server->display(), formats));
+    return m_colorRepresentationGlobal != nullptr;
 }
 
 bool ProtocolGlobals::registerCoreGlobals()
@@ -335,6 +343,7 @@ void ProtocolGlobals::sceneChanged()
 void ProtocolGlobals::shutdown()
 {
     m_colorManagementGlobal.reset();
+    m_colorRepresentationGlobal.reset();
     if (m_privileged && m_dataControl) {
         m_privileged->removeRestrictedGlobal(m_dataControl->extGlobal());
         m_privileged->removeRestrictedGlobal(m_dataControl->wlrGlobal());

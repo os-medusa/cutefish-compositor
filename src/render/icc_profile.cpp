@@ -1,6 +1,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the LICENSE file.
 #include "render/icc_profile.h"
+#include "base/hash.h"
 
 #include <algorithm>
 #include <array>
@@ -8,6 +9,8 @@
 #include <cmath>
 #include <cstring>
 #include <fcntl.h>
+#include <filesystem>
+#include <atomic>
 #include <memory>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -93,6 +96,103 @@ std::string iccProfilePath(const std::string &dir, std::string_view connector, s
     return dir + "/color-profiles/" + std::string(connector) + '-' + std::string(key) + ".icc";
 }
 
+std::string iccSelectionPath(const std::string &dir, std::string_view device,
+                             std::string_view port, std::string_view key)
+{
+    // The literal PCI/platform sysfs path is never exported; NUL separates
+    // components without producing a path that can be interpreted by the OS.
+    if (iccProfilePath(dir, "display", key).empty() || device.empty() || port.empty()
+        || device.starts_with("/dev/") || device.size() > 4096 || port.size() > 512
+        || device.find('\0') != device.npos || port.find('\0') != port.npos)
+        return {};
+    const std::string identity = std::string(device) + '\0' + std::string(port);
+    return dir + "/color-profiles/" + std::string(key) + "-" + base::CryptographicHash::hashHex(
+            identity, base::CryptographicHash::Algorithm::Sha256) + ".selection";
+}
+
+bool iccCompilerAvailable()
+{
+#ifdef CUTEFISH_HAVE_LCMS2
+    return true;
+#else
+    return false;
+#endif
+}
+
+std::optional<std::vector<uint8_t>> snapshotIccFd(int fd, std::string &why)
+{
+    struct stat st{};
+    if (fd < 0 || fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 132
+        || static_cast<uint64_t>(st.st_size) > maxProfileBytes) {
+        why = "Profile must be a regular ICC file of at most 4 MiB";
+        return std::nullopt;
+    }
+    std::vector<uint8_t> bytes(static_cast<size_t>(st.st_size));
+    for (size_t pos = 0; pos < bytes.size();) {
+        const ssize_t n = pread(fd, bytes.data() + pos, bytes.size() - pos, off_t(pos));
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0) { why = "Profile snapshot failed"; return std::nullopt; }
+        pos += size_t(n);
+    }
+    why.clear();
+    return bytes;
+}
+
+bool persistIccProfile(const std::string &path, std::span<const uint8_t> data, std::string &why)
+{
+    namespace fs = std::filesystem;
+    why = "Could not save the display profile";
+    if (path.empty() || data.size() > maxProfileBytes)
+        return false;
+    const fs::path target(path), parent = target.parent_path();
+    const std::string name = target.filename().string();
+    std::error_code ec;
+    fs::create_directories(parent.parent_path(), ec);
+    if (ec || (mkdir(parent.c_str(), 0700) < 0 && errno != EEXIST))
+        return false;
+    Fd dir{open(parent.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_DIRECTORY)};
+    struct stat st{};
+    if (dir.value < 0 || fstat(dir.value, &st) < 0 || st.st_uid != geteuid() || (st.st_mode & 0022))
+        return false;
+    if (fstatat(dir.value, name.c_str(), &st, AT_SYMLINK_NOFOLLOW) == 0) {
+        if (!S_ISREG(st.st_mode) || st.st_uid != geteuid())
+            return false;
+    } else if (errno != ENOENT) {
+        return false;
+    }
+    if (data.empty()) {
+        if (unlinkat(dir.value, name.c_str(), 0) < 0 && errno != ENOENT)
+            return false;
+    } else {
+        static std::atomic<uint64_t> sequence{0};
+        const auto tmp = ".icc-pending-" + std::to_string(getpid()) + "-" + std::to_string(++sequence);
+        Fd out{openat(dir.value, tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600)};
+        if (out.value < 0)
+            return false;
+        struct Cleanup {
+            int d; const std::string &n; bool armed = true;
+            ~Cleanup() { if (armed) unlinkat(d, n.c_str(), 0); }
+        } cleanup{dir.value, tmp};
+        for (size_t pos = 0; pos < data.size();) {
+            const ssize_t n = write(out.value, data.data() + pos, data.size() - pos);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                return false;
+            pos += size_t(n);
+        }
+        if (fsync(out.value) < 0 || renameat(dir.value, tmp.c_str(), dir.value, name.c_str()) < 0)
+            return false;
+        cleanup.armed = false;
+    }
+    // A successful rename/unlink is the visibility commit point: never report
+    // a failed switch after the pathname already changed.
+    (void)fsync(dir.value);
+    why.clear();
+    return true;
+}
+
 std::optional<IccLut> loadIccProfile(const std::string &path, std::string &why)
 {
     why.clear();
@@ -104,24 +204,44 @@ std::optional<IccLut> loadIccProfile(const std::string &path, std::string &why)
             why = "cannot open configured profile";
         return std::nullopt;
     }
-    struct stat st{};
-    if (fstat(fd.value, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 132
-        || static_cast<uint64_t>(st.st_size) > maxProfileBytes) {
-        why = "profile must be a regular ICC file of at most 4 MiB";
-        return std::nullopt;
-    }
-    std::vector<uint8_t> file(static_cast<size_t>(st.st_size));
-    for (size_t pos = 0; pos < file.size();) {
-        const ssize_t n = read(fd.value, file.data() + pos, file.size() - pos);
-        if (n < 0 && errno == EINTR)
-            continue;
-        if (n <= 0) {
-            why = "profile read failed";
+    auto bytes = snapshotIccFd(fd.value, why);
+    return bytes ? compileIccProfile(*bytes, why) : std::nullopt;
+}
+
+bool saveIccSelection(const std::string &path, std::span<const uint8_t> bytes, bool clear,
+                      std::string &why)
+{
+    constexpr std::array<uint8_t, 4> off{'o','f','f','\n'};
+    if (!clear && bytes.empty()) { why = "No staged profile"; return false; }
+    return persistIccProfile(path, clear ? std::span<const uint8_t>(off) : bytes, why);
+}
+
+std::optional<IccLut> loadIccSelection(const std::string &selection, const std::string &manual,
+                                       bool &configured, std::string &why)
+{
+    why.clear();
+    configured = false;
+    if (!selection.empty()) {
+        Fd fd{open(selection.c_str(), O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)};
+        if (fd.value >= 0) {
+            struct stat st{};
+            char marker[4]{};
+            if (fstat(fd.value, &st) == 0 && S_ISREG(st.st_mode) && st.st_size == 4
+                && pread(fd.value, marker, 4, 0) == 4 && !std::memcmp(marker, "off\n", 4))
+                return std::nullopt;
+            configured = true;
+            auto bytes = snapshotIccFd(fd.value, why);
+            return bytes ? compileIccProfile(*bytes, why) : std::nullopt;
+        }
+        if (errno != ENOENT) {
+            configured = true;
+            why = "Cannot open saved display profile selection";
             return std::nullopt;
         }
-        pos += static_cast<size_t>(n);
     }
-    return compileIccProfile(file, why);
+    auto lut = loadIccProfile(manual, why);
+    configured = lut.has_value() || !why.empty();
+    return lut;
 }
 
 std::optional<IccLut> compileIccProfile(std::span<const uint8_t> file, std::string &why)

@@ -517,6 +517,8 @@ std::unique_ptr<Texture> EglRenderer::captureTransitionTexture(EglRenderTarget *
     context.nativeContentRect = base::Rect(size);
     context.transform = 0;
     context.colorMode = OutputColorMode::Sdr;
+    context.hdrNightLightStrength = 0.f; // Viewing adjustments must not reach an independent capture.
+    context.presentationLuminance = {};
     context.hasHdrContent = true;
 
     // Only a geometry anchor for scene draw methods; the pass binds its own
@@ -772,6 +774,20 @@ bool EglRenderer::repaints(const base::Rect &logical) const
     if (!m_current || capturing || !m_repaint)
         return true;
     return m_repaint->intersects(physicalDamage(logical, outputContext(), m_current->size()));
+}
+
+bool EglRenderer::canStageIcc(const base::Size &size) const
+{
+    if (!iccCompilerAvailable() || size.isEmpty() || size.area() > 64LL * 1024 * 1024)
+        return false;
+    ScopedEglCurrent current(*m_context);
+    if (!current.valid())
+        return false;
+    GLint limit = 0, range[2]{}, precision = 0;
+    glGetIntegerv(GL_MAX_TEXTURE_SIZE, &limit);
+    glGetShaderPrecisionFormat(GL_FRAGMENT_SHADER, GL_HIGH_FLOAT, range, &precision);
+    return precision >= 16 && limit >= IccLut::edge * IccLut::edge
+            && size.width() <= limit && size.height() <= limit;
 }
 
 std::unique_ptr<IccDisplayPass> EglRenderer::createIccPass(const IccLut &lut, const base::Size &size)

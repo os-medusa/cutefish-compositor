@@ -13,6 +13,7 @@
 #include "base/timer.h"
 
 #include "display/display_configurator.h"
+#include "display/icc_preview.h"
 #include "display/display_manager.h"
 #include "display/display_preferences.h"
 
@@ -24,6 +25,7 @@ public:
     explicit DisplayConfigurationController(DisplayManager *manager,
                                             NativeDisplayDelegate *delegate,
                                             DisplayPreferences preferences = DisplayPreferences());
+    ~DisplayConfigurationController();
     DisplayConfigurationController(const DisplayConfigurationController &) = delete;
     DisplayConfigurationController &operator=(const DisplayConfigurationController &) = delete;
 
@@ -31,6 +33,9 @@ public:
     // A zero timeout commits and persists immediately, without a preview.
     std::string apply(const DisplayConfiguration &request, const std::string &owner,
                       int timeoutMs = 15000);
+    using PrepareIcc = std::function<std::shared_ptr<IccPreview>(std::string &)>;
+    std::string previewIcc(const DisplayConfigurationBase &base, const DisplayId &id,
+                           const std::string &owner, PrepareIcc prepare, int timeoutMs = 15000);
     std::string confirm(const std::string &previewToken, const std::string &owner);
     std::string revert(const std::string &previewToken, const std::string &owner);
     std::string setPower(const std::vector<DisplayId> &displays,
@@ -40,10 +45,10 @@ public:
 
     std::optional<AppliedConfiguration> recoveryState() const
     {
-        return m_preview ? std::optional(m_preview->rollbackApplied) : m_manager->applied();
+        return m_preview && !m_preview->icc ? std::optional(m_preview->rollbackApplied) : m_manager->applied();
     }
 
-    void setTopologyPending(bool pending) { m_topologyPending = pending; }
+    void setTopologyPending(bool pending);
 
     bool busy() const { return m_operationActive; }
 
@@ -56,7 +61,7 @@ public:
     std::optional<DisplayConfiguration> currentRequest() const;
     std::string previewToken() const;
 
-    int64_t previewDeadlineMs() const { return m_preview ? m_preview->deadlineMs : 0; }
+    int64_t previewDeadlineMs() const { return m_preview && m_preview->pendingIcc.empty() ? m_preview->deadlineMs : 0; }
 
     // The operation's token and its result.
     base::Signal<const std::string &, const ConfigurationResult &> operationFinished;
@@ -72,6 +77,9 @@ private:
         DisplayConfiguration rollbackRequest;
         AppliedConfiguration rollbackApplied;
         int64_t deadlineMs = 0;
+        std::shared_ptr<IccPreview> icc;
+        std::string pendingIcc;
+        std::string revertingIcc;
     };
 
     static AppliedConfiguration makeApplied(const HardwareSnapshot &hardware,
@@ -84,6 +92,8 @@ private:
     std::string startRevert(DisplayErrorCode reason, std::string message,
                      std::string failedOperation = {});
 
+    void finishIccRevert(const std::string &previewToken, const std::string &operation,
+                         bool restored, bool failedOpen, DisplayErrorCode reason, std::string message);
     DisplayManager *m_manager = nullptr;
     NativeDisplayDelegate *m_delegate = nullptr;
     DisplayConfigurator m_configurator;
@@ -94,6 +104,7 @@ private:
     bool m_operationActive = false;
     bool m_topologyPending = false;
     uint64_t m_hardwareEpoch = 0;
+    std::shared_ptr<int> m_iccLifetime = std::make_shared<int>(0);
 };
 
 } // namespace cutefish::display

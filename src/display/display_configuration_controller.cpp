@@ -59,10 +59,32 @@ DisplayConfigurationController::DisplayConfigurationController(DisplayManager *m
 {
     m_previewTimer.setSingleShot(true);
     m_previewTimer.onTimeout = [this] {
+        if (m_preview && !m_preview->revertingIcc.empty()) {
+            const auto preview = m_preview->token, operation = m_preview->revertingIcc;
+            finishIccRevert(preview, operation, false, false, DisplayErrorCode::RevertFailed, "Display profile restoration timed out");
+            return;
+        }
         startRevert(DisplayErrorCode::Cancelled, "Display preview timed out");
     };
     m_hardwareInvalidated = m_delegate->hardwareInvalidated.connect(
             [this](uint64_t generation) { hardwareInvalidated(generation); });
+}
+
+DisplayConfigurationController::~DisplayConfigurationController()
+{
+    m_iccLifetime.reset();
+    m_previewTimer.stop();
+    if (m_preview && m_preview->icc && m_preview->revertingIcc.empty()) {
+        m_preview->icc->invalidated = {};
+        m_preview->icc->switchTo(true, [](bool) {});
+    }
+}
+
+void DisplayConfigurationController::setTopologyPending(bool pending)
+{
+    m_topologyPending = pending;
+    if (pending && m_preview && m_preview->icc)
+        startRevert(DisplayErrorCode::StaleConfiguration, "Display topology is changing");
 }
 
 std::string DisplayConfigurationController::nextToken(const char *prefix) const
@@ -231,10 +253,95 @@ std::string DisplayConfigurationController::apply(const DisplayConfiguration &re
     return operationToken;
 }
 
+std::string DisplayConfigurationController::previewIcc(const DisplayConfigurationBase &base,
+        const DisplayId &id, const std::string &owner, PrepareIcc prepare, int timeoutMs)
+{
+    const auto operation = nextToken("icc");
+    auto fail = [&](DisplayErrorCode code, std::string message) {
+        operationFinished(operation, {false, false, {code, std::move(message), {id}}, std::nullopt});
+        return operation;
+    };
+    if (!canChangeOutputColorMode())
+        return fail(DisplayErrorCode::Busy, "A display transaction is active");
+    const auto &hw = m_manager->hardware();
+    const auto &state = m_manager->applied();
+    if (!hw || !state || state->compositorInstanceId != hw->compositorInstanceId
+        || state->topologyGeneration != hw->topologyGeneration || base.compositorInstanceId != hw->compositorInstanceId
+        || base.topologyGeneration != hw->topologyGeneration || base.appliedRevision != state->revision)
+        return fail(DisplayErrorCode::StaleConfiguration, "Display state changed");
+    if (!snapshotForId(*hw, id) || owner.empty() || !prepare)
+        return fail(DisplayErrorCode::Unavailable, "No eligible physical display");
+    std::string error;
+    auto native = prepare(error);
+    if (!native)
+        return fail(DisplayErrorCode::UnsupportedProperty, std::move(error));
+    Preview transaction;
+    transaction.token = nextToken("icc-preview");
+    transaction.owner = owner;
+    transaction.rollbackApplied = *state;
+    transaction.icc = native;
+    transaction.pendingIcc = operation;
+    const auto token = transaction.token;
+    const auto life = std::weak_ptr(m_iccLifetime);
+    native->invalidated = [this, token, life] {
+        if (!life.expired() && m_preview && m_preview->token == token)
+            startRevert(DisplayErrorCode::Cancelled, "Display profile route invalidated");
+    };
+    m_preview = std::move(transaction);
+    // Bound the wait for first actual presentation as well as the visible preview.
+    const auto duration = std::chrono::milliseconds(std::clamp(timeoutMs, 1, 30000));
+    m_previewTimer.start(duration);
+    native->switchTo(false, [this, operation, token, life, duration](bool presented) {
+        if (life.expired() || !m_preview || m_preview->token != token
+            || m_preview->pendingIcc != operation || !m_preview->revertingIcc.empty())
+            return;
+        if (!presented) {
+            const auto &why = m_preview->icc->failure;
+            startRevert(DisplayErrorCode::CommitFailed, why.empty() ? "Display profile was not presented" : why);
+            return;
+        }
+        m_preview->pendingIcc.clear();
+        m_preview->deadlineMs = std::chrono::duration_cast<std::chrono::milliseconds>(
+                std::chrono::system_clock::now().time_since_epoch() + duration).count();
+        if (!m_manager->advanceColorRevision(m_preview->rollbackApplied.topologyGeneration)) {
+            m_preview->pendingIcc = operation;
+            startRevert(DisplayErrorCode::StaleConfiguration, "Display state changed during profile presentation");
+            return;
+        }
+        if (!m_preview || m_preview->token != token || !m_preview->revertingIcc.empty())
+            return;
+        m_previewTimer.start(duration);
+        previewChanged(token, m_preview->deadlineMs);
+        operationFinished(operation, {true, false, {}, m_manager->applied()});
+    });
+    return operation;
+}
+
+void DisplayConfigurationController::finishIccRevert(const std::string &token,
+        const std::string &operation, bool restored, bool failedOpen, DisplayErrorCode reason, std::string message)
+{
+    if (!m_preview || m_preview->token != token || m_preview->revertingIcc != operation)
+        return;
+    m_previewTimer.stop();
+    const auto generation = m_preview->rollbackApplied.topologyGeneration;
+    const bool wasPublished = m_preview->pendingIcc.empty();
+    m_preview.reset();
+    if (wasPublished && restored)
+        m_manager->advanceColorRevision(generation);
+    m_operationActive = false;
+    previewChanged({}, 0);
+    const auto code = !restored ? DisplayErrorCode::RevertFailed
+                                : failedOpen ? reason : DisplayErrorCode::None;
+    operationFinished(operation, {restored && !failedOpen, false,
+            {code, !restored ? "Previous selection restored locally; presentation unconfirmed"
+                             : failedOpen ? std::move(message) : std::string(), {}}, m_manager->applied()});
+}
+
 std::string DisplayConfigurationController::confirm(const std::string &token, const std::string &owner)
 {
     const std::string operationToken = nextToken("confirm");
-    if (!m_preview || m_preview->token != token || m_preview->owner != owner) {
+    if (!m_preview || m_preview->token != token || m_preview->owner != owner
+        || !m_preview->pendingIcc.empty()) {
         operationFinished(operationToken,
                                {false,
                                 false,
@@ -253,6 +360,27 @@ std::string DisplayConfigurationController::confirm(const std::string &token, co
         return operationToken;
     }
     DisplayError error;
+    if (m_preview->icc) {
+        const auto &hw = m_manager->hardware();
+        if (m_topologyPending || m_manager->isPublishing() || !hw || !m_manager->applied()
+            || hw->topologyGeneration != m_preview->rollbackApplied.topologyGeneration) {
+            startRevert(DisplayErrorCode::StaleConfiguration, "Display changed before confirmation", operationToken);
+            return operationToken;
+        }
+        std::string message;
+        // The display participant revalidates its hardware identity, epoch and
+        // displayed buffer. Keep the owner-bound timer/token on disk failure.
+        m_operationActive = true;
+        if (!m_preview->icc->persist(message)) {
+            finish(operationToken, {false, false, {DisplayErrorCode::PersistenceFailed, std::move(message), {}}, std::nullopt});
+            return operationToken;
+        }
+        m_previewTimer.stop();
+        m_preview.reset();
+        previewChanged({}, 0);
+        finish(operationToken, {true, false, {}, m_manager->applied()});
+        return operationToken;
+    }
     if (!m_manager->hardware()
         || !m_preferences.save(*m_manager->hardware(), m_preview->requested, &error)) {
         finish(operationToken, {false, false, error, std::nullopt});
@@ -292,6 +420,23 @@ std::string DisplayConfigurationController::startRevert(DisplayErrorCode reason,
     if (!m_preview || m_operationActive)
         return {};
     m_previewTimer.stop();
+    if (m_preview->icc) {
+        const std::string token = m_preview->token;
+        const auto operation = !failedOperation.empty() ? failedOperation
+                : !m_preview->pendingIcc.empty() ? m_preview->pendingIcc : nextToken("icc-revert");
+        const bool failedOpen = !failedOperation.empty() || !m_preview->pendingIcc.empty();
+        auto native = m_preview->icc; // switchTo may complete synchronously.
+        native->invalidated = {};
+        m_preview->revertingIcc = operation;
+        m_operationActive = true;
+        m_previewTimer.start(std::chrono::milliseconds(3000));
+        native->switchTo(true, [this, life = std::weak_ptr(m_iccLifetime), token, operation,
+                             failedOpen, reason, message = std::move(message)](bool restored) mutable {
+            if (!life.expired())
+                finishIccRevert(token, operation, restored, failedOpen, reason, std::move(message));
+        });
+        return operation;
+    }
     const std::string operationToken =
             failedOperation.empty() ? nextToken("revert") : failedOperation;
     Preview preview = *m_preview;
@@ -366,6 +511,10 @@ void DisplayConfigurationController::ownerDisconnected(const std::string &owner)
 void DisplayConfigurationController::hardwareInvalidated(uint64_t)
 {
     ++m_hardwareEpoch;
+    if (m_preview && m_preview->icc) {
+        startRevert(DisplayErrorCode::StaleConfiguration, "Display topology changed during profile preview");
+        return;
+    }
     m_previewTimer.stop();
     if (m_preview) {
         m_preview.reset();
@@ -375,7 +524,7 @@ void DisplayConfigurationController::hardwareInvalidated(uint64_t)
 
 std::string DisplayConfigurationController::previewToken() const
 {
-    return m_preview ? m_preview->token : std::string();
+    return m_preview && m_preview->pendingIcc.empty() ? m_preview->token : std::string();
 }
 
 AppliedConfiguration

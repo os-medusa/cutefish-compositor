@@ -155,6 +155,16 @@ bool DrmCursor::upload()
     return true;
 }
 
+bool DrmCursor::hideForComposition()
+{
+    // A previous legacy hide/upload can fail after the logical flag was
+    // cleared. Require a new driver acknowledgment before abandoning the plane.
+    if (!m_device->setCursor(m_crtcId, 0, base::Size(-1, -1), base::Point()))
+        return false;
+    m_visible = m_uploadDeferred = m_moveDeferred = false;
+    return true;
+}
+
 void DrmCursor::hide()
 {
     m_uploadDeferred = false;

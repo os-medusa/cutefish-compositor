@@ -46,8 +46,7 @@ void NightLight::animateTo(double strength, std::chrono::milliseconds duration)
 
 render::OutputColorRequest NightLight::requestFor(double strength)
 {
-    return {render::ColorDomain::OutputEncoded,
-            {1.0f, float(1.0 - 0.5 * strength), float(1.0 - strength)}};
+    return render::nightLightRequest(strength);
 }
 
 void NightLight::step()

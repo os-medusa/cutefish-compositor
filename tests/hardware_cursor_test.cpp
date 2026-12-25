@@ -132,6 +132,23 @@ TEST_F(DrmCursorTest, AnImageIsUploadedWithItsHotspot)
     EXPECT_EQ(m_device->cursorHotspot, base::Point(5, 3));
 }
 
+TEST_F(DrmCursorTest, IccCompositionHandoffNeedsDriverHideEvenAfterAnUnacknowledgedLegacyHide)
+{
+    auto cursor = backend::DrmCursor::create(m_device.get(), kCrtcId);
+    ASSERT_TRUE(cursor);
+    const cutefish::base::Size size(4, 4);
+    const auto pixels = opaquePixels(size);
+    ASSERT_TRUE(cursor->setImage(pixels.data(), size, 16, {}));
+    m_device->setCursorFails = true;
+    cursor->hide();
+    ASSERT_FALSE(cursor->isVisible());
+    EXPECT_NE(m_device->cursorHandle, 0u);
+    EXPECT_FALSE(cursor->hideForComposition());
+    m_device->setCursorFails = false;
+    EXPECT_TRUE(cursor->hideForComposition());
+    EXPECT_EQ(m_device->cursorHandle, 0u);
+}
+
 TEST_F(DrmCursorTest, TheHotspotIsSubtractedFromThePointerPosition)
 {
     auto cursor = backend::DrmCursor::create(m_device.get(), kCrtcId);

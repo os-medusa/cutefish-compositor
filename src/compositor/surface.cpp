@@ -436,8 +436,16 @@ void Surface::abandonUnsubmittedPresentation(const render::PresentationSubmissio
         m_node->setPresentationContent(nullptr);
 }
 
+bool Surface::pendingCommitHasContents() const
+{
+    // Submitted state, not merely the onscreen state: synchronized children
+    // and commits waiting for acquire fences may already have a buffer queued.
+    return m_pending.buffer ? !m_pending.buffer->size.isEmpty() : m_lastSubmittedHasContents;
+}
+
 void Surface::commit()
 {
+    m_lastSubmittedHasContents = pendingCommitHasContents();
     const auto alive = m_lifetime;
     auto request = std::make_unique<CommitRequest>();
     request->sequence = ++s_commitSequence;
@@ -664,7 +672,8 @@ void Surface::applyCachedState()
     m_state.damage = damageRegion();
     m_state.bufferDamage = {};
     const base::Size oldSize = contentSize();
-    const bool colorsChanged = colorDescription() != m_cached.basicState.colorDescription;
+    const bool colorsChanged = colorDescription() != m_cached.basicState.colorDescription
+            || alphaMode() != m_cached.basicState.alphaMode;
     const bool mappingChanged = m_state.basicState.crop != m_cached.basicState.crop
             || m_state.basicState.viewport != m_cached.basicState.viewport
             || m_state.basicState.bufferScale != m_cached.basicState.bufferScale
@@ -751,6 +760,7 @@ void Surface::applyCachedState()
     if (m_node) {
         m_node->setGeometry(base::Rect(m_position, contentSize()));
         m_node->setColorDescription(colorDescription());
+        m_node->setAlphaMode(alphaMode());
         // The opaque region can change without the buffer, so it is applied
         // here rather than at upload.
         m_node->setOpaque(isFullyOpaque());

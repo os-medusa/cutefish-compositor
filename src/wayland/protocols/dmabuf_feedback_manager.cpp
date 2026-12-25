@@ -195,12 +195,12 @@ public:
         , m_feedback(std::move(feedback))
     {
         m_surface->addSurfaceObserver(this);
-        m_managed = m_surface->colorDescription() != render::ColorDescription{};
+        m_managed = m_surface->requiresManagedColor();
     }
 
     void onSurfaceColorDescriptionChanged(compositor::Surface* surface) override
     {
-        const bool managed = surface->colorDescription() != render::ColorDescription{};
+        const bool managed = surface->requiresManagedColor();
         if (m_managed == managed)
             return;
         m_managed = managed;

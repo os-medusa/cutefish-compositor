@@ -93,6 +93,14 @@ if(CUTEFISH_ENABLE_COLOR_MANAGEMENT AND EXISTS "${CUTEFISH_COLOR_MANAGEMENT_XML}
     set(CUTEFISH_HAVE_COLOR_MANAGEMENT ON)
     cutefish_wayland_protocol(color-management-v1 ${CUTEFISH_COLOR_MANAGEMENT_XML})
 endif()
+# Keep the RGB-only implementation optional on older protocol packages.
+set(CUTEFISH_COLOR_REPRESENTATION_XML
+    ${WAYLAND_PROTOCOLS_DATADIR}/staging/color-representation/color-representation-v1.xml)
+option(CUTEFISH_ENABLE_COLOR_REPRESENTATION "Build optional Wayland color representation" ON)
+if(CUTEFISH_ENABLE_COLOR_REPRESENTATION AND EXISTS "${CUTEFISH_COLOR_REPRESENTATION_XML}")
+    set(CUTEFISH_HAVE_COLOR_REPRESENTATION ON)
+    cutefish_wayland_protocol(color-representation-v1 ${CUTEFISH_COLOR_REPRESENTATION_XML})
+endif()
 cutefish_wayland_protocol(fractional-scale-v1
     ${WAYLAND_PROTOCOLS_DATADIR}/staging/fractional-scale/fractional-scale-v1.xml)
 cutefish_wayland_protocol(xdg-output-unstable-v1
@@ -185,6 +193,7 @@ add_library(cutefish-protocols STATIC
     ${primary-selection-unstable-v1_SOURCES}
     ${presentation-time_SOURCES}
     ${color-management-v1_SOURCES}
+    ${color-representation-v1_SOURCES}
     ${viewporter_SOURCES}
     ${fractional-scale-v1_SOURCES}
     ${xdg-output-unstable-v1_SOURCES}
@@ -204,6 +213,10 @@ target_include_directories(cutefish-protocols PUBLIC ${CUTEFISH_PROTOCOL_DIR})
 if(CUTEFISH_HAVE_COLOR_MANAGEMENT)
     set_source_files_properties(src/wayland/protocols/color_management.cpp
         PROPERTIES COMPILE_DEFINITIONS CUTEFISH_HAVE_COLOR_MANAGEMENT)
+endif()
+if(CUTEFISH_HAVE_COLOR_REPRESENTATION)
+    set_source_files_properties(src/wayland/protocols/color_representation.cpp
+        PROPERTIES COMPILE_DEFINITIONS CUTEFISH_HAVE_COLOR_REPRESENTATION)
 endif()
 target_link_libraries(cutefish-protocols PUBLIC PkgConfig::WaylandServer)
 set_target_properties(cutefish-protocols PROPERTIES POSITION_INDEPENDENT_CODE ON)
@@ -375,6 +388,8 @@ add_library(cutefish-compositor-core STATIC
     src/wayland/protocols/wp_viewporter.h
     src/wayland/protocols/color_management.cpp
     src/wayland/protocols/color_management.h
+    src/wayland/protocols/color_representation.cpp
+    src/wayland/protocols/color_representation.h
     src/compositor/surface.cpp
     src/compositor/surface.h
     src/compositor/menu_model.h
@@ -866,6 +881,7 @@ add_library(cutefish-backend STATIC
     src/backend/drm/scanout_controller.h
     src/backend/drm/drm_framebuffer.cpp
     src/backend/drm/drm_framebuffer.h
+    src/backend/drm/drm_output_icc.cpp
     src/backend/drm/drm_output.cpp
     src/backend/drm/drm_output.h
     src/backend/drm/drm_properties.cpp

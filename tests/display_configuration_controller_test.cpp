@@ -8,6 +8,7 @@
 #include <gtest/gtest.h>
 
 #include <deque>
+#include <map>
 #include <filesystem>
 
 
@@ -401,5 +402,75 @@ TEST(DisplayConfigurationController, RejectsOutOfRangeWhiteBeforeNativeWork)
         EXPECT_EQ(fixture.delegate.configureCount(), 0);
         EXPECT_EQ(fixture.manager.applied()->revision, 7u);
         EXPECT_TRUE(fixture.controller->previewToken().empty());
+    }
+}
+
+TEST(DisplayIccPreview, OnlyPresentedOwnerPreviewMayPersistAndTransactionsExcludeOtherChanges)
+{
+    Fixture f;
+    auto &ctl = *f.controller;
+    auto tx = std::make_shared<display::IccPreview>();
+    display::IccPreview::Done show, restore;
+    tx->switchTo = [&](bool r, auto done) { (r ? restore : show) = std::move(done); };
+    int saved = 0;
+    tx->persist = [&](std::string &) { ++saved; return true; };
+    std::map<std::string,display::ConfigurationResult> results;
+    auto subscription = ctl.operationFinished.connect([&](const auto &op, const auto &r){ results[op] = r; });
+    const auto base = request(f.snapshot).base;
+    auto make = [&](std::string &) { return tx; };
+    const auto op = ctl.previewIcc(base, id("internal"), ":1.1", make);
+    ASSERT_TRUE(show);
+    EXPECT_TRUE(ctl.previewToken().empty());
+    EXPECT_FALSE(results.contains(op));
+    EXPECT_EQ(results[ctl.apply(request(f.snapshot),":1.2")].error.code, display::DisplayErrorCode::Busy);
+    EXPECT_EQ(results[ctl.previewIcc(base,id("external"),":1.2",make)].error.code, display::DisplayErrorCode::Busy);
+    show(true);
+    ASSERT_TRUE(results[op].succeeded);
+    auto token = ctl.previewToken();
+    ASSERT_FALSE(token.empty());
+    EXPECT_FALSE(results[ctl.confirm(token,":1.2")].succeeded);
+    EXPECT_EQ(saved,0);
+    EXPECT_TRUE(results[ctl.confirm(token,":1.1")].succeeded);
+    EXPECT_EQ(saved,1);
+    EXPECT_TRUE(ctl.previewToken().empty());
+}
+
+TEST(DisplayIccPreview, CancelTimeoutTopologyAndPersistenceFailureRestorePreviousSelection)
+{
+    for (int scenario = 0; scenario != 5; ++scenario) {
+        Fixture f;
+        auto &ctl = *f.controller;
+        auto tx = std::make_shared<display::IccPreview>();
+        display::IccPreview::Done show, undo;
+        tx->switchTo = [&](bool r, auto done){ (r ? undo : show) = std::move(done); };
+        int saved = 0;
+        tx->persist = [&](std::string &why){ why = "disk full"; ++saved; return false; };
+        std::map<std::string, display::ConfigurationResult> results;
+        auto sub = ctl.operationFinished.connect([&](const auto &o,const auto &r){results[o]=r;});
+        const auto op = ctl.previewIcc(request(f.snapshot).base,id("internal"),":1.4",
+                [&](std::string &){return tx;},scenario == 3 ? 5 : 15000);
+        ASSERT_TRUE(show);
+        std::string confirm;
+        if (scenario == 0) show(false); // rejected frame, never offered for confirmation
+        if (scenario == 1) ctl.ownerDisconnected(":1.4"); // even before presentation
+        if (scenario == 2) { show(true); ctl.hardwareInvalidated(4); }
+        if (scenario == 3) ASSERT_TRUE(test::runUntil([&]{return bool(undo);}));
+        if (scenario == 4) {
+            show(true);
+            const auto token = ctl.previewToken();
+            confirm = ctl.confirm(token,":1.4");
+            EXPECT_EQ(ctl.previewToken(), token);
+            EXPECT_EQ(f.manager.applied()->revision,8);
+            ctl.revert(token,":1.4");
+        }
+        ASSERT_TRUE(undo) << scenario;
+        EXPECT_FALSE(ctl.canChangeOutputColorMode());
+        undo(true);
+        EXPECT_TRUE(ctl.canChangeOutputColorMode());
+        EXPECT_TRUE(ctl.previewToken().empty());
+        if (scenario == 4)
+            EXPECT_EQ(results[confirm].error.code, display::DisplayErrorCode::PersistenceFailed);
+        if (scenario <= 1 || scenario == 3) EXPECT_FALSE(results[op].succeeded);
+        EXPECT_EQ(saved,scenario == 4 ? 1 : 0);
     }
 }
