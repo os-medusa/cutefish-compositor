@@ -101,6 +101,11 @@ public:
     std::vector<std::shared_ptr<Surface *>> takeMovedSurfaces();
 
     bool awaitsFrame(const base::Rect &viewport) const;
+    // The caller has established that this output has no scene damage or
+    // pending capture. Pace committed wl_surface.frame requests without
+    // fabricating a presentation or performing a redundant GPU/KMS submission.
+    bool completeCallbackOnlyFrame(const base::Rect &viewport, uint32_t timeMs,
+                                   uint64_t generation);
 
     enum class VisibilityUse { OnScreen, FrameCallbacks, TextureUpload };
     // Overview/transition previews and window capture can sample windows outside

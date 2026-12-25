@@ -1063,11 +1063,18 @@ void DisplayRuntime::bindFrames()
                         restoreSuspendedColor();
                 });
             }
-            // An output with nothing new that owes no client a frame draws and
-            // flips nothing.
-            return scene.hasDamage(renderContext(*model, 0))
-                    || compositor.awaitsFrame(base::Rect(model->position, model->logicalSize()))
-                    || (capturePending && capturePending(model->name));
+            // Real damage, capture and buffer/presentation work still need
+            // composition. A frame callback merely gives a client its next
+            // rendering opportunity: an unchanged screen does not need a
+            // GPU draw or a KMS commit to deliver it at the scheduled slot.
+            const base::Rect viewport(model->position, model->logicalSize());
+            if (scene.hasDamage(renderContext(*model, 0))
+                || (capturePending && capturePending(model->name)))
+                return true;
+            if (!compositor.awaitsFrame(viewport))
+                return false;
+            return !compositor.completeCallbackOnlyFrame(
+                    viewport, wayland::nowInMilliseconds(), ++nextFrameToken);
         });
         output->setPrepareCallback([this, slot, output, tokens](render::Renderer &renderer,
                                                                 uint64_t generation) {
