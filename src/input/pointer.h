@@ -119,6 +119,7 @@ private:
     // Set once focus has been taken; a client that never calls set_cursor gets
     // no pointer image, per the protocol.
     compositor::Surface* m_cursorSurface = nullptr;
+    bool m_cursorMapped = false;
     base::Point m_hotspot;
     bool m_hasCursorRequest = false;
     std::optional<CursorShape> m_cursorShape;

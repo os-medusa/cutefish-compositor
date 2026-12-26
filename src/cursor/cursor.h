@@ -8,6 +8,7 @@
 #include <string>
 
 #include "base/geometry.h"
+#include "base/signal.h"
 #include "cursor/theme.h"
 #include "input/seat_observer.h"
 #include "render/cursor_sink.h"
@@ -19,6 +20,8 @@ class Seat;
 
 namespace cutefish::cursor {
 
+class CatCursor;
+
 class Cursor final : public input::SeatObserver
 {
 public:
@@ -29,16 +32,20 @@ public:
 
     void onCursorChanged() override;
     void onCursorPositionChanged() override;
+    void onCursorReaction(input::CursorReaction reaction) override;
+    void onClientCursorMappingChanged() override;
 
     // Null puts the cursor back in the scene.
     void setSink(render::CursorSink *sink);
     void setScale(double scale);
     void setTheme(const std::string &theme, int size);
+    void setCatCursorEnabled(bool enabled);
     const std::string &theme() const { return m_theme; }
     int size() const { return m_size; }
     std::function<void()> themeChanged;
     std::function<void()> captureFrameChanged;
     void paintForCapture(render::Renderer &renderer) const;
+    void paintCompanionForCapture(render::Renderer &renderer) const;
 
     // In global logical coordinates; empty while the cursor is hidden.
     base::RectF captureBounds() const;
@@ -58,6 +65,7 @@ private:
     // Pushes the current frame to the sink; returns false to composite instead.
     bool pushToSink();
     void updatePresentation();
+    void updateCatCursor();
 
     render::CursorSink *m_sink = nullptr;
     bool m_hardware = false;
@@ -69,6 +77,10 @@ private:
     input::Seat &m_seat;
     scene::Node &m_container;
     ImageNode *m_node;
+    CatCursor *m_cat;
+    bool m_catEnabled = false;
+    base::Subscription m_constraintChanged;
+    base::Subscription m_outputViewsChanged;
 };
 
 } // namespace cutefish::cursor

@@ -12,6 +12,9 @@
 #include <utility>
 
 #include "base/timer.h"
+#include "compositor/compositor.h"
+#include "cursor/cat_cursor.h"
+#include "input/session_gate.h"
 #include "input/seat.h"
 #include "input/types.h"
 
@@ -161,8 +164,21 @@ Cursor::Cursor(input::Seat &seat, scene::Node &container, int size)
     : m_seat(seat)
     , m_container(container)
     , m_node(static_cast<ImageNode *>(container.addChild(std::make_unique<ImageNode>(size))))
+    , m_cat(static_cast<CatCursor *>(container.addChild(std::make_unique<CatCursor>())))
 {
+    m_container.lower(m_cat);
+    m_cat->frameChanged = [this] {
+        if (captureFrameChanged)
+            captureFrameChanged();
+    };
     m_seat.addObserver(this);
+    m_constraintChanged = m_seat.pointerConstraints()->activeChanged.connect([this] {
+        updateCatCursor();
+    });
+    if (auto *compositor = m_seat.compositor())
+        m_outputViewsChanged = compositor->outputViewsChanged.connect([this] {
+            updateCatCursor();
+        });
     m_node->onFrameChanged = [this] {
         updatePresentation();
         if (m_node->isVisible()) {
@@ -177,7 +193,10 @@ Cursor::Cursor(input::Seat &seat, scene::Node &container, int size)
 
 Cursor::~Cursor()
 {
+    m_constraintChanged.reset();
+    m_outputViewsChanged.reset();
     m_seat.removeObserver(this);
+    m_container.removeChild(m_cat);
     m_container.removeChild(m_node);
 }
 
@@ -205,11 +224,21 @@ void Cursor::setHeld(bool held)
 
 base::RectF Cursor::captureBounds() const
 {
-    if (!m_node->wantsDisplay())
-        return {};
-    const auto *frame = m_node->currentFrame();
-    return base::RectF(m_seat.cursorPosition() - base::PointF(frame->hotspot) / m_node->density(),
-                       base::SizeF(frame->image.size()) / m_node->density());
+    base::RectF bounds;
+    if (m_node->wantsDisplay()) {
+        const auto *frame = m_node->currentFrame();
+        bounds = base::RectF(m_seat.cursorPosition() - base::PointF(frame->hotspot) / m_node->density(),
+                             base::SizeF(frame->image.size()) / m_node->density());
+    }
+    if (m_cat->isVisible())
+        bounds = bounds.isEmpty() ? base::RectF(m_cat->absoluteGeometry())
+                                  : bounds.united(base::RectF(m_cat->absoluteGeometry()));
+    return bounds;
+}
+
+void Cursor::paintCompanionForCapture(render::Renderer &renderer) const
+{
+    m_cat->render(renderer);
 }
 
 void Cursor::paintForCapture(render::Renderer &renderer) const
@@ -246,6 +275,61 @@ void Cursor::setTheme(const std::string &theme, int size)
     onCursorChanged();
     if (themeChanged)
         themeChanged();
+}
+
+void Cursor::setCatCursorEnabled(bool enabled)
+{
+    if (m_catEnabled == enabled)
+        return;
+    m_catEnabled = enabled;
+    updateCatCursor();
+}
+
+void Cursor::updateCatCursor()
+{
+    // Keep explicit hide, client-null buffers, pointer lock and secure
+    // sessions authoritative. The decoration never substitutes a real cursor.
+    if (!m_catEnabled && !m_cat->isVisible())
+        return;
+    const auto *gate = m_seat.sessionGate();
+    const bool active = m_catEnabled && !m_held && !m_seat.wasShutdown()
+            && !(gate && gate->restrictsInput()) && !m_seat.cursorHiddenByTouch()
+            && !m_seat.pointerConstraints()->isLocked()
+            && (m_node->wantsDisplay() || (!m_seat.cursorOverride()
+                                          && m_seat.hasMappedClientCursor()));
+    const bool wasVisible = m_cat->isVisible();
+    const auto oldGeometry = m_cat->geometry();
+    const bool reconfigured = m_cat->configure(m_size, m_node->density());
+    m_cat->setActive(active);
+    if (active) {
+        const auto position = m_seat.cursorPosition();
+        std::optional<base::Rect> output;
+        if (const auto *compositor = m_seat.compositor()) {
+            for (const auto &view : compositor->outputViews()) {
+                if (view.bounds.contains(position.toFlooredPoint())) {
+                    output = view.bounds;
+                    break;
+                }
+            }
+        }
+        m_cat->moveTo(position, output);
+    }
+    if (captureFrameChanged && (wasVisible != m_cat->isVisible()
+                                || (m_cat->isVisible() && (reconfigured || oldGeometry != m_cat->geometry()))))
+        captureFrameChanged();
+}
+
+void Cursor::onClientCursorMappingChanged()
+{
+    updateCatCursor();
+}
+
+void Cursor::onCursorReaction(input::CursorReaction reaction)
+{
+    if (!m_catEnabled)
+        return;
+    updateCatCursor();
+    m_cat->react(reaction);
 }
 
 void Cursor::setSink(render::CursorSink *sink)
@@ -341,6 +425,7 @@ void Cursor::onCursorPositionChanged()
         m_node->setPointerPosition(position);
     if (routed)
         m_node->setVisible(!m_hardware);
+    updateCatCursor();
 }
 
 } // namespace cutefish::cursor

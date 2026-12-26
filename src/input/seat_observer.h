@@ -14,6 +14,8 @@ class Surface;
 
 namespace cutefish::input {
 
+enum class CursorReaction { LeftPress, RightPress, MiddlePress, Scroll, RapidMotion };
+
 class SeatObserver
 {
 public:
@@ -26,6 +28,10 @@ public:
     virtual void onCursorChanged() { }
 
     virtual void onCursorPositionChanged() { }
+
+    // Visual feedback only, dispatched for non-secure pointer input.
+    virtual void onCursorReaction(CursorReaction) { }
+    virtual void onClientCursorMappingChanged() { }
 
     // Called after the seat's xkb modifier state has been updated.
     virtual void onKeyboardModifierUpdated() {}

@@ -45,6 +45,7 @@ class Keyboard;
 class Pointer;
 struct RelativeMotion;
 class SeatObserver;
+enum class CursorReaction;
 class SessionGate;
 class Touch;
 
@@ -111,8 +112,11 @@ public:
     // Image presence and cursor ownership differ: a valid null request owns
     // a hidden cursor. Only absence of an owned request permits the fallback.
     bool hasClientCursor() const;
+    bool hasMappedClientCursor() const;
     bool hasClientCursorRequest() const;
     void notifyCursorChanged();
+    void notifyCursorReaction(CursorReaction reaction);
+    void notifyClientCursorMappingChanged();
     std::optional<CursorShape> clientCursorShape() const;
 
     CursorShape compositorCursorShape() const { return m_compositorCursorShape; }

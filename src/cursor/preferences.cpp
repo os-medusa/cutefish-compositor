@@ -50,5 +50,7 @@ void Preferences::reload()
     const int64_t size =
             m_settings.contains(sizeKey) ? m_settings.intValue(sizeKey, 0) : defaultSize();
     m_cursor.setTheme(theme, size >= INT_MIN && size <= INT_MAX ? int(size) : 0);
+    const base::Settings cursorSettings(preferencesFile("cursor"));
+    m_cursor.setCatCursorEnabled(cursorSettings.boolValue("Appearance/CatCursor", false));
 }
 } // namespace cutefish::cursor

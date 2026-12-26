@@ -303,6 +303,14 @@ void InputManager::onPointerButton(Timestamp timestamp, uint32_t evdevButton, bo
         updateFallbackCursor();
     }
     m_seat->updateCursorPosition(m_pointerPosition);
+    if (pressed) {
+        switch (buttonFlagFromEvdev(evdevButton)) {
+        case LeftButton: m_seat->notifyCursorReaction(CursorReaction::LeftPress); break;
+        case RightButton: m_seat->notifyCursorReaction(CursorReaction::RightPress); break;
+        case MiddleButton: m_seat->notifyCursorReaction(CursorReaction::MiddlePress); break;
+        default: break;
+        }
+    }
     // WM owns drag completion; the client still needs the release paired with
     // its press. Do not hit-test a new recipient for a consumed release.
     const auto before = m_seat->pressedButtons();
@@ -450,6 +458,8 @@ void InputManager::onPointerAxis(Timestamp timestamp, const base::PointF &offset
         return;
     m_seat->setCursorHiddenByTouch(false);
     updateFallbackCursor();
+    if (offset.x() != 0 || offset.y() != 0)
+        m_seat->notifyCursorReaction(CursorReaction::Scroll);
     if (!(m_eventSink
           && m_eventSink->onPointerAxis(timestamp, m_pointerPosition, offset, discrete)))
         m_seat->onPointerAxis(timestamp, m_pointerPosition, offset, discrete);

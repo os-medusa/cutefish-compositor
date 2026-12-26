@@ -327,6 +327,15 @@ bool Seat::hasClientCursor() const
     return false;
 }
 
+bool Seat::hasMappedClientCursor() const
+{
+    for (const Pointer *pointer : m_pointers) {
+        if (pointer->cursorSurface() && pointer->cursorSurface()->isMapped())
+            return true;
+    }
+    return false;
+}
+
 bool Seat::hasClientCursorRequest() const
 {
     for (const Pointer *pointer : m_pointers) {
@@ -366,6 +375,26 @@ void Seat::notifyCursorChanged()
     for (SeatObserver *observer : std::vector<SeatObserver *>(m_observers)) {
         if (std::find(m_observers.begin(), m_observers.end(), observer) != m_observers.end())
             observer->onCursorChanged();
+    }
+}
+
+void Seat::notifyCursorReaction(CursorReaction reaction)
+{
+    if (m_wasShutdown || (m_sessionGate && m_sessionGate->restrictsInput()))
+        return;
+    for (SeatObserver *observer : std::vector<SeatObserver *>(m_observers)) {
+        if (std::find(m_observers.begin(), m_observers.end(), observer) != m_observers.end())
+            observer->onCursorReaction(reaction);
+    }
+}
+
+void Seat::notifyClientCursorMappingChanged()
+{
+    if (m_wasShutdown)
+        return;
+    for (SeatObserver *observer : std::vector<SeatObserver *>(m_observers)) {
+        if (std::find(m_observers.begin(), m_observers.end(), observer) != m_observers.end())
+            observer->onClientCursorMappingChanged();
     }
 }
 
@@ -425,6 +454,7 @@ void Seat::setPointerGrabSurface(compositor::Surface *surface)
 void Seat::setSessionGate(SessionGate *gate)
 {
     m_sessionGate = gate;
+    notifyClientCursorMappingChanged();
 }
 
 bool Seat::allowsFocus(const compositor::Surface *surface) const

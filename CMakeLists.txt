@@ -1089,7 +1089,8 @@ target_link_libraries(cutefish-wayland-input PUBLIC cutefish-protocols)
 add_library(cutefish-cursor STATIC src/cursor/theme.cpp src/cursor/cursor.cpp
     src/cursor/output_cursor_router.cpp src/cursor/output_cursor_router.h)
 target_include_directories(cutefish-cursor PUBLIC src)
-target_sources(cutefish-cursor PRIVATE src/cursor/preferences.cpp src/cursor/preferences.h)
+target_sources(cutefish-cursor PRIVATE src/cursor/preferences.cpp src/cursor/preferences.h
+    src/cursor/cat_cursor.cpp src/cursor/cat_cursor.h)
 target_link_libraries(cutefish-cursor PUBLIC cutefish-input cutefish-display Cutefish::Toolkit)
 target_link_libraries(cutefish-compositor PRIVATE cutefish-cursor)
 

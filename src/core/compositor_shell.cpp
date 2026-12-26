@@ -1029,6 +1029,7 @@ bool CompositorShell::initWayland()
                          wayland::ImageCaptureManager::Painters painters;
                          painters.root = m_scene.root();
                          painters.cursors = [this, &renderer] {
+                             m_cursor.paintCompanionForCapture(renderer);
                              m_clientCursorContainer->render(renderer);
                              m_cursor.paintForCapture(renderer);
                          };

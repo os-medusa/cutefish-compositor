@@ -137,6 +137,7 @@ void Pointer::updatePointerSurface(compositor::Surface *surface)
         // Detached rather than returned to the surface container: a surface
         // that was once a cursor is never a window.
         m_cursorSurface = nullptr;
+        m_cursorMapped = false;
         old->reparentNode(nullptr);
         old->setHasRole(false);
         maybeRemoveSurfaceObserver(old);
@@ -148,6 +149,7 @@ void Pointer::updatePointerSurface(compositor::Surface *surface)
         surface->reparentNode(m_seat->cursorContainer());
         surface->setHidden(false);
         m_cursorSurface = surface;
+        m_cursorMapped = surface->isMapped();
     }
 }
 
@@ -433,6 +435,7 @@ void Pointer::onSurfaceDestroying(compositor::Surface *surface)
     // before notifying presentation observers, which may re-enter input code.
     if (surface == m_cursorSurface) {
         m_cursorSurface = nullptr;
+        m_cursorMapped = false;
         m_hasCursorRequest = false;
         m_cursorShape.reset();
     }
@@ -476,8 +479,14 @@ void Pointer::traceCursor(const char *transition) const
 
 void Pointer::onSurfaceCommit(compositor::Surface *surface)
 {
-    if (surface == m_cursorSurface)
+    if (surface == m_cursorSurface) {
         traceCursor("cursor-commit");
+        const bool mapped = surface->isMapped();
+        if (mapped != m_cursorMapped) {
+            m_cursorMapped = mapped;
+            m_seat->notifyClientCursorMappingChanged();
+        }
+    }
 }
 
 } // namespace cutefish::input
