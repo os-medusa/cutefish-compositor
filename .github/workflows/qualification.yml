@@ -1,0 +1,343 @@
+name: Display qualification
+
+on:
+  push:
+    branches: [ci/display-qualification]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: display-qualification-${{ github.repository }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  qualification:
+    if: github.ref == 'refs/heads/ci/display-qualification'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    container:
+      image: debian:trixie
+      # As in the upstream build, isolate.py needs user/mount/PID namespaces.
+      # This is a disposable hosted VM, never a self-hosted desktop.
+      options: --privileged
+      volumes:
+        - /lib/modules:/lib/modules:ro
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out the upstream CI dependency recipe
+        uses: actions/checkout@v4
+        with:
+          repository: cutefishos/.github
+          ref: 9d1ddc7269bc09982b7655e7bc5be7a3b1d6b5b7
+          path: .cutefish-ci
+          persist-credentials: false
+
+      - name: Install build and test packages
+        run: |
+          mkdir -p qualification-logs
+          .cutefish-ci/ci/install-packages.sh \
+            xwayland sound-theme-freedesktop python3-gi gir1.2-gtk-3.0 gtk-3-examples \
+            gtk-4-examples xterm adwaita-icon-theme xkb-data kmod 2>&1 |
+            tee qualification-logs/packages.log
+
+      - name: Check out compositor
+        uses: actions/checkout@v4
+        with:
+          path: src/cutefish-compositor
+          persist-credentials: false
+
+      - name: Check out icons
+        uses: actions/checkout@v4
+        with:
+          repository: cutefishos/icons
+          ref: e8cd78d458b1405aa50afa1074c360eed7d7faf5
+          path: src/icons
+          persist-credentials: false
+
+      - name: Check out Toolkit
+        uses: actions/checkout@v4
+        with:
+          repository: cutefishos/cutefish-toolkit
+          ref: 6c8e76b97a6916f22db1ad47e849cb8795d8ec56
+          path: src/cutefish-toolkit
+          persist-credentials: false
+
+      - name: Check out Framework
+        uses: actions/checkout@v4
+        with:
+          repository: cutefishos/cutefish-framework
+          ref: 60d51bc5b8f078bdf02e86c9161fa7ba614c00c4
+          path: src/cutefish-framework
+          persist-credentials: false
+
+      - name: Record build inputs
+        run: |
+          {
+            cat /etc/os-release
+            uname -a
+            cmake --version
+            c++ --version
+            pkg-config --modversion wayland-server wayland-protocols egl glesv2 libdrm
+            for project in .cutefish-ci src/icons src/cutefish-toolkit src/cutefish-framework src/cutefish-compositor; do
+              printf '%s: ' "$project"
+              git -C "$project" rev-parse HEAD
+            done
+          } | tee qualification-logs/build-inputs.txt
+
+      - name: Restore Skia
+        id: skia
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            src/cutefish-toolkit/third_party/skia
+            build/cutefish-toolkit/skia
+          key: skia-${{ hashFiles('src/cutefish-toolkit/scripts/fetch-skia.sh', 'src/cutefish-toolkit/cmake/Skia.cmake') }}
+
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-qualification-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: |
+            ccache-qualification-
+            ccache-
+
+      - name: Build dependencies and compositor with every test enabled
+        id: build
+        env:
+          CCACHE_MAXSIZE: 2G
+        run: |
+          export CCACHE_DIR="$PWD/.ccache"
+          {
+            for project in icons cutefish-toolkit cutefish-framework cutefish-compositor; do
+              testing=OFF
+              if [[ "$project" == cutefish-compositor ]]; then testing=ON; fi
+              for fetch in "src/$project/scripts/fetch-skia.sh" "src/$project/scripts/fetch-pdfium.sh"; do
+                if [[ -x "$fetch" ]]; then "$PWD/$fetch"; fi
+              done
+              cmake -S "src/$project" -B "build/$project" -G Ninja \
+                -DCMAKE_INSTALL_PREFIX=/usr -DCMAKE_BUILD_TYPE=Release \
+                -DBUILD_TESTING="$testing" \
+                -DCMAKE_C_COMPILER_LAUNCHER=ccache -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+              cmake --build "build/$project" --parallel "$(nproc)"
+              cmake --install "build/$project"
+            done
+          } 2>&1 | tee qualification-logs/build.log
+
+      - name: Prepare an unprivileged isolated test session
+        id: test-setup
+        run: |
+          restrict=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
+          if [[ -e "$restrict" ]]; then echo 0 > "$restrict"; fi
+          install -d -m 755 /run/user
+          if ! id cutefish-ci >/dev/null 2>&1; then useradd --create-home cutefish-ci; fi
+          uid=$(id -u cutefish-ci)
+          install -d -m 700 -o cutefish-ci -g cutefish-ci "/run/user/$uid"
+          chown -R cutefish-ci: build/cutefish-compositor
+          install -d -o cutefish-ci -g cutefish-ci build/cutefish-compositor/Testing/gtest
+          sed -i 's/^# *\(en_US.UTF-8 UTF-8\)/\1/' /etc/locale.gen
+          locale-gen
+          echo 'LANG=en_US.UTF-8' > /etc/default/locale
+          ln -sf /usr/share/zoneinfo/Asia/Singapore /etc/localtime
+          echo Asia/Singapore > /etc/timezone
+          install -d -o cutefish-ci -g cutefish-ci /home/cutefish-ci/.config \
+            /home/cutefish-ci/.config/fontconfig /home/cutefish-ci/.config/fontconfig/conf.d
+          install -m 644 -o cutefish-ci -g cutefish-ci \
+            .cutefish-ci/ci/99-cutefish.conf /home/cutefish-ci/.config/fontconfig/conf.d/
+
+      - name: Prove surfaceless software Mesa with a GLES readback
+        id: mesa
+        run: |
+          cat > /tmp/qualification-egl.c <<'C'
+          #include <EGL/egl.h>
+          #include <GLES2/gl2.h>
+          #include <stdio.h>
+          #include <string.h>
+
+          int main(void) {
+              EGLDisplay d = eglGetDisplay(EGL_DEFAULT_DISPLAY);
+              EGLint major, minor, count;
+              EGLConfig config;
+              const EGLint attributes[] = {
+                  EGL_SURFACE_TYPE, EGL_PBUFFER_BIT, EGL_RENDERABLE_TYPE, EGL_OPENGL_ES2_BIT,
+                  EGL_RED_SIZE, 8, EGL_GREEN_SIZE, 8, EGL_BLUE_SIZE, 8, EGL_ALPHA_SIZE, 8, EGL_NONE
+              };
+              const EGLint pbuffer[] = {EGL_WIDTH, 1, EGL_HEIGHT, 1, EGL_NONE};
+              const EGLint context[] = {EGL_CONTEXT_CLIENT_VERSION, 2, EGL_NONE};
+              if (d == EGL_NO_DISPLAY || !eglInitialize(d, &major, &minor)
+                  || !eglBindAPI(EGL_OPENGL_ES_API)
+                  || !eglChooseConfig(d, attributes, &config, 1, &count) || !count)
+                  return fprintf(stderr, "EGL initialization failed: 0x%x\n", eglGetError()), 1;
+              EGLSurface s = eglCreatePbufferSurface(d, config, pbuffer);
+              EGLContext c = eglCreateContext(d, config, EGL_NO_CONTEXT, context);
+              if (s == EGL_NO_SURFACE || c == EGL_NO_CONTEXT || !eglMakeCurrent(d, s, s, c))
+                  return fprintf(stderr, "EGL context failed: 0x%x\n", eglGetError()), 1;
+              const char *renderer = (const char *)glGetString(GL_RENDERER);
+              const char *vendor = (const char *)glGetString(GL_VENDOR);
+              const char *version = (const char *)glGetString(GL_VERSION);
+              if (!renderer || !vendor || !version) return 1;
+              printf("EGL %d.%d: %s\nGL_VENDOR: %s\nGL_RENDERER: %s\nGL_VERSION: %s\n",
+                     major, minor, eglQueryString(d, EGL_VENDOR), vendor, renderer, version);
+              if (!strstr(renderer, "llvmpipe") && !strstr(renderer, "softpipe")) return 1;
+              unsigned char pixel[4] = {0};
+              glClearColor(1, 0, 0, 1);
+              glClear(GL_COLOR_BUFFER_BIT);
+              glReadPixels(0, 0, 1, 1, GL_RGBA, GL_UNSIGNED_BYTE, pixel);
+              if (glGetError() != GL_NO_ERROR || pixel[0] != 255 || pixel[1] || pixel[2] || pixel[3] != 255)
+                  return fprintf(stderr, "Software GLES readback failed\n"), 1;
+              puts("Software GLES pixel readback passed");
+              eglMakeCurrent(d, EGL_NO_SURFACE, EGL_NO_SURFACE, EGL_NO_CONTEXT);
+              eglDestroyContext(d, c);
+              eglDestroySurface(d, s);
+              eglTerminate(d);
+              return 0;
+          }
+          C
+          cc /tmp/qualification-egl.c -o /tmp/qualification-egl -lEGL -lGLESv2
+          uid=$(id -u cutefish-ci)
+          runuser -u cutefish-ci -- env -i PATH=/usr/bin:/bin HOME=/home/cutefish-ci \
+            XDG_RUNTIME_DIR="/run/user/$uid" LANG=en_US.UTF-8 \
+            LIBGL_ALWAYS_SOFTWARE=1 EGL_PLATFORM=surfaceless /tmp/qualification-egl 2>&1 |
+            tee qualification-logs/software-mesa.log
+
+      - name: Run all CTest tests and retain per-case results
+        id: ctest
+        if: ${{ always() && !cancelled() && steps.test-setup.outcome == 'success' }}
+        run: |
+          build="$PWD/build/cutefish-compositor"
+          uid=$(id -u cutefish-ci)
+          testenv=(runuser -u cutefish-ci -- env -i
+                   PATH=/usr/local/bin:/usr/bin:/bin HOME=/home/cutefish-ci
+                   XDG_RUNTIME_DIR="/run/user/$uid" LANG=en_US.UTF-8
+                   LIBGL_ALWAYS_SOFTWARE=1 LP_NUM_THREADS=2
+                   GTEST_OUTPUT="xml:$build/Testing/gtest/")
+          # Do not set CUTEFISH_TEST_DRM_DEVICE here: real DRM/GBM-only cases
+          # report their own skips, and their absence must not hide fake KMS tests.
+          # Individual EGL suites select surfaceless in CMake; XWayland/GTK
+          # clients are still allowed to select their actual platform.
+          "${testenv[@]}" ctest --test-dir "$build" --show-only=json-v1 > qualification-logs/ctest-inventory.json
+          python3 - <<'PY'
+          import json
+          with open("qualification-logs/ctest-inventory.json") as f:
+              names = {t["name"] for t in json.load(f)["tests"]}
+          required = {
+              "adaptive_scheduler_test", "output_scheduler_metrics_test", "drm_flip_timestamp_test",
+              "drm_vrr_faults_test", "drm_output_test", "display_runtime_test", "atomic_plane_set_test",
+              "atomic_cursor_test", "scene_test", "cursor_test", "dmabuf_test", "damage_history_test",
+              "damage_pixel_test", "output_damage_region_test", "output_damage_clip_test",
+              "xwayland_test", "window_visual_toolkit_test", "dnd_toolkit_test",
+              "fifo_protocol_test", "commit_timing_protocol_test", "isolation-check"
+          }
+          missing = required - names
+          if missing:
+              raise SystemExit("Missing required CTest suites: " + ", ".join(sorted(missing)))
+          print(f"Registered {len(names)} CTest tests (none excluded)")
+          PY
+          "${testenv[@]}" dbus-run-session -- ctest --test-dir "$build" \
+            --no-tests=error --output-on-failure --output-junit "$build/Testing/qualification.xml" \
+            --parallel 2 --timeout 300 2>&1 | tee qualification-logs/ctest.log
+
+      - name: Run real atomic KMS qualification if VKMS is available
+        id: vkms
+        if: ${{ always() && !cancelled() && steps.build.outcome == 'success' }}
+        run: |
+          set +e
+          timeout --kill-after=10s 180s bash src/cutefish-compositor/tools/ci-vkms.sh \
+            "$PWD/build/cutefish-compositor/tests/vkms_integration_test" 2>&1 |
+            tee qualification-logs/vkms.log
+          result=("${PIPESTATUS[@]}")
+          set -e
+          if [[ "${result[1]}" != 0 ]]; then exit "${result[1]}"; fi
+          printf '%s\n' "${result[0]}" > qualification-logs/vkms-exit.txt
+          case "${result[0]}" in
+            0) echo "VKMS native qualification passed" ;;
+            77) echo "::notice::VKMS unavailable on this hosted runner; native qualification skipped (see VKMS log)" ;;
+            *) exit "${result[0]}" ;;
+          esac
+
+      - name: Summarize successes, failures and explicit skips
+        if: always()
+        run: |
+          python3 - <<'PY' >> "$GITHUB_STEP_SUMMARY"
+          import pathlib
+          import xml.etree.ElementTree as ET
+
+          build = pathlib.Path("build/cutefish-compositor/Testing")
+          print("## Display qualification results")
+          if (build / "qualification.xml").exists():
+              cases = list(ET.parse(build / "qualification.xml").iter("testcase"))
+              failed = sum(c.find("failure") is not None or c.find("error") is not None for c in cases)
+              skipped = sum(c.find("skipped") is not None for c in cases)
+              print(f"- CTest entries: {len(cases)}, failed: {failed}, skipped: {skipped}.")
+          else:
+              print("- CTest result unavailable; see build/setup/test step status.")
+
+          suites = list((build / "gtest").glob("*.xml"))
+          cases = [c for suite in suites for c in ET.parse(suite).iter("testcase")]
+          if cases:
+              skipped = [c for c in cases if c.find("skipped") is not None or c.get("status") == "notrun"]
+              failed = sum(c.find("failure") is not None or c.find("error") is not None for c in cases)
+              print(f"- GoogleTest cases in {len(suites)} XML files: {len(cases)}, failed: {failed}, skipped/not run: {len(skipped)}.")
+              if skipped:
+                  print("\n<details><summary>Cases not run</summary>\n")
+                  for c in skipped:
+                      print(f"- `{c.get('classname', '')}.{c.get('name', '')}`")
+                  print("\n</details>")
+          else:
+              print("- No GoogleTest case results were produced.")
+
+          mesa = pathlib.Path("qualification-logs/software-mesa.log")
+          if mesa.exists():
+              print("\nSoftware renderer:")
+              for line in mesa.read_text(errors="replace").splitlines():
+                  if line.startswith("GL_RENDERER: ") or line.startswith("Software GLES pixel"):
+                      print(f"- {line}")
+          vkms = pathlib.Path("qualification-logs/vkms-exit.txt")
+          if vkms.exists():
+              code = vkms.read_text().strip()
+              if code == "0":
+                  print("\n- VKMS native atomic modeset/presentation: passed.")
+              elif code == "77":
+                  print("\n- VKMS native atomic modeset/presentation: skipped (runner capability unavailable).")
+              else:
+                  print(f"\n- VKMS native atomic modeset/presentation: failed (exit {code}).")
+          else:
+              print("\n- VKMS native qualification: no result.")
+          print("\nPhysical DRM/GBM, HDR, VRR flicker/cadence, battery and suspend require laptop testing.")
+          print("Chromium/Electron and the external clipboard-helper cases are optional; skips are not passing tests.")
+          PY
+
+      - name: Save Skia cache
+        if: ${{ always() && steps.skia.outcome == 'success' && steps.skia.outputs.cache-hit != 'true' && hashFiles('build/cutefish-toolkit/skia/libskia.a') != '' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            src/cutefish-toolkit/third_party/skia
+            build/cutefish-toolkit/skia
+          key: ${{ steps.skia.outputs.cache-primary-key }}
+
+      - name: Save compiler cache
+        if: ${{ always() && (steps.build.outcome == 'success' || steps.build.outcome == 'failure') }}
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-qualification-${{ github.run_id }}-${{ github.run_attempt }}
+
+      - name: Upload qualification evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: display-qualification-${{ github.run_attempt }}
+          retention-days: 7
+          if-no-files-found: warn
+          path: |
+            qualification-logs/
+            build/cutefish-compositor/Testing/qualification.xml
+            build/cutefish-compositor/Testing/gtest/
+            build/cutefish-compositor/Testing/Temporary/
+            build/cutefish-compositor/Testing/isolation/
