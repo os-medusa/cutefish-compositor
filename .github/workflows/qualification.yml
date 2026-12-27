@@ -17,6 +17,8 @@ jobs:
     if: github.ref == 'refs/heads/ci/display-qualification'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
+    env:
+      CI_RECIPE_REF: 9d1ddc7269bc09982b7655e7bc5be7a3b1d6b5b7
     container:
       image: debian:trixie
       # As in the upstream build, isolate.py needs user/mount/PID namespaces.
@@ -33,7 +35,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: cutefishos/.github
-          ref: 9d1ddc7269bc09982b7655e7bc5be7a3b1d6b5b7
+          ref: ${{ env.CI_RECIPE_REF }}
           path: .cutefish-ci
           persist-credentials: false
 
@@ -83,7 +85,19 @@ jobs:
             cmake --version
             c++ --version
             pkg-config --modversion wayland-server wayland-protocols egl glesv2 libdrm
-            for project in .cutefish-ci src/icons src/cutefish-toolkit src/cutefish-framework src/cutefish-compositor; do
+            # The bare Debian image may have used checkout's REST archive
+            # fallback for the recipe, before the recipe installed Git.
+            if [[ -e .cutefish-ci/.git ]]; then
+              recipe_sha=$(git -C .cutefish-ci rev-parse HEAD)
+              [[ "$recipe_sha" == "$CI_RECIPE_REF" ]]
+              printf '.cutefish-ci: %s\n' "$recipe_sha"
+            else
+              # Verify the actual recipe files against their pinned Git blobs.
+              [[ "$(git hash-object --no-filters .cutefish-ci/ci/install-packages.sh)" == d5a810f5d1bdbf79ecd54bff0525089d011b3b10 ]]
+              [[ "$(git hash-object --no-filters .cutefish-ci/ci/99-cutefish.conf)" == f6c046cdd2b4f67fe518b7b3f5135e50ff509508 ]]
+              printf '.cutefish-ci: %s (REST archive; recipe blobs verified)\n' "$CI_RECIPE_REF"
+            fi
+            for project in src/icons src/cutefish-toolkit src/cutefish-framework src/cutefish-compositor; do
               printf '%s: ' "$project"
               git -C "$project" rev-parse HEAD
             done
