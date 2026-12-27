@@ -159,6 +159,7 @@ protected:
     std::function<bool(const cutefish::testing::FakeDrmDevice::Commit &)> accept;
     bool active = true;
     ScopedFd outFence;
+    std::function<bool()> activeQuery;
     std::chrono::steady_clock::duration clockOffset {};
     std::optional<std::chrono::steady_clock::time_point> frozenClock;
     bool acquireFails = false;
@@ -242,7 +243,7 @@ protected:
         drm = std::make_unique<Output>(
                 &device, config,
                 [&] {
-                    return active;
+                    return activeQuery ? activeQuery() : active;
                 },
                 true,
                 [&] {
@@ -528,13 +529,18 @@ protected:
         return pool->createBuffer({16, 16}, 0, 64, render::PixelFormat::Bgrx8888, nullptr);
     }
 
-    void flipAt(size_t index, render::OutputScheduler::Time when, uint32_t sequence)
+    void dispatchFlipAt(size_t index, render::OutputScheduler::Time when, uint32_t sequence)
     {
         ASSERT_LT(index, events.size());
         const auto micros = std::chrono::duration_cast<std::chrono::microseconds>(
                 when.time_since_epoch()).count();
         Output::dispatchPageFlip(events[index], uint32_t(micros / 1000000),
                                  uint32_t(micros % 1000000), sequence);
+    }
+
+    void flipAt(size_t index, render::OutputScheduler::Time when, uint32_t sequence)
+    {
+        ASSERT_NO_FATAL_FAILURE(dispatchFlipAt(index, when, sequence));
         ASSERT_GE(roundtrip(), 0);
     }
 
@@ -660,16 +666,52 @@ TEST_F(DrmFifoBridgeTest, ActualAcceptedQueuedShmImageReleasesOnlyItsWaitingComm
     EXPECT_EQ(model->buffer(), b); // A need not have flipped yet; its slot is truly accepted.
 }
 
+TEST_F(DrmFifoBridgeTest, PlausibleFuturePhaseRetainsQueuedImageAndExistingFifoClock)
+{
+    ASSERT_NO_FATAL_FAILURE(queueBarrierImage());
+    ASSERT_TRUE(drm->fifoPacingAvailable());
+    const auto oldPacing = pacing;
+    const auto oldReleased = released;
+    unsigned accepted = 0;
+    auto image = drm->fifoImageAccepted.connect([&](uint64_t generation) {
+        ++accepted;
+        EXPECT_EQ(generation, events.back().frame);
+    });
+
+    *frozenClock = aimed + std::chrono::milliseconds(1);
+    const auto phase = std::chrono::floor<std::chrono::microseconds>(
+            *frozenClock + std::chrono::milliseconds(1));
+    // This mode's complete vertical blank is about 2.67 ms.
+    // Dispatch synchronously with the injected clock frozen, without
+    // pumping a real timerfd before advancing it to the expected deadline.
+    dispatchFlipAt(1, phase, 43);
+    dispatchFlipAt(1, *frozenClock, 99); // duplicate cannot replace the original phase.
+    EXPECT_EQ(events.size(), 2u);
+    EXPECT_EQ(pacing, oldPacing);
+    EXPECT_EQ(released, oldReleased);
+    EXPECT_EQ(accepted, 0u);
+    EXPECT_TRUE(drm->fifoPacingAvailable());
+    EXPECT_EQ(model->heldCommitCount(), 1u);
+
+    *frozenClock = phase;
+    ASSERT_TRUE(test::runUntil([&] { return accepted == 1 && pacing == oldPacing + 1; }));
+    EXPECT_EQ(events.size(), 3u);
+    EXPECT_TRUE(drm->fifoPacingAvailable());
+    ASSERT_TRUE(test::runUntil([&] { return !model->heldCommitCount(); }));
+    EXPECT_EQ(model->buffer(), b);
+    *frozenClock += nativePeriod();
+    flipAt(2, *frozenClock, 44);
+}
+
 TEST_F(DrmFifoBridgeTest, FuturePendingStampCannotAcquireQueuedFifoLatchAfterObserverAdvancesClock)
 {
     bool attached = false, callbackRan = false;
     auto participant = std::make_shared<render::PresentationContent>();
     participant->add([&](const auto &result) {
-        if (!result.valid())
-            return;
+        EXPECT_FALSE(result.valid()); // Never claim a gross future presentation.
         callbackRan = true;
-        // The original kernel stamp was in the future at receipt. Advancing
-        // the test clock in ordinary presentation feedback cannot repair it.
+        // Advancing the clock in the discard observer cannot repair the
+        // original untrusted receipt or establish a FIFO clock.
         *frozenClock += nativePeriod() * 4;
     });
     drm->setRenderCallback([&](render::Renderer &renderer, uint64_t) {
@@ -690,7 +732,7 @@ TEST_F(DrmFifoBridgeTest, FuturePendingStampCannotAcquireQueuedFifoLatchAfterObs
     ASSERT_TRUE(callbackRan);
     ASSERT_GT(*frozenClock, future);
     EXPECT_TRUE(drm->isEnabled());
-    EXPECT_EQ(pacing, oldPacing + 1); // ordinary presentation/ownership is unchanged
+    EXPECT_EQ(pacing, oldPacing + 1); // actual owner still retires; no untrusted hardware feedback
     EXPECT_EQ(events.size(), 3u); // queued A really entered the native slot
     EXPECT_FALSE(drm->fifoPacingAvailable());
     EXPECT_FALSE(compositor.fifoPacerFor(model));
@@ -922,8 +964,7 @@ TEST_F(DrmFifoWireTest, FutureFirstStampCannotAdvertiseFifoAfterPresentationObse
     auto *surfaceModel = compositor.surfaces().front();
     bool callbackRan = false;
     surfaceModel->requestPresentationCallback([&](const auto &result) {
-        if (!result.valid())
-            return;
+        EXPECT_FALSE(result.valid()); // No future hardware feedback.
         callbackRan = true;
         *frozenClock += nativePeriod() * 4;
     });
@@ -937,7 +978,7 @@ TEST_F(DrmFifoWireTest, FutureFirstStampCannotAdvertiseFifoAfterPresentationObse
     flipAt(0, future, 42);
     ASSERT_TRUE(callbackRan);
     ASSERT_GT(*frozenClock, future);
-    EXPECT_EQ(pacing, 1); // existing ordinary presentation delivery is unchanged
+    EXPECT_EQ(pacing, 1); // the real ordinary owner still retires
     ASSERT_GE(roundtrip(), 0);
     EXPECT_FALSE(drm->fifoPacingAvailable());
     EXPECT_FALSE(compositor.hasProvenFifoPacing());
@@ -1546,10 +1587,11 @@ protected:
         device.maxCursor = {64, 64};
     }
     std::shared_ptr<bool> lifetimeFault = std::make_shared<bool>(false);
+    std::shared_ptr<bool> timingFault = std::make_shared<bool>(false);
 
     void configureExperiment(bool singlePhysical = true)
     {
-        drm->setExperimentalVrr(true, lifetimeFault);
+        drm->setExperimentalVrr(true, lifetimeFault, timingFault);
         drm->setVrrRouteQuery([this] { return route; }, singlePhysical);
         storage = std::make_shared<ScanoutStorage>();
         drm->setScanoutPlanner([this](const base::Size &size, size_t) {
@@ -1699,6 +1741,215 @@ TEST_F(ExperimentalVrrOutputTest, NonAdmittedOrdinaryFixedRouteStillProvesFifoAn
     drm->setVrrRouteQuery([] { return true; }, true);
     EXPECT_TRUE(drm->permitsFifoRoute()); // only a fresh allocation may enter private ownership
     EXPECT_FALSE(drm->waitingForPrivateNativeCursorClear());
+}
+
+TEST_F(ExperimentalVrrOutputTest, ProspectivePrivateReservationPublishesOnlyAcceptedModeset)
+{
+    configureExperiment(false); // binding does not reserve from connector inventory
+    route = false; // old published layout is not yet the prospective singleton
+    const std::vector<Output::Configuration> change {{drm.get(), drm->mode(), true, false, true}};
+    const auto &cursor = initialConfig.planes.back();
+    const auto cursorFb = cursor.properties.id("FB_ID");
+    const auto cursorCrtc = cursor.properties.id("CRTC_ID");
+    const auto expectUnchanged = [&] {
+        EXPECT_TRUE(drm->permitsFifoRoute());
+        EXPECT_FALSE(drm->isEnabled());
+        EXPECT_FALSE(drm->usesPrivateCursorPolicy());
+        EXPECT_EQ(drm->nativeEpoch(), 0u);
+        EXPECT_EQ(device.setCursorCalls, 0);
+        EXPECT_EQ(device.currentPlanes.at(kCursorPlane).value("FB_ID"), 5678u);
+        EXPECT_EQ(acquired, released);
+        EXPECT_FALSE(*lifetimeFault);
+    };
+    const auto expectDetach = [&](const auto &commit) {
+        bool fbFound = false, crtcFound = false;
+        EXPECT_EQ(propertyValue(commit.request, kCursorPlane, cursorFb, &fbFound), 0u);
+        EXPECT_EQ(propertyValue(commit.request, kCursorPlane, cursorCrtc, &crtcFound), 0u);
+        EXPECT_TRUE(fbFound);
+        EXPECT_TRUE(crtcFound);
+        expectFixed(commit.request);
+    };
+
+    ASSERT_TRUE(Output::configure(change, true));
+    ASSERT_EQ(device.commits.size(), 1u);
+    expectDetach(device.commits.back());
+    EXPECT_TRUE(device.commits.back().flags & DRM_MODE_ATOMIC_TEST_ONLY);
+    expectUnchanged();
+
+    accept = [](const auto &commit) { return bool(commit.flags & DRM_MODE_ATOMIC_TEST_ONLY); };
+    backend::DrmCommitStatus status;
+    ASSERT_FALSE(Output::configure(change, false, &status));
+    EXPECT_EQ(status, backend::DrmCommitStatus::CommitFailed);
+    expectDetach(device.commits.back());
+    expectUnchanged();
+
+    accept = [&](const auto &commit) {
+        expectDetach(commit);
+        EXPECT_TRUE(drm->permitsFifoRoute()); // neither test nor entering actual ioctl publishes
+        EXPECT_FALSE(drm->usesPrivateCursorPolicy());
+        return true;
+    };
+    const bool configured = Output::configure(change, false);
+    accept = {};
+    ASSERT_TRUE(configured);
+    EXPECT_TRUE(drm->isEnabled());
+    EXPECT_TRUE(drm->usesPrivateCursorPolicy());
+    EXPECT_FALSE(drm->permitsFifoRoute());
+    EXPECT_TRUE(drm->privateSoftwareCursorReady());
+    EXPECT_EQ(drm->acceptedVrrHint(), std::optional<bool>(false));
+    EXPECT_EQ(device.currentPlanes.at(kCursorPlane).value("FB_ID"), 0u);
+    EXPECT_EQ(device.currentPlanes.at(kCursorPlane).value("CRTC_ID"), 0u);
+    EXPECT_EQ(device.setCursorCalls, 0); // no inherited legacy cursor ioctl
+    EXPECT_EQ(acquired - released, 1);
+}
+
+TEST_F(ExperimentalVrrOutputTest, ProspectiveReservationInvalidatedInsideTestDoesNotBecomePrivate)
+{
+    configureExperiment(false);
+    const std::vector<Output::Configuration> change {{drm.get(), drm->mode(), true, false, true}};
+    accept = [&](const auto &commit) {
+        EXPECT_TRUE(commit.flags & DRM_MODE_ATOMIC_TEST_ONLY);
+        drm->invalidateVrrNativeAuthority(); // even a loss and reacquire on this turn invalidates
+        return true;
+    };
+    backend::DrmCommitStatus status;
+    EXPECT_FALSE(Output::configure(change, false, &status));
+    EXPECT_EQ(status, backend::DrmCommitStatus::Invalidated);
+    EXPECT_EQ(device.realCommitCount(), 0u);
+    EXPECT_EQ(drm->nativeEpoch(), 0u);
+    EXPECT_EQ(acquired, released);
+    EXPECT_TRUE(drm->permitsFifoRoute());
+    EXPECT_FALSE(*lifetimeFault);
+
+    accept = {};
+    ASSERT_TRUE(Output::configure(change, false)); // no sticky reservation or destroyed cursor
+    EXPECT_TRUE(drm->privateSoftwareCursorReady());
+}
+
+TEST_F(ExperimentalVrrOutputTest, AcceptedProspectiveReservationRetainsOwnerAcrossAuthorityLoss)
+{
+    configureExperiment(false);
+    const std::vector<Output::Configuration> change {{drm.get(), drm->mode(), true, false, true}};
+    accept = [&](const auto &commit) {
+        if (!(commit.flags & DRM_MODE_ATOMIC_TEST_ONLY)) {
+            EXPECT_TRUE(drm->permitsFifoRoute());
+            active = false;
+            drm->disable(); // accepted on the old seat, but cannot claim current cursor/scanout proof
+        }
+        return true;
+    };
+    backend::DrmCommitStatus status;
+    EXPECT_FALSE(Output::configure(change, false, &status));
+    EXPECT_EQ(status, backend::DrmCommitStatus::RollbackFailed);
+    EXPECT_EQ(device.realCommitCount(), 1u);
+    EXPECT_TRUE(drm->usesPrivateCursorPolicy()); // real private owner cannot revert to public
+    EXPECT_FALSE(drm->permitsFifoRoute());
+    EXPECT_FALSE(drm->privateSoftwareCursorReady());
+    EXPECT_FALSE(drm->lastPresentedFrameWasSecure());
+    EXPECT_EQ(acquired - released, 1);
+
+    active = true;
+    accept = {};
+    ASSERT_TRUE(drm->retireForReprobe(true));
+    EXPECT_EQ(acquired, released);
+}
+
+TEST_F(ExperimentalVrrOutputTest, ProspectiveReservationCannotPromoteLivePublicAllocation)
+{
+    configureExperiment(false);
+    ASSERT_TRUE(drm->enable());
+    actual(0);
+    ASSERT_TRUE(drm->fifoPacingAvailable());
+
+    ASSERT_TRUE(Output::configure({{drm.get(), drm->mode(), true, false, true}}, false));
+    EXPECT_TRUE(drm->permitsFifoRoute());
+    EXPECT_FALSE(drm->usesPrivateCursorPolicy());
+    EXPECT_FALSE(drm->waitingForPrivateNativeCursorClear());
+}
+
+TEST_F(ExperimentalVrrOutputTest, OrdinaryPeerMustProveAndCommitNativeCursorDetach)
+{
+    configureExperiment(false);
+    const std::vector<Output::Configuration> change {{drm.get(), drm->mode(), true, false, false, true}};
+    const auto &cursor = initialConfig.planes.back();
+    const auto cursorCrtcId = cursor.properties.id("CRTC_ID");
+    const auto cursorFbId = cursor.properties.id("FB_ID");
+    auto &properties = device.currentPlanes.at(kCursorPlane);
+    // Invisible in our legacy object does not mean unused or assigned to us.
+    properties.insert("CRTC_ID", cursorCrtcId, 999);
+    backend::DrmCommitStatus status;
+    EXPECT_FALSE(Output::configure(change, false, &status));
+    EXPECT_EQ(status, backend::DrmCommitStatus::Invalidated);
+    EXPECT_EQ(device.commits.size(), 0u);
+    EXPECT_FALSE(drm->ordinarySoftwareCursorReady());
+    EXPECT_EQ(properties.value("CRTC_ID"), 999u);
+
+    properties.insert("CRTC_ID", cursorCrtcId, 7);
+    ASSERT_TRUE(Output::configure(change, true));
+    EXPECT_FALSE(drm->ordinarySoftwareCursorReady());
+    EXPECT_EQ(properties.value("FB_ID"), 5678u);
+    bool found = false;
+    EXPECT_EQ(propertyValue(device.commits.back().request, kCursorPlane, cursorFbId, &found), 0u);
+    EXPECT_TRUE(found);
+    EXPECT_EQ(propertyValue(device.commits.back().request, kCursorPlane, cursorCrtcId, &found), 0u);
+    EXPECT_TRUE(found);
+
+    accept = [](const auto &commit) { return bool(commit.flags & DRM_MODE_ATOMIC_TEST_ONLY); };
+    EXPECT_FALSE(Output::configure(change, false, &status));
+    EXPECT_EQ(status, backend::DrmCommitStatus::CommitFailed);
+    EXPECT_FALSE(drm->ordinarySoftwareCursorReady());
+    EXPECT_EQ(properties.value("FB_ID"), 5678u);
+    EXPECT_EQ(device.setCursorCalls, 0);
+
+    accept = {};
+    ASSERT_TRUE(Output::configure(change, false));
+    ASSERT_TRUE(drm->ordinarySoftwareCursorReady());
+    EXPECT_TRUE(drm->permitsFifoRoute()); // peer cursor policy does not create private ownership
+    EXPECT_EQ(properties.value("FB_ID"), 0u);
+    EXPECT_EQ(properties.value("CRTC_ID"), 0u);
+    const uint8_t pixels[] = {255, 255, 255, 255};
+    render::CursorImage image;
+    image.pixels = pixels;
+    image.size = {1, 1};
+    image.stride = 4;
+    EXPECT_TRUE(drm->setCursorImage(image)); // consume without a legacy write
+    EXPECT_EQ(device.setCursorCalls, 0);
+    drm->restoreOrdinaryHardwareCursor();
+    EXPECT_FALSE(drm->ordinarySoftwareCursorReady());
+    ASSERT_TRUE(drm->setCursorImage(image));
+    EXPECT_EQ(device.setCursorCalls, 1);
+}
+
+TEST_F(ExperimentalVrrOutputTest, OrdinaryPeerUnconfirmedAfterAcceptedModesetDoesNotRenderOrProgramCursor)
+{
+    configureExperiment(false);
+    const std::vector<Output::Configuration> change {{drm.get(), drm->mode(), true, false, false, true}};
+    const auto &cursor = initialConfig.planes.back();
+    const auto cursorFbId = cursor.properties.id("FB_ID");
+    const auto cursorCrtcId = cursor.properties.id("CRTC_ID");
+    device.onPlaneRead = [&](uint32_t id, backend::DrmPropertyMap &properties) {
+        if (id == kCursorPlane && device.realCommitCount()) {
+            // Accepted ioctl, but the actual current plane still cannot
+            // establish detach. Never publish this as safe software cursor.
+            properties.insert("FB_ID", cursorFbId, 5678);
+            properties.insert("CRTC_ID", cursorCrtcId, 7);
+        }
+    };
+    backend::DrmCommitStatus status;
+    const bool configured = Output::configure(change, false, &status);
+    device.onPlaneRead = {};
+    EXPECT_FALSE(configured);
+    EXPECT_EQ(status, backend::DrmCommitStatus::RollbackFailed);
+    EXPECT_EQ(device.realCommitCount(), 1u);
+    EXPECT_FALSE(drm->ordinarySoftwareCursorReady());
+    EXPECT_TRUE(drm->permitsFifoRoute());
+    EXPECT_EQ(acquired - released, 1); // the accepted framebuffer is still owned
+    EXPECT_TRUE(drm->setCursorImage({}));
+    EXPECT_EQ(device.setCursorCalls, 0);
+    const auto count = events.size();
+    drm->scheduleFrame(Output::Reason::Surface);
+    test::runFor(std::chrono::milliseconds(40));
+    EXPECT_EQ(events.size(), count);
 }
 
 TEST_F(ExperimentalVrrOutputTest, StartupAuthorityCannotSelectRequestedOrAdmittedPrivateRoute)
@@ -2002,9 +2253,215 @@ TEST_F(ExperimentalVrrOutputTest, InvalidActualTimestampIsNotALatchOrPresentatio
     const int beforeReleased = released;
     actual(events.size() - 1, -std::chrono::seconds(1));
     EXPECT_EQ(pacing, beforePacing);
-    EXPECT_EQ(released, beforeReleased + 2); // Verified blocking off, not the invalid event.
+    EXPECT_EQ(released, beforeReleased + 2); // Receipt retires old owner; verified Off retires new.
     EXPECT_FALSE(drm->isEnabled());
     EXPECT_EQ(drm->acceptedVrrHint(), std::optional<bool>(false));
+}
+
+uint64_t statCounter(const Output &output, const std::string &label);
+
+TEST_F(ExperimentalVrrOutputTest, LegalFuturePhaseRetiresNativeOwnerBeforePresentationAndDoesNotFault)
+{
+    ASSERT_NO_FATAL_FAILURE(activate());
+    drawNext();
+    frozenClock = std::chrono::steady_clock::now() + clockOffset;
+    const auto before = *frozenClock;
+    const auto stamp = std::chrono::floor<std::chrono::microseconds>(before)
+            + std::chrono::microseconds(159);
+    ASSERT_GT(stamp, before);
+    const auto micros = stamp.time_since_epoch().count();
+    const auto cookie = events.back(); // safe copy for duplicate fixture
+    auto *raw = static_cast<Output::FlipEvent *>(device.commits.back().userData);
+    ASSERT_NE(raw, nullptr);
+    const int oldPacing = pacing, oldReleased = released;
+    const auto writes = device.realCommitCount();
+    const auto completions = statCounter(*drm, "unique-completions");
+    uint64_t presentedNs = 0;
+    int images = 0, discarded = 0;
+    auto presented = drm->imagePresented.connect([&](uint64_t frame, uint64_t nanos) {
+        EXPECT_EQ(frame, cookie.frame);
+        presentedNs = nanos;
+        ++images;
+    });
+    auto discard = drm->frameDiscarded.connect([&](uint64_t frame) {
+        if (frame == cookie.frame)
+            ++discarded;
+    });
+
+    // Actual kernel cookie/CRTC, exact +159 us phase. No event-loop turn
+    // or time advance yet: old native ownership ends here, not feedback.
+    Output::dispatchPageFlip(raw, 7, uint32_t(micros / 1000000),
+                             uint32_t(micros % 1000000), ++sequence);
+    const auto releasedAtReceipt = released;
+    const auto completionsAtReceipt = statCounter(*drm, "unique-completions");
+    const auto imagesAtReceipt = images, pacingAtReceipt = pacing;
+    const bool secureAtReceipt = drm->lastPresentedFrameWasSecure();
+    const bool enabledAtReceipt = drm->isEnabled(), faultAtReceipt = *lifetimeFault;
+    const auto writesAtReceipt = device.realCommitCount();
+
+    // Duplicate fixture dispatch cannot replace the stored native stamp.
+    // Neither dispatch spins the event loop. Snapshot synchronously and
+    // advance the fake clock before processing the actual timerfd wake;
+    // a deliberately frozen test clock must not trigger an early wake.
+    Output::dispatchPageFlip(cookie, uint32_t(micros / 1000000) + 5,
+                             uint32_t(micros % 1000000), sequence + 1);
+    const auto duplicateCompletions = statCounter(*drm, "unique-completions");
+    const auto duplicateReleased = released;
+    *frozenClock = stamp + std::chrono::microseconds(1);
+    EXPECT_EQ(releasedAtReceipt, oldReleased + 1);
+    EXPECT_EQ(completionsAtReceipt, completions + 1);
+    EXPECT_EQ(imagesAtReceipt, 0);
+    EXPECT_EQ(pacingAtReceipt, oldPacing);
+    EXPECT_FALSE(secureAtReceipt);
+    EXPECT_TRUE(enabledAtReceipt);
+    EXPECT_FALSE(faultAtReceipt);
+    EXPECT_EQ(writesAtReceipt, writes);
+    EXPECT_EQ(duplicateCompletions, completions + 1);
+    EXPECT_EQ(duplicateReleased, oldReleased + 1);
+    ASSERT_TRUE(test::runUntil([&] { return images == 1; }));
+    EXPECT_EQ(presentedNs, uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                                           stamp.time_since_epoch()).count()));
+    EXPECT_EQ(discarded, 0);
+    EXPECT_EQ(pacing, oldPacing + 1);
+    EXPECT_EQ(released, oldReleased + 1);
+    EXPECT_TRUE(drm->isEnabled());
+    EXPECT_FALSE(*lifetimeFault);
+    EXPECT_EQ(drm->acceptedVrrHint(), std::optional<bool>(true));
+}
+
+TEST_F(ExperimentalVrrOutputTest, FixedReanchorAcceptsFuturePhaseWithinOldVariableInterval)
+{
+    ASSERT_NO_FATAL_FAILURE(activate());
+    route = false;
+    const auto next = events.size();
+    drm->revalidateVrrRoute();
+    ASSERT_TRUE(waitEvents(next + 1));
+    ASSERT_EQ(drm->acceptedVrrHint(), std::optional<bool>(false));
+    // Fake mode's nominal blank is 2.667 ms, but a first fixed-reanchor
+    // image may complete across the previous variable blank. Four ms is
+    // inside the conservative former nominal refresh interval, not blank.
+    frozenClock = std::chrono::steady_clock::now() + clockOffset;
+    const auto stamp = std::chrono::floor<std::chrono::microseconds>(*frozenClock)
+            + std::chrono::milliseconds(4);
+    const auto micros = stamp.time_since_epoch().count();
+    const int oldPacing = pacing, oldReleased = released;
+    auto *raw = static_cast<Output::FlipEvent *>(device.commits.back().userData);
+    ASSERT_NE(raw, nullptr);
+    Output::dispatchPageFlip(raw, 7, uint32_t(micros / 1000000),
+                             uint32_t(micros % 1000000), ++sequence);
+    const auto pacingAtReceipt = pacing, releasedAtReceipt = released;
+    *frozenClock = stamp + std::chrono::microseconds(1);
+    EXPECT_EQ(pacingAtReceipt, oldPacing);
+    EXPECT_EQ(releasedAtReceipt, oldReleased + 1);
+    ASSERT_TRUE(test::runUntil([&] { return pacing == oldPacing + 1; }));
+    EXPECT_TRUE(drm->isEnabled());
+    EXPECT_EQ(drm->acceptedVrrHint(), std::optional<bool>(false));
+    EXPECT_FALSE(*lifetimeFault);
+    EXPECT_FALSE(*timingFault);
+}
+
+TEST_F(ExperimentalVrrOutputTest, LockCancelsFuturePresentationAfterNativeOwnerRelease)
+{
+    ASSERT_NO_FATAL_FAILURE(activate());
+    drawNext();
+    frozenClock = std::chrono::steady_clock::now() + clockOffset;
+    const auto stamp = std::chrono::floor<std::chrono::microseconds>(*frozenClock)
+            + std::chrono::microseconds(159);
+    const auto micros = stamp.time_since_epoch().count();
+    const auto cookie = events.back();
+    const int oldPacing = pacing, oldReleased = released;
+    int discarded = 0, images = 0;
+    auto discard = drm->frameDiscarded.connect([&](uint64_t frame) {
+        if (frame == cookie.frame)
+            ++discarded;
+    });
+    auto presented = drm->imagePresented.connect([&](uint64_t, uint64_t) { ++images; });
+    auto *raw = static_cast<Output::FlipEvent *>(device.commits.back().userData);
+    ASSERT_NE(raw, nullptr);
+    Output::dispatchPageFlip(raw, 7, uint32_t(micros / 1000000),
+                             uint32_t(micros % 1000000), ++sequence);
+    ASSERT_EQ(released, oldReleased + 1);
+    EXPECT_EQ(images, 0);
+    EXPECT_FALSE(drm->lastPresentedFrameWasSecure());
+
+    drm->setSecureScanout(true);
+    EXPECT_EQ(discarded, 1);
+    EXPECT_EQ(released, oldReleased + 2); // exactly old then new
+    EXPECT_TRUE(drm->lastPresentedFrameWasSecure()); // verified native Off
+    EXPECT_FALSE(*lifetimeFault); // intentional recovery
+    *frozenClock = stamp + std::chrono::seconds(1);
+    test::runFor(std::chrono::milliseconds(10));
+    EXPECT_EQ(discarded, 1);
+    EXPECT_EQ(images, 0);
+    EXPECT_EQ(pacing, oldPacing);
+}
+
+TEST_F(ExperimentalVrrOutputTest, WrongKernelCrtcDoesNotConsumeExpectedCookieOrReleaseOwner)
+{
+    ASSERT_NO_FATAL_FAILURE(activate());
+    drawNext();
+    std::vector<std::unique_ptr<Output::FlipEvent>> retired;
+    drm->setEventRetirementHandler([&](auto event) { retired.push_back(std::move(event)); });
+    const auto oldPacing = pacing, oldReleased = released;
+    auto *raw = static_cast<Output::FlipEvent *>(device.commits.back().userData);
+    ASSERT_NE(raw, nullptr);
+    const auto stamp = std::chrono::floor<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() + clockOffset);
+    const auto micros = stamp.time_since_epoch().count();
+    Output::dispatchPageFlip(raw, 8, uint32_t(micros / 1000000),
+                             uint32_t(micros % 1000000), ++sequence);
+    EXPECT_EQ(pacing, oldPacing);
+    EXPECT_EQ(released, oldReleased + 2); // verified Off, not wrong CRTC
+    EXPECT_TRUE(*lifetimeFault);
+    ASSERT_EQ(retired.size(), 1u);
+    EXPECT_EQ(retired.front().get(), raw);
+    EXPECT_FALSE(retired.front()->delivered);
+    EXPECT_FALSE(retired.front()->output);
+    EXPECT_EQ(retired.front()->expectedCrtcId, 7u);
+    // Use the actual retired production dispatcher. A second wrong-CRTC
+    // callback in a later batch must not make this cookie collectible.
+    Output::dispatchPageFlip(raw, 8, uint32_t(micros / 1000000),
+                             uint32_t(micros % 1000000), ++sequence);
+    EXPECT_FALSE(retired.front()->delivered);
+    Output::dispatchPageFlip(raw, 7, uint32_t(micros / 1000000),
+                             uint32_t(micros % 1000000), ++sequence);
+    EXPECT_TRUE(retired.front()->delivered);
+    EXPECT_EQ(pacing, oldPacing);
+    EXPECT_EQ(released, oldReleased + 2);
+    drm->setEventRetirementHandler({});
+}
+
+TEST_F(ExperimentalVrrOutputTest, ReceiptSessionQueryCannotReplaceOwnerOrAcknowledgeStaleSecurity)
+{
+    ASSERT_NO_FATAL_FAILURE(activate());
+    drawNext();
+    auto *raw = static_cast<Output::FlipEvent *>(device.commits.back().userData);
+    ASSERT_NE(raw, nullptr);
+    const auto stamp = std::chrono::floor<std::chrono::microseconds>(
+            std::chrono::steady_clock::now() + clockOffset);
+    const auto micros = stamp.time_since_epoch().count();
+    const int oldPacing = pacing, oldReleased = released;
+    const auto oldWrites = device.realCommitCount();
+    bool entered = false;
+    activeQuery = [&] {
+        if (!entered) {
+            entered = true;
+            drm->setSecureScanout(true);
+            // The native query is adversarially reentrant but the receipt
+            // owns its transaction. No old owner or nested Off yet.
+            EXPECT_EQ(released, oldReleased);
+            EXPECT_EQ(device.realCommitCount(), oldWrites);
+        }
+        return active;
+    };
+    Output::dispatchPageFlip(raw, 7, uint32_t(micros / 1000000),
+                             uint32_t(micros % 1000000), ++sequence);
+    activeQuery = {};
+    EXPECT_TRUE(entered);
+    EXPECT_EQ(pacing, oldPacing);
+    EXPECT_EQ(released, oldReleased + 2); // only verified Off releases both
+    EXPECT_TRUE(drm->lastPresentedFrameWasSecure());
+    EXPECT_FALSE(*lifetimeFault); // intentional lock, intact authority
 }
 
 TEST_F(ExperimentalVrrOutputTest, DuplicateSequenceIsNotQualificationOrPresentation)
@@ -2038,6 +2495,41 @@ TEST_F(ExperimentalVrrOutputTest, PartialNativeModeChangeDoesNotRestoreOldAdapti
     expectFixed(device.commits.back().request);
     EXPECT_FALSE(drm->acceptedVrrHint()); // Recovery required, not an invented old hint.
     EXPECT_FALSE(drm->lastPresentedFrameWasSecure());
+}
+
+TEST_F(ExperimentalVrrOutputTest, AdaptiveDeviceReturnsFixedBeforeAnotherDeviceIsEnabled)
+{
+    ASSERT_NO_FATAL_FAILURE(activate());
+    route = false;
+    std::vector<std::string> writes;
+    cutefish::testing::FakeDrmDevice other;
+    auto second = secondOutput(false, &other);
+    ASSERT_TRUE(second);
+    accept = [&](const auto &commit) {
+        if (!(commit.flags & DRM_MODE_ATOMIC_TEST_ONLY)) {
+            expectFixed(commit.request);
+            writes.push_back("fixed");
+        }
+        return true;
+    };
+    other.commitFilter = [&](const auto &commit) {
+        if (!(commit.flags & DRM_MODE_ATOMIC_TEST_ONLY)) {
+            EXPECT_EQ(writes, (std::vector<std::string> {"fixed"}));
+            writes.push_back("second");
+        }
+        return true;
+    };
+    // Enumeration order is deliberately opposite native timing dependency.
+    const bool configured = Output::configure({{second.get(), second->mode(), true},
+                                               {drm.get(), drm->mode(), true}}, false);
+    accept = {};
+    other.commitFilter = {};
+    ASSERT_TRUE(configured);
+    EXPECT_EQ(writes, (std::vector<std::string> {"fixed", "second"}));
+    EXPECT_TRUE(drm->isEnabled());
+    EXPECT_TRUE(second->isEnabled());
+    EXPECT_EQ(drm->acceptedVrrHint(), std::optional<bool>(false));
+    EXPECT_FALSE(drm->permitsFifoRoute());
 }
 
 TEST_F(ExperimentalVrrOutputTest, RejectedDisableHintDoesNotContinueAdaptiveFrames)
@@ -2673,14 +3165,19 @@ TEST_F(ExperimentalVrrOutputTest, StationaryRuntimeCursorSurvivesOffPublicationA
     {
         display::DisplayRuntime runtime(manager, &backend, {&model}, globals, primary, server,
                                         compositor, input, wm, scene, cursor, &router, updating);
-        ASSERT_TRUE(route->waitingForPrivateNativeCursorClear());
-        ASSERT_TRUE(cursor.isHardware()); // Private sink currently suppresses a duplicate.
+        ASSERT_FALSE(route->waitingForPrivateNativeCursorClear());
+        ASSERT_FALSE(route->usesPrivateCursorPolicy()); // Binding is not native admission.
+        ASSERT_TRUE(cursor.isHardware()); // The disabled sink consumes the cursor image.
         ASSERT_FALSE(image->isVisible());
         cursor.setHeld(true);
         runtime.privateCursorReady = [&] { cursor.setHeld(false); };
         const auto position = seat.cursorPosition();
         using Power = display::NativeDisplayDelegate::PowerState;
-        // First accepted KMS transaction is Off: there has been no route/shape change to select software.
+        // The first accepted active modeset reserves and verifies the private route.
+        ASSERT_TRUE(runtime.setPower({}, Power::On).succeeded);
+        ASSERT_TRUE(route->privateSoftwareCursorReady());
+        ASSERT_FALSE(cursor.isHardware());
+        // A stationary cursor survives Off and On without a route/shape change.
         ASSERT_TRUE(runtime.setPower({}, Power::Off).succeeded);
         EXPECT_TRUE(route->privateSoftwareCursorReady());
         EXPECT_FALSE(cursor.isHardware());
@@ -2769,6 +3266,261 @@ TEST_F(ExperimentalVrrOutputTest, StationaryRuntimeCursorSurvivesOffPublicationA
     for (auto *global : globals)
         wayland::removeOutputGlobal(global);
     seat.shutdown();
+}
+
+class RuntimeVrrRoutesTest : public ExperimentalVrrOutputTest
+{
+protected:
+    class Session final : public backend::Session {
+    public:
+        std::string seatName() const override { return "test"; }
+        bool isActive() const override { return true; }
+        int openDevice(const std::string &, int *) override { return -1; }
+        void closeDevice(int) override {}
+        void switchSession(int) override {}
+    } session;
+    cutefish::testing::FakeDrmDevice panelDevice;
+    std::unique_ptr<backend::DrmBackend> nativeBackend;
+    compositor::Output panelModel, externalModel;
+    input::Seat runtimeSeat {&compositor};
+    input::InputManager runtimeInput {&runtimeSeat};
+    wm::WindowManager runtimeWm {&compositor, &runtimeSeat};
+    cursor::OutputCursorRouter router;
+    cursor::Cursor runtimeCursor {runtimeSeat, *scene.root(), 24};
+    display::DisplayManager manager;
+    std::vector<wl_global *> globals {nullptr, nullptr};
+    wl_global *primary = nullptr;
+    bool updating = false;
+    std::unique_ptr<display::DisplayRuntime> runtime;
+    Output *panel = nullptr, *external = nullptr;
+
+    display::DisplayId panelId() const { return display::DisplayId(panelModel.displayId); }
+    display::DisplayId externalId() const { return display::DisplayId(externalModel.displayId); }
+
+    void SetUp() override
+    {
+        ExperimentalVrrOutputTest::SetUp();
+        ASSERT_FALSE(HasFatalFailure());
+        panelModel.name = panelModel.model = "eDP-1";
+        externalModel.name = externalModel.model = "HDMI-A-1";
+        panelModel.pixelSize = externalModel.pixelSize = {16, 16};
+        panelModel.physicalSizeMm = externalModel.physicalSizeMm = {0, 0};
+        panelModel.refreshMilliHz = externalModel.refreshMilliHz = 60000;
+        externalModel.position = {16, 0};
+        display::DisplayRuntime::initialize(manager, nullptr, {&panelModel, &externalModel},
+                                            "runtime-native-topology", compositor, runtimeInput);
+        ASSERT_TRUE(manager.applied());
+        const auto &mode = *manager.hardware()->displays.front().currentMode;
+        auto nativeMode = initialConfig.mode;
+        nativeMode.htotal = mode.horizontalTotal;
+        nativeMode.vtotal = mode.verticalTotal;
+        nativeMode.clock = mode.pixelClockKHz;
+        initialConfig.modes = {nativeMode};
+
+        // Two independent native devices: the same connector/CRTC numbers on
+        // the second GPU must still count as two distinct routes.
+        for (const auto &plane : initialConfig.planes)
+            panelDevice.currentPlanes.emplace(plane.id, plane.properties);
+        configureTestCursor(panelDevice);
+        auto internal = secondOutput(false, &panelDevice);
+        auto hdmi = secondOutput(false, &device);
+        ASSERT_TRUE(internal && hdmi);
+        internal->setExperimentalVrr(true, lifetimeFault);
+        hdmi->setExperimentalVrr(true, lifetimeFault);
+        panel = internal.get();
+        external = hdmi.get();
+        nativeBackend = std::make_unique<backend::DrmBackend>(&session);
+        backend::DrmBackendTestAccess::adopt(*nativeBackend, std::move(internal));
+        backend::DrmBackendTestAccess::adopt(*nativeBackend, std::move(hdmi));
+        runtime = std::make_unique<display::DisplayRuntime>(
+                manager, nativeBackend.get(),
+                std::vector<compositor::Output *>{&panelModel, &externalModel},
+                globals, primary, server, compositor, runtimeInput, runtimeWm, scene,
+                runtimeCursor, &router, updating);
+        ASSERT_FALSE(external->usesPrivateCursorPolicy());
+        ASSERT_FALSE(panel->usesPrivateCursorPolicy());
+    }
+
+    void TearDown() override
+    {
+        runtime.reset();
+        for (auto *global : globals)
+            wayland::removeOutputGlobal(global);
+        runtimeSeat.shutdown();
+        accept = {};
+        panelDevice.commitFilter = {};
+        nativeBackend.reset(); // native targets must retire before the EGL fixture
+        ExperimentalVrrOutputTest::TearDown();
+    }
+
+    display::DisplayConfiguration request(bool internalEnabled, bool externalEnabled) const
+    {
+        const auto &hardware = *manager.hardware();
+        display::DisplayConfiguration configuration;
+        configuration.base = {hardware.compositorInstanceId, hardware.topologyGeneration,
+                              manager.applied()->revision};
+        configuration.displays = {
+                {panelId(), internalEnabled, *hardware.displays[0].currentMode, {}, display::DisplayRotation::Normal},
+                {externalId(), externalEnabled, *hardware.displays[1].currentMode, {}, display::DisplayRotation::Normal}};
+        configuration.primary = externalEnabled ? externalId() : panelId();
+        if (internalEnabled && externalEnabled)
+            configuration.placements.push_back({panelId(), externalId(), display::LayoutEdge::Left, 0});
+        return configuration;
+    }
+
+    void drawExternal()
+    {
+        const size_t next = events.size();
+        external->scheduleFrame(Output::Reason::Surface);
+        ASSERT_TRUE(waitEvents(next + 1));
+        ASSERT_EQ(events.size(), next + 1);
+        actual(next);
+    }
+};
+
+TEST_F(RuntimeVrrRoutesTest, DisabledConnectedPanelDoesNotPreventFreshExternalPrivateCommit)
+{
+    using Mode = display::NativeDisplayDelegate::ConfigureMode;
+    const auto configuration = request(false, true);
+    // A speculative or rejected native test cannot reserve a private domain.
+    accept = [](const auto &commit) { return !(commit.flags & DRM_MODE_ATOMIC_TEST_ONLY); };
+    EXPECT_FALSE(runtime->configure(configuration, Mode::TestOnly).succeeded);
+    EXPECT_TRUE(external->permitsFifoRoute());
+    accept = {};
+    ASSERT_TRUE(runtime->configure(configuration, Mode::TestOnly).succeeded);
+    EXPECT_TRUE(external->permitsFifoRoute());
+    ASSERT_TRUE(runtime->configure(configuration, Mode::Commit).succeeded);
+    EXPECT_TRUE(external->isEnabled());
+    EXPECT_FALSE(panel->isEnabled());
+    EXPECT_TRUE(external->privateSoftwareCursorReady());
+    EXPECT_FALSE(external->permitsFifoRoute());
+    EXPECT_TRUE(panel->permitsFifoRoute());
+
+    auto applied = *manager.applied();
+    ++applied.revision;
+    applied.logicalDisplays.erase(applied.logicalDisplays.begin());
+    applied.logicalDisplays.front().primary = true;
+    applied.logicalDisplays.front().bounds = {0, 0, 16, 16};
+    applied.logicalDisplays.front().workArea = applied.logicalDisplays.front().bounds;
+    applied.physicalDisplays[0].currentMode.reset();
+    applied.placements.clear();
+    ASSERT_TRUE(manager.installApplied(std::move(applied)));
+    EXPECT_FALSE(runtimeCursor.isHardware());
+
+    // An omitted live private route cannot be bypassed by a native batch
+    // which enables only the other connector.
+    auto incomplete = request(true, false);
+    incomplete.displays.pop_back();
+    const auto externalWrites = device.realCommitCount();
+    const auto panelWrites = panelDevice.realCommitCount();
+    EXPECT_EQ(runtime->configure(incomplete, Mode::TestOnly).error.code,
+              display::DisplayErrorCode::InvalidLayout);
+    EXPECT_EQ(runtime->configure(incomplete, Mode::Commit).error.code,
+              display::DisplayErrorCode::InvalidLayout);
+    EXPECT_EQ(device.realCommitCount(), externalWrites);
+    EXPECT_EQ(panelDevice.realCommitCount(), panelWrites);
+    EXPECT_TRUE(external->isEnabled());
+    EXPECT_FALSE(panel->isEnabled());
+}
+
+TEST_F(RuntimeVrrRoutesTest, DockedPowerRouteQualifiesWithLogicalPanelThenStaysPrivateWhenItWakes)
+{
+    using Power = display::NativeDisplayDelegate::PowerState;
+    // Keep both logical destinations in the published layout. The powered
+    // off panel has no native route, unlike a software-blanked CRTC.
+    ASSERT_TRUE(runtime->setPower({panelId()}, Power::Off).succeeded);
+    ASSERT_EQ(manager.applied()->logicalDisplays.size(), 2u);
+    ASSERT_TRUE(external->privateSoftwareCursorReady());
+    ASSERT_FALSE(panel->isEnabled());
+    ASSERT_TRUE(external->isEnabled());
+    EXPECT_FALSE(runtimeCursor.isHardware());
+    storage = std::make_shared<ScanoutStorage>();
+    external->setScanoutPlanner([this](const base::Size &size, size_t) {
+        scene::OverlayPlan plan;
+        plan.primary.buffer = storage;
+        plan.primary.sourceRect = plan.primary.displayRect = base::Rect(size);
+        plan.primary.opaque = true;
+        return plan;
+    });
+    external->setBeginFrameCallback([](double) { return render::FrameDemand::Draw; });
+    for (int frame = 0; frame < 5 && external->acceptedVrrHint() != true; ++frame)
+        ASSERT_NO_FATAL_FAILURE(drawExternal());
+    ASSERT_EQ(external->acceptedVrrHint(), std::optional<bool>(true));
+
+    std::vector<char> realOrder;
+    accept = [this, &realOrder](const auto &commit) {
+        if (!(commit.flags & DRM_MODE_ATOMIC_TEST_ONLY) && hint(commit, false))
+            realOrder.push_back('A'); // establish the existing private CRTC fixed
+        return true;
+    };
+    panelDevice.commitFilter = [&realOrder](const auto &commit) {
+        bool found = false;
+        if (!(commit.flags & DRM_MODE_ATOMIC_TEST_ONLY)
+            && propertyValue(commit.request, 7, 21, &found) == 1 && found)
+            realOrder.push_back('B'); // the other device becomes active
+        return true;
+    };
+    const auto woke = runtime->setPower({panelId()}, Power::On);
+    accept = {};
+    panelDevice.commitFilter = {};
+    ASSERT_TRUE(woke.succeeded);
+    ASSERT_NE(std::ranges::find(realOrder, 'A'), realOrder.end());
+    ASSERT_NE(std::ranges::find(realOrder, 'B'), realOrder.end());
+    EXPECT_LT(std::ranges::find(realOrder, 'A'), std::ranges::find(realOrder, 'B'));
+    ASSERT_TRUE(panel->isEnabled());
+    ASSERT_TRUE(external->isEnabled());
+    EXPECT_EQ(external->acceptedVrrHint(), std::optional<bool>(false));
+    EXPECT_FALSE(external->permitsFifoRoute()); // private owner, now fixed
+    EXPECT_TRUE(panel->permitsFifoRoute());
+    EXPECT_TRUE(panel->ordinarySoftwareCursorReady()); // ordinary peer's explicit native detach
+    EXPECT_FALSE(runtimeCursor.isHardware()); // no mixed hardware/software cursor routing
+    runtimeInput.warpPointer({8.0, 8.0});
+    runtimeInput.warpPointer({24.0, 8.0});
+    EXPECT_FALSE(runtimeCursor.isHardware());
+    EXPECT_EQ(device.setCursorCalls, 0);
+    EXPECT_EQ(device.moveCursorCalls, 0);
+    EXPECT_EQ(panelDevice.setCursorCalls, 0);
+    EXPECT_EQ(panelDevice.moveCursorCalls, 0);
+
+    // Closing the lid again can requalify this same lifetime-private route;
+    // no owner replacement or public-to-private promotion is involved.
+    ASSERT_TRUE(runtime->setPower({panelId()}, Power::Off).succeeded);
+    EXPECT_FALSE(panel->isEnabled());
+    EXPECT_FALSE(external->permitsFifoRoute());
+    for (int frame = 0; frame < 5 && external->acceptedVrrHint() != true; ++frame)
+        ASSERT_NO_FATAL_FAILURE(drawExternal());
+    EXPECT_EQ(external->acceptedVrrHint(), std::optional<bool>(true));
+}
+
+TEST_F(RuntimeVrrRoutesTest, OmittedNativeRouteNeverProvidesFreshReservation)
+{
+    using Mode = display::NativeDisplayDelegate::ConfigureMode;
+    auto incomplete = request(false, true);
+    incomplete.displays.erase(incomplete.displays.begin());
+    // Even an apparently disabled fresh native object may still be showing
+    // an inherited CRTC; an omitted connector is not a native disable.
+    ASSERT_TRUE(runtime->configure(incomplete, Mode::Commit).succeeded);
+    EXPECT_TRUE(external->isEnabled());
+    EXPECT_TRUE(external->permitsFifoRoute());
+    EXPECT_FALSE(external->usesPrivateCursorPolicy());
+    // A new complete layout cannot promote the now-used public allocation.
+    ASSERT_TRUE(runtime->configure(request(false, true), Mode::Commit).succeeded);
+    EXPECT_TRUE(external->permitsFifoRoute());
+}
+
+TEST_F(RuntimeVrrRoutesTest, PoweredOffMirrorDestinationDoesNotPermitPrivateRoute)
+{
+    using Power = display::NativeDisplayDelegate::PowerState;
+    auto mirrored = *manager.applied();
+    ++mirrored.revision;
+    mirrored.logicalDisplays.front().destinations.push_back(externalId());
+    mirrored.logicalDisplays.pop_back();
+    mirrored.placements.clear();
+    ASSERT_TRUE(manager.installApplied(std::move(mirrored)));
+    ASSERT_TRUE(runtime->setPower({panelId()}, Power::Off).succeeded);
+    EXPECT_FALSE(panel->isEnabled());
+    EXPECT_TRUE(external->isEnabled());
+    EXPECT_TRUE(external->permitsFifoRoute());
 }
 
 TEST_F(DrmVrrOutputTest, PrivateOptInWithoutExplicitAssignedCursorPlaneStaysOrdinary)
@@ -4678,7 +5430,17 @@ TEST_F(ExperimentalVrrOutputTest, PrivateTelemetryClassifiesActualImagesBeforeOb
     EXPECT_EQ(statCounter(*drm, "kernel-unclassified-events"), 2u);
     EXPECT_EQ(statCounter(*drm, "kernel-direct-events"), 0u);
     EXPECT_EQ(statCounter(*drm, "flip-timeouts"), 0u);
-    EXPECT_TRUE(*lifetimeFault);
+    EXPECT_FALSE(*lifetimeFault);
+    EXPECT_TRUE(*timingFault);
+    ASSERT_TRUE(drm->retireForReprobe(true, true));
+    cutefish::testing::FakeDrmDevice other;
+    auto replacement = secondOutput(false, &other);
+    ASSERT_TRUE(replacement);
+    replacement->setExperimentalVrr(true, lifetimeFault, timingFault);
+    replacement->setVrrRouteQuery([] { return true; }, true);
+    EXPECT_NE(replacement->statsLine().find("experimental-vrr-private false"), std::string::npos);
+    ASSERT_TRUE(replacement->enable());
+    EXPECT_EQ(replacement->acceptedVrrHint(), std::optional<bool>(false));
 }
 
 TEST_F(ExperimentalVrrOutputTest, AcceptedModesetObserverCannotReplaceInstalledPrivateOwnerOrAcknowledgeItAfterLock)
@@ -4879,7 +5641,8 @@ TEST_F(ExperimentalVrrOutputTest, DeferredOriginalFutureStampNeverBecomesValidAs
         EXPECT_EQ(device.realCommitCount(), writes + 1);
     };
     drawNext();
-    ASSERT_TRUE(test::runUntil([&] { return *lifetimeFault; }));
+    ASSERT_TRUE(test::runUntil([&] { return *timingFault; }));
+    EXPECT_FALSE(*lifetimeFault);
     EXPECT_EQ(notified, 1);
     EXPECT_EQ(statCounter(*drm, "unique-completions"), completions + 1);
     EXPECT_EQ(statCounter(*drm, "kernel-unclassified-events"), unclassified + 1);
@@ -5553,6 +6316,123 @@ TEST_F(DrmOutputTest, FifoLostClockAndOldNativeEventCannotCertifyNewIncarnation)
     flipAt(3, *frozenClock, 45);
     EXPECT_TRUE(drm->fifoPacingAvailable());
     EXPECT_EQ(availability, (std::vector<bool> {false, true, false, true}));
+}
+
+TEST_F(DrmOutputTest, FutureOrdinaryReceiptsPreserveRawPhaseAndSubmissionOrder)
+{
+    frozenClock = render::OutputScheduler::Clock::now();
+    auto &first = update();
+    ASSERT_TRUE(drm->enable());
+    ASSERT_EQ(events.size(), 1u);
+    *frozenClock += nativePeriod();
+    update();
+    drm->scheduleFrame();
+    ASSERT_TRUE(waitEvents(2));
+
+    std::vector<uint64_t> frames, phases;
+    auto presented = drm->imagePresented.connect([&](uint64_t frame, uint64_t time) {
+        frames.push_back(frame);
+        phases.push_back(time);
+    });
+    const auto firstPhase = std::chrono::floor<std::chrono::microseconds>(
+            *frozenClock + std::chrono::milliseconds(1));
+    const auto nextPhase = std::chrono::floor<std::chrono::microseconds>(
+            *frozenClock + std::chrono::milliseconds(2));
+    // A second real native callback cannot overtake the mode's first token.
+    // Keep dispatch synchronous so a real timerfd does not expire against
+    // a deliberately frozen mock clock before the test advances it.
+    dispatchFlipAt(1, nextPhase, 43);
+    EXPECT_TRUE(frames.empty());
+    dispatchFlipAt(0, firstPhase, 42);
+    dispatchFlipAt(0, *frozenClock, 100);
+    EXPECT_FALSE(drm->fifoPacingAvailable());
+    EXPECT_TRUE(frames.empty());
+    EXPECT_TRUE(first.events.empty());
+    EXPECT_EQ(pacing, 0);
+    EXPECT_EQ(statCounter(*drm, "flip-timeouts"), 0u);
+    EXPECT_EQ(statCounter(*drm, "unique-completions"), 2u);
+
+    // Both phases have now reached the injected clock. Drain both in
+    // submission order regardless of which receipt arrived first.
+    *frozenClock = nextPhase;
+    ASSERT_TRUE(test::runUntil([&] { return frames.size() == 2; }));
+    ASSERT_GE(roundtrip(), 0);
+    EXPECT_FALSE(first.events.empty());
+    EXPECT_EQ(frames.front(), events[0].frame);
+    EXPECT_EQ(phases.front(), uint64_t(std::chrono::nanoseconds(firstPhase.time_since_epoch()).count()));
+    EXPECT_EQ(frames.back(), events[1].frame);
+    EXPECT_EQ(phases.back(), uint64_t(std::chrono::nanoseconds(nextPhase.time_since_epoch()).count()));
+    EXPECT_EQ(pacing, 2);
+    EXPECT_EQ(statCounter(*drm, "last-kernel-sequence"), 43u);
+    EXPECT_TRUE(drm->fifoPacingAvailable());
+    flipAt(1, *frozenClock, 44);
+    EXPECT_EQ(frames.size(), 2u);
+}
+
+TEST_F(DrmOutputTest, EqualFuturePhaseCannotPublishSecondHardwarePresentation)
+{
+    frozenClock = render::OutputScheduler::Clock::now();
+    update();
+    ASSERT_TRUE(drm->enable());
+    ASSERT_EQ(events.size(), 1u);
+    *frozenClock += nativePeriod();
+    auto &second = update();
+    drm->scheduleFrame();
+    ASSERT_TRUE(waitEvents(2));
+    const auto phase = std::chrono::floor<std::chrono::microseconds>(
+            *frozenClock + std::chrono::milliseconds(1));
+
+    std::vector<uint64_t> frames, phases;
+    auto presented = drm->imagePresented.connect([&](uint64_t frame, uint64_t time) {
+        frames.push_back(frame);
+        phases.push_back(time);
+    });
+    // Both receipts independently look plausible against the old clock,
+    // but the ordered second token cannot repeat the first native phase.
+    dispatchFlipAt(1, phase, 43);
+    dispatchFlipAt(0, phase, 42);
+    EXPECT_TRUE(frames.empty());
+    EXPECT_EQ(pacing, 0);
+    *frozenClock = phase;
+    ASSERT_TRUE(test::runUntil([&] { return frames.size() == 2; }));
+    ASSERT_GE(roundtrip(), 0);
+    EXPECT_EQ(frames, (std::vector<uint64_t> {events[0].frame, events[1].frame}));
+    EXPECT_EQ(phases, (std::vector<uint64_t> {
+            uint64_t(std::chrono::nanoseconds(phase.time_since_epoch()).count()), 0}));
+    EXPECT_EQ(second.events, std::vector<char> {'d'});
+    EXPECT_EQ(pacing, 2); // Both actual native owners retire.
+    EXPECT_FALSE(drm->fifoPacingAvailable());
+    EXPECT_EQ(statCounter(*drm, "flip-timeouts"), 0u);
+}
+
+TEST_F(DrmOutputTest, SynchronousFutureReceiptWaitsForAcceptedOwnerAndSchedulerToken)
+{
+    frozenClock = render::OutputScheduler::Clock::now();
+    const auto phase = std::chrono::floor<std::chrono::microseconds>(
+            *frozenClock + std::chrono::milliseconds(1));
+    int called = 0;
+    const auto original = drm->presentationSubmitted;
+    drm->presentationSubmitted = [&](const auto &submission) {
+        original(submission);
+        if (++called != 1)
+            return;
+        ASSERT_EQ(events.size(), 1u);
+        flipAt(0, phase, 42);
+        flipAt(0, *frozenClock, 100);
+        EXPECT_EQ(pacing, 0);
+        EXPECT_FALSE(drm->fifoPacingAvailable());
+    };
+    update();
+    ASSERT_TRUE(drm->enable());
+    EXPECT_EQ(called, 1);
+    EXPECT_EQ(pacing, 0);
+    EXPECT_FALSE(drm->fifoPacingAvailable());
+    *frozenClock = phase;
+    ASSERT_TRUE(test::runUntil([&] { return pacing == 1; }));
+    EXPECT_EQ(statCounter(*drm, "last-kernel-sequence"), 42u);
+    EXPECT_EQ(statCounter(*drm, "unique-completions"), 1u);
+    EXPECT_TRUE(drm->fifoPacingAvailable());
+    drm->presentationSubmitted = original;
 }
 
 TEST_F(DrmOutputTest, FifoProofNeedsActualSubmitTimestampAndAdvancingNativeCounter)

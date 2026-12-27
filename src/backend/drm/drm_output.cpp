@@ -10,6 +10,9 @@
 #include <drm_fourcc.h>
 #include <gbm.h>
 #include <xf86drm.h>
+#include <sys/epoll.h>
+#include <sys/timerfd.h>
+#include <unistd.h>
 
 #include <algorithm>
 #include <cerrno>
@@ -23,6 +26,7 @@
 #include "backend/drm/drm_cursor.h"
 #include "backend/drm/drm_device_api.h"
 #include "backend/drm/drm_framebuffer.h"
+#include "backend/drm/drm_flip_timestamp.h"
 #include "backend/drm/drm_multi_device_planner.h"
 #include "backend/drm/drm_selection.h"
 #include "base/auto_reset.h"
@@ -115,6 +119,7 @@ DrmOutput::~DrmOutput()
     if (m_vrrPrivatePath)
         m_retiring = true; // Destruction cannot schedule recovery or reenter configuration.
     disable();
+    cancelPresentationDeadlines();
     for (auto &entry : m_events)
         retireEvent(std::move(entry.second));
     reportStats();
@@ -329,7 +334,8 @@ void DrmOutput::withdrawSecurePresentation()
         m_queuedFrame->submitted.secure = false;
     m_forceFrame = true;
     scheduleFrame(Reason::Scene);
-    if (m_vrrPrivatePath && m_secureScanout && (vrrTimingActive() || !m_events.empty())) {
+    if (m_vrrPrivatePath && (m_vrrPresentation
+        || (m_secureScanout && (vrrTimingActive() || !m_events.empty())))) {
         // Lock must never wait for an old private/variable frame. Outside a
         // render/configuration stack this is an intentional, not timing-fault,
         // recovery; a verified dark route can satisfy explicit power Off.
@@ -523,6 +529,7 @@ void DrmOutput::resetNativeSequenceEpoch()
 {
     ++m_nativeEpoch;
     m_epochLastSequence.reset();
+    m_lastOrdinaryStamp.reset();
 }
 
 bool DrmOutput::configure(const std::vector<Configuration> &configuration, bool testOnly,
@@ -592,11 +599,26 @@ bool DrmOutput::configureImpl(const std::vector<Configuration> &configuration, b
     };
     std::set<std::pair<DrmDeviceApi *, uint32_t>> connectors, crtcs, primaryPlanes;
     std::map<DrmBackend *, uint64_t> epochs;
+    // Capture all backend topology epochs before the first property/session
+    // query: a callback on one device may invalidate a different device.
+    for (const auto &change : configuration)
+        if (change.output && change.output->m_backend)
+            epochs.try_emplace(change.output->m_backend, change.output->m_backend->topologyEpoch());
     std::map<DrmOutput *, uint64_t> secureGenerations;
     std::map<DrmOutput *, uint64_t> authorityGenerations;
     std::map<DrmOutput *, uint64_t> nativeGenerations;
+    std::set<DrmOutput *> privateReservations, softwareCursorPeers;
+    const bool prospectiveSingleton = std::count_if(configuration.begin(), configuration.end(),
+            [](const auto &change) { return change.enabled; }) == 1;
     struct Settled {
         std::vector<base::WeakPtr<DrmOutput>> outputs;
+        void add(DrmOutput *output)
+        {
+            if (std::none_of(outputs.begin(), outputs.end(), [&](const auto &weak) {
+                    return weak.get() == output;
+                }))
+                outputs.push_back(output->weakPtr());
+        }
         ~Settled()
         {
             for (const auto &output : outputs)
@@ -622,6 +644,8 @@ bool DrmOutput::configureImpl(const std::vector<Configuration> &configuration, b
         explicit Configuring(DrmOutput &o) : output(o) { output.m_configuring = true; }
         ~Configuring()
         {
+            output.m_vrrAdmissionPending = false;
+            output.m_peerCursorPending = false;
             output.m_configuring = false;
             if (auto epoch = std::exchange(output.m_configurationRetryEpoch, std::nullopt))
                 output.requestFailedImageRetry(*epoch);
@@ -666,8 +690,52 @@ bool DrmOutput::configureImpl(const std::vector<Configuration> &configuration, b
                     + " has no confirmed refresh hint; reprobe required";
             return report(DrmCommitStatus::Invalidated);
         }
-        if (output->m_vrrPrivatePath) {
-            settled.outputs.push_back(output->weakPtr());
+        guards.push_back(std::make_unique<Configuring>(*output));
+        // The prospective layout decides reservation, not connector inventory
+        // or the old published route. Keep the cursor and public-route state
+        // untouched until the actual blocking candidate is accepted.
+        if (change.reservePrivateVrr && prospectiveSingleton && change.enabled && !change.blanked
+            && output->pristinePrivateVrrCandidate(true)) {
+            settled.add(output);
+            output->m_vrrAdmissionPending = true;
+            const auto authorityEpoch = output->m_vrrAuthorityEpoch;
+            const auto secureGeneration = output->m_secureGeneration;
+            const bool canDetach = output->checkAssignedCursorPlanes(CursorPlaneCheck::CanDetach);
+            const bool sessionActive = output->m_sessionActive && output->m_sessionActive();
+            if (!sessionActive || authorityEpoch != output->m_vrrAuthorityEpoch
+                || secureGeneration != output->m_secureGeneration)
+                return report(DrmCommitStatus::Invalidated);
+            if (canDetach && output->pristinePrivateVrrCandidate(true))
+                privateReservations.insert(output);
+            else
+                output->m_vrrAdmissionPending = false; // unsupported: retain ordinary fixed route
+        }
+        if (change.enabled && !output->m_vrrPrivatePath && !privateReservations.contains(output)
+            && (change.requireSoftwareCursor || output->m_peerSoftwareCursor)) {
+            // A live public hardware cursor is not silently transferred into
+            // the global software policy. The expected peer is either dark
+            // or has already been using software; require native inventory
+            // proof even when our legacy cursor reports invisible.
+            // The following property/session callbacks can dispatch a wake
+            // even if proof later rejects. Register the settle before them.
+            settled.add(output);
+            output->m_peerCursorPending = true;
+            const auto authorityEpoch = output->m_vrrAuthorityEpoch;
+            const auto secureGeneration = output->m_secureGeneration;
+            if (output->drawingFrame() || (output->m_cursor && output->m_cursor->isVisible())
+                || !output->checkAssignedCursorPlanes(CursorPlaneCheck::CanDetach, false)
+                || !output->m_sessionActive || !output->m_sessionActive()
+                || (output->m_cursor && output->m_cursor->isVisible())
+                || authorityEpoch != output->m_vrrAuthorityEpoch
+                || secureGeneration != output->m_secureGeneration) {
+                detail = "Cannot prove native cursor detachment for a private route's ordinary peer";
+                return report(DrmCommitStatus::Invalidated);
+            }
+            softwareCursorPeers.insert(output);
+        }
+        if (output->m_vrrPrivatePath || privateReservations.contains(output)
+            || softwareCursorPeers.contains(output)) {
+            settled.add(output);
             secureGenerations.emplace(output, output->m_secureGeneration);
             authorityGenerations.emplace(output, output->m_vrrAuthorityEpoch);
             nativeGenerations.emplace(output, output->m_nativeEpoch);
@@ -675,13 +743,10 @@ bool DrmOutput::configureImpl(const std::vector<Configuration> &configuration, b
         connectors.insert({device, output->m_config.connectorId});
         crtcs.insert({device, output->m_config.crtcId});
         primaryPlanes.insert({device, output->m_config.planeId});
-        if (output->m_backend)
-            epochs[output->m_backend] = output->m_backend->topologyEpoch();
         if (authority)
             startupRoutes.push_back({output->weakPtr(), output->m_backend,
                     output->m_backend ? output->m_backend->topologyEpoch() : 0,
                     output->m_nativeEpoch, output->m_secureGeneration});
-        guards.push_back(std::make_unique<Configuring>(*output));
     }
     const auto startupRoutesMatch = [&] {
         return std::all_of(startupRoutes.begin(), startupRoutes.end(), [](const auto &route) {
@@ -700,20 +765,27 @@ bool DrmOutput::configureImpl(const std::vector<Configuration> &configuration, b
         // another route or toggle security. Confirm every epoch after all
         // current inventory reads, not merely an equal final policy bit.
         for (const auto &[output, epoch] : authorityGenerations)
-            if (!output->checkAssignedCursorPlanes(CursorPlaneCheck::CanDetach))
+            if (!output->checkAssignedCursorPlanes(CursorPlaneCheck::CanDetach,
+                                                    !softwareCursorPeers.contains(output)))
                 return false;
         for (const auto &[backend, epoch] : epochs)
             if (backend->topologyEpoch() != epoch)
                 return false;
-        if (!std::all_of(secureGenerations.begin(), secureGenerations.end(), [](const auto &entry) {
-                return entry.first->m_secureGeneration == entry.second;
-            })
-            || !std::all_of(authorityGenerations.begin(), authorityGenerations.end(), [](const auto &entry) {
-                return entry.first->m_vrrAuthorityEpoch == entry.second;
-            })
-            || !std::all_of(nativeGenerations.begin(), nativeGenerations.end(), [](const auto &entry) {
-                return entry.first->m_nativeEpoch == entry.second;
-            }))
+        const auto generationsMatch = [&] {
+            return std::all_of(secureGenerations.begin(), secureGenerations.end(), [](const auto &entry) {
+                       return entry.first->m_secureGeneration == entry.second;
+                   }) && std::all_of(authorityGenerations.begin(), authorityGenerations.end(), [](const auto &entry) {
+                       return entry.first->m_vrrAuthorityEpoch == entry.second;
+                   }) && std::all_of(nativeGenerations.begin(), nativeGenerations.end(), [](const auto &entry) {
+                       return entry.first->m_nativeEpoch == entry.second;
+                   }) && std::all_of(privateReservations.begin(), privateReservations.end(), [](const auto *output) {
+                       return output->m_vrrAdmissionPending && output->pristinePrivateVrrCandidate(true);
+                   }) && std::all_of(softwareCursorPeers.begin(), softwareCursorPeers.end(), [](const auto *output) {
+                       return output->m_peerCursorPending && !output->drawingFrame()
+                               && (!output->m_cursor || !output->m_cursor->isVisible());
+                   });
+        };
+        if (!generationsMatch())
             return false;
         if (authority) {
             for (const auto &route : startupRoutes) {
@@ -727,7 +799,10 @@ bool DrmOutput::configureImpl(const std::vector<Configuration> &configuration, b
         return std::all_of(configuration.begin(), configuration.end(), [](const auto &change) {
             return !change.output->m_retiring && !change.output->m_vrrRecoveryRequested
                     && change.output->m_sessionActive && change.output->m_sessionActive();
-        });
+        }) && generationsMatch()
+                && std::all_of(epochs.begin(), epochs.end(), [](const auto &entry) {
+                    return entry.first->topologyEpoch() == entry.second;
+                });
     };
     const auto startupPolicyValid = [&] {
         if (!authority)
@@ -766,6 +841,8 @@ bool DrmOutput::configureImpl(const std::vector<Configuration> &configuration, b
         drmModeModeInfo mode = {};
         bool enabled = false;
         bool blanked = false;
+        bool reservePrivateVrr = false;
+        bool requireSoftwareCursor = false;
         bool reuse = false;
         std::optional<ReuseIdentity> retained;
         bool secure = false;
@@ -797,6 +874,7 @@ bool DrmOutput::configureImpl(const std::vector<Configuration> &configuration, b
         bool committed = false;
         bool restored = false;
         bool privateExperiment = false;
+        bool fixedBeforeOtherDevices = false;
     };
 
     std::vector<std::unique_ptr<DeviceBatch>> batches;
@@ -814,12 +892,19 @@ bool DrmOutput::configureImpl(const std::vector<Configuration> &configuration, b
         device = output->m_device;
         report(DrmCommitStatus::PreparationFailed);
         auto *batch = batchFor(device);
-        batch->privateExperiment |= output->m_vrrPrivatePath;
+        const bool reservePrivate = privateReservations.contains(output);
+        const bool softwarePeer = softwareCursorPeers.contains(output);
+        batch->privateExperiment |= output->m_vrrPrivatePath || reservePrivate || softwarePeer;
+        // When separate devices cannot commit atomically, establish fixed
+        // refresh on the old adaptive route before enabling another CRTC.
+        batch->fixedBeforeOtherDevices |= output->m_enabled && output->vrrTimingActive();
         auto item = std::make_unique<Prepared>();
         item->output = output;
         item->mode = change.mode;
         item->enabled = change.enabled;
         item->blanked = change.enabled && change.blanked;
+        item->reservePrivateVrr = reservePrivate;
+        item->requireSoftwareCursor = softwarePeer;
         item->secure = output->m_secureScanout;
         std::vector<PlaneContent> planes;
         if (change.enabled) {
@@ -854,7 +939,9 @@ bool DrmOutput::configureImpl(const std::vector<Configuration> &configuration, b
                 if (!item->target
                     || !output->fillModesetBuffer(item->target.get(), size,
                                                   !item->blanked && !testOnly
-                                                          && !(output->m_vrrPrivatePath && item->secure)))
+                                                          && (!softwarePeer || output->ordinarySoftwareCursorReady())
+                                                          && !((output->m_vrrPrivatePath || reservePrivate)
+                                                               && item->secure)))
                     return false;
                 if (output->m_createTarget) {
                     item->buffer = output->m_acquireBuffer();
@@ -881,8 +968,16 @@ bool DrmOutput::configureImpl(const std::vector<Configuration> &configuration, b
                 planes.push_back(std::move(disabled));
             }
         }
-        const auto request = output->m_scanout->buildRequest(
+        auto request = output->m_scanout->buildRequest(
                 planes, true, item->blob, !change.enabled, output->m_secureScanout);
+        if ((reservePrivate || softwarePeer) && output->m_scanout->m_hardwareCursor) {
+            // Normal modesets leave our legacy cursor alone. This first
+            // private modeset explicitly detaches inherited cursor planes,
+            // without changing the controller or dropping its cursor during
+            // TEST_ONLY. With no hardware cursor they are already cleared.
+            for (const auto *plane : output->m_scanout->m_cursorPlanes)
+                output->m_scanout->addPlaneProperties(request, *plane, PlaneContent(), true);
+        }
         batch->candidate.properties.insert(batch->candidate.properties.end(),
                                            request.properties.begin(), request.properties.end());
         auto oldPlanes = output->m_pendingFrame.planes.empty() ? output->m_scanoutFrame.planes
@@ -944,8 +1039,8 @@ bool DrmOutput::configureImpl(const std::vector<Configuration> &configuration, b
     // the experimental output after its policy changed.
     const auto preparedValid = [&] {
         return valid() && std::all_of(prepared.begin(), prepared.end(), [](const auto &item) {
-            return !item->output->m_vrrPrivatePath
-                    || item->secure == item->output->m_secureScanout;
+            return (!item->output->m_vrrPrivatePath && !item->reservePrivateVrr
+                    && !item->requireSoftwareCursor) || item->secure == item->output->m_secureScanout;
         });
     };
     DrmCommitStatus outcome = DrmCommitStatus::Success;
@@ -970,6 +1065,9 @@ bool DrmOutput::configureImpl(const std::vector<Configuration> &configuration, b
         allowFreshRetry();
         return report(outcome);
     }
+    std::stable_sort(batches.begin(), batches.end(), [](const auto &a, const auto &b) {
+        return a->fixedBeforeOtherDevices && !b->fixedBeforeOtherDevices;
+    });
     std::vector<DrmDeviceTransaction> transactions;
     for (const auto &owned : batches) {
         auto *batch = owned.get();
@@ -1113,6 +1211,8 @@ bool DrmOutput::configureImpl(const std::vector<Configuration> &configuration, b
         auto *batch = batchFor(output->m_device);
         if (!committed.succeeded && (!batch->committed || batch->restored))
             continue;
+        if (item->reservePrivateVrr)
+            output->adoptPrivateVrrReservation(); // a native private image now belongs to us
         if (item->reuse) {
             // All devices accepted, or this one kept its candidate after
             // failed compensation. Never retire the retained compositor FB.
@@ -1152,6 +1252,32 @@ bool DrmOutput::configureImpl(const std::vector<Configuration> &configuration, b
                         || !output->m_sessionActive || !output->m_sessionActive());
         };
         bool securityChanged = item->enabled && privateAuthorityChanged();
+        const auto peerAuthorityChanged = [&] {
+            if (!item->requireSoftwareCursor)
+                return false;
+            const bool active = output->m_sessionActive && output->m_sessionActive();
+            return !active || output->m_retiring
+                    || (output->m_backend && epochs.at(output->m_backend) != output->m_backend->topologyEpoch())
+                    || secureGenerations.at(output) != output->m_secureGeneration
+                    || authorityGenerations.at(output) != output->m_vrrAuthorityEpoch
+                    || nativeGenerations.at(output) + 1 != output->m_nativeEpoch;
+        };
+        if (item->requireSoftwareCursor) {
+            output->m_peerSoftwareCursor = true;
+            output->m_peerCursorCleared = false;
+            output->m_scanout->setHardwareCursor(false);
+            // The blocking modeset was accepted. Read back the complete
+            // assigned cursor inventory before any scene cursor is used.
+            const bool cleared = committed.succeeded && !peerAuthorityChanged()
+                    && output->checkAssignedCursorPlanes(CursorPlaneCheck::CursorDetached, false)
+                    && !peerAuthorityChanged();
+            output->m_peerCursorCleared = cleared;
+            output->m_peerCursorNativeEpoch = output->m_nativeEpoch;
+            output->m_peerCursorAuthorityEpoch = output->m_vrrAuthorityEpoch;
+            output->m_peerCursorTopologyEpoch = output->m_backend ? output->m_backend->topologyEpoch() : 0;
+            if (!cleared)
+                outcome = DrmCommitStatus::RollbackFailed;
+        }
         if (output->m_vrrPrivatePath) {
             // The candidate was accepted blocking. Only now retire older
             // events and native locks, and reset the timing epoch.
@@ -1218,7 +1344,8 @@ bool DrmOutput::configureImpl(const std::vector<Configuration> &configuration, b
         output->m_scanoutFrame.planes = {item->buffer->primary};
         output->m_scanoutFrame.composited = std::move(item->buffer);
         output->m_scanoutFrame.nativeConfirmed = committed.succeeded
-                && (!output->m_vrrPrivatePath || (!securityChanged && output->privateCursorClearKnown()));
+                && (!output->m_vrrPrivatePath || (!securityChanged && output->privateCursorClearKnown()))
+                && (!item->requireSoftwareCursor || output->ordinarySoftwareCursorReady());
         // Releasing the previous target/FB can run callbacks. The accepted
         // candidate is now owned; recover it if authority changed even after
         // the coordinator's last validation.
@@ -1230,16 +1357,25 @@ bool DrmOutput::configureImpl(const std::vector<Configuration> &configuration, b
             privateSecurityRecovery.push_back(output);
             outcome = DrmCommitStatus::RollbackFailed;
         }
+        if (item->requireSoftwareCursor && peerAuthorityChanged()) {
+            output->m_peerCursorCleared = false;
+            output->m_scanoutFrame.nativeConfirmed = false;
+            outcome = DrmCommitStatus::RollbackFailed;
+        }
         output->m_scanoutFrame.secure =
                 output->m_secureScanout && isSecureConfiguration(output->m_scanoutFrame.planes)
                 && (!authority || (committed.succeeded && item->secure))
-                && (!output->m_vrrPrivatePath || (committed.succeeded && item->secure && !securityChanged));
+                && (!output->m_vrrPrivatePath || (committed.succeeded && item->secure && !securityChanged))
+                && (!item->requireSoftwareCursor
+                    || (committed.succeeded && item->secure && !peerAuthorityChanged()
+                        && output->ordinarySoftwareCursorReady()));
         output->m_lastPresentedSecure = output->m_scanoutFrame.secure;
         output->m_scheduler.setPeriod(framePeriod(output->pacingRate()));
         if (output->m_vrrPrivatePath && committed.succeeded && !securityChanged
             && output->m_scheduler.timingMode() != render::OutputScheduler::TimingMode::Fixed)
             output->m_scheduler.establishFixedTiming();
-        if (committed.succeeded && !item->blanked && !securityChanged) {
+        if (committed.succeeded && !item->blanked && !securityChanged
+            && (!item->requireSoftwareCursor || output->ordinarySoftwareCursorReady())) {
             output->m_scheduler.resume();
             output->m_forceFrame = true;
             output->scheduleFrame(Reason::Scene);
@@ -1332,6 +1468,7 @@ bool DrmOutput::enable()
         const auto frame = m_scheduler.begin();
         if (!frame || !commit(retained.planes, true, frame)) {
             m_scheduler.suspend();
+            drainOrdinaryFlips();
             return false;
         }
         m_presentations.submitted(frame, retained.presentation);
@@ -1347,6 +1484,7 @@ bool DrmOutput::enable()
         m_scheduler.submitted(frame);
         scheduleFrame(Reason::Resume);
         CF_INFO(cfDrm) << "Output resumed with retained scanout:" << m_config.name;
+        drainOrdinaryFlips();
         return true;
     }
     m_enabled = true;
@@ -1367,6 +1505,8 @@ bool DrmOutput::enable()
         std::erase(m_outstanding, frame);
         m_enabled = false;
         m_scheduler.suspend();
+        if (!m_vrrPrivatePath)
+            drainOrdinaryFlips();
         return false;
     }
     const bool submitted = m_scheduler.submitted(frame);
@@ -1380,6 +1520,8 @@ bool DrmOutput::enable()
         || std::find(m_outstanding.begin(), m_outstanding.end(), frame) != m_outstanding.end())
         frameDrawn(frame, aimedNs());
     CF_INFO(cfDrm) << "Output enabled:" << m_config.name;
+    if (!m_vrrPrivatePath)
+        drainOrdinaryFlips();
     return true;
 }
 
@@ -1417,7 +1559,8 @@ bool DrmOutput::retireForReprobe(bool connectorExists, bool keepRoute)
     // modeset, as before. For our own route do not carry an uncertain hint.
     const bool knownFixed = (!m_enabled || !m_config.crtcProperties.id("VRR_ENABLED")
                              || acceptedVrrHint() == false)
-            && (!m_vrrPrivatePath || (!m_vrrRecoveryBlocked && !vrrTimingActive()));
+            && (!m_vrrPrivatePath || (!m_vrrRecoveryBlocked && !vrrTimingActive()))
+            && (!m_peerSoftwareCursor || ordinarySoftwareCursorReady());
     if (m_vrrPrivatePath) {
         if (!verifyPrivateOff(connectorExists)) {
             m_vrrRecoveryBlocked = true;
@@ -1465,6 +1608,12 @@ bool DrmOutput::retireForReprobe(bool connectorExists, bool keepRoute)
 
 void DrmOutput::disable()
 {
+    if ((m_vrrAdmissionPending || m_peerCursorPending) && !m_vrrPrivatePath) {
+        // The blocking commit may be inside the backend. Invalidate
+        // its admission witness, without touching a not-yet-installed owner.
+        invalidateVrrNativeAuthority();
+        return;
+    }
     if (m_vrrPrivatePath) {
         if (!m_sessionActive || !m_sessionActive())
             invalidateVrrNativeAuthority();
@@ -1576,7 +1725,8 @@ std::vector<uint64_t> DrmOutput::dropOutstandingFrames()
 
 bool DrmOutput::canScheduleImages() const
 {
-    return m_enabled && !m_blanked && !m_retiring && m_sessionActive && m_sessionActive();
+    return m_enabled && !m_blanked && !m_retiring && m_sessionActive && m_sessionActive()
+            && (!m_peerSoftwareCursor || ordinarySoftwareCursorReady());
 }
 
 bool DrmOutput::canRetryFailedImage(uint64_t nativeEpoch) const
@@ -1671,6 +1821,7 @@ bool DrmOutput::fixedFifoRoute() const
     // deliberately not a FIFO clock; its ownership and timing are separate.
     return permitsFifoRoute() && m_scheduler.timingMode() == render::OutputScheduler::TimingMode::Fixed
             && m_enabled && !m_blanked && !m_retiring && !m_secureScanout
+            && (!m_peerSoftwareCursor || ordinarySoftwareCursorReady())
             && m_sessionActive && m_sessionActive() && m_monotonicClock && !m_unsynced
             && m_scanout && (!m_config.crtcProperties.id("VRR_ENABLED")
                              || acceptedVrrHint() == false);
@@ -1691,20 +1842,15 @@ bool DrmOutput::fifoSelectionAvailable(uint64_t generation) const
 bool DrmOutput::validFifoFlip(const FifoFlip &flip,
                                 std::optional<render::OutputScheduler::Time> presented) const
 {
-    if (flip.epoch != m_fifoClockEpoch || !fixedFifoRoute() || !presented
-        || *presented <= render::OutputScheduler::Time()
-        || flip.submitStarted <= render::OutputScheduler::Time()
-        || *presented < std::chrono::floor<std::chrono::microseconds>(flip.submitStarted)
-        || *presented > flip.receivedAt
-        || (m_fifoLastPresented && *presented <= *m_fifoLastPresented))
+    if (flip.epoch != m_fifoClockEpoch || !fixedFifoRoute() || !presented)
         return false;
-    // Require a real counter within this incarnation. Zero can be an actual
-    // wrap only once an advancing counter was proved. A driver name or two
-    // zero-sequence host timestamps cannot establish a fixed display clock.
-    if (!m_fifoLastSequence)
-        return flip.sequence != 0;
-    const uint32_t step = flip.sequence - *m_fifoLastSequence;
-    return step != 0 && step < 0x80000000u;
+    const auto phase = classifyNativeFlipTimestamp(
+            m_monotonicClock, presented, flip.submitStarted, flip.receivedAt,
+            m_fifoLastPresented, m_config.mode, false);
+    // A plausible first-active-scanline phase is still not reached at the
+    // kernel receipt. The ordinary continuation waits for that exact stamp.
+    return phase.status != FlipTimestampStatus::Invalid && *presented <= m_now()
+            && nativeFlipSequenceAdvances(flip.sequence, m_fifoLastSequence);
 }
 
 void DrmOutput::clearFifoCaptures()
@@ -1796,20 +1942,27 @@ void DrmOutput::setFrameRateCap(double hz)
     armWakeup();
 }
 
-void DrmOutput::setExperimentalVrr(bool requested, std::shared_ptr<bool> lifetimeFault)
+void DrmOutput::setExperimentalVrr(bool requested, std::shared_ptr<bool> lifetimeFault,
+                                    std::shared_ptr<bool> timingFault)
 {
     // Static startup option. Never switch a live output from client scanout
     // into a private domain by changing an option.
     if (!m_enabled && !m_vrrPrivatePath) {
+        if (m_vrrAdmissionPending && (requested != m_vrrRequested
+                || (lifetimeFault && lifetimeFault != m_vrrLifetimeFault)
+                || (timingFault && timingFault != m_vrrTimingFault)))
+            invalidateVrrNativeAuthority();
         m_vrrRequested = requested;
         if (lifetimeFault)
             m_vrrLifetimeFault = std::move(lifetimeFault);
+        if (timingFault)
+            m_vrrTimingFault = std::move(timingFault);
     }
 }
 
 bool DrmOutput::vrrPlatformSupported() const
 {
-    if (!m_vrrRequested || *m_vrrLifetimeFault || !m_scanout || !m_scanout->vrrKmsCapable() || !m_monotonicClock)
+    if (!m_vrrRequested || *m_vrrLifetimeFault || *m_vrrTimingFault || !m_scanout || !m_scanout->vrrKmsCapable() || !m_monotonicClock)
         return false;
     // An injected device is used only by the existing fake-DRM test fixture.
     if (!m_backend)
@@ -1820,37 +1973,47 @@ bool DrmOutput::vrrPlatformSupported() const
     return driver == "i915" || driver == "xe" || driver == "amdgpu" || driver == "nvidia-drm";
 }
 
+bool DrmOutput::pristinePrivateVrrCandidate(bool configuring) const
+{
+    return !m_vrrPrivatePath && !m_peerSoftwareCursor && !m_peerCursorPending
+            && m_configuring == configuring && !m_vrrFrameBusy && !drawingFrame()
+            && !m_retiring && m_vrrRouteQuery && vrrPlatformSupported()
+            && (!m_cursor || !m_cursor->isVisible())
+            && !m_enabled && m_nativeEpoch == 0 && m_events.empty() && m_outstanding.empty()
+            && m_scanoutFrame.planes.empty() && !m_scanoutFrame.composited
+            && m_pendingFrame.planes.empty() && !m_pendingFrame.composited && !m_queuedFrame
+            && m_scheduler.state() == render::OutputScheduler::State::Suspended;
+}
+
+void DrmOutput::adoptPrivateVrrReservation()
+{
+    // This allocation never displayed an owned native cursor. The previous
+    // master's inherited cursor is not ours to hide via a legacy ioctl.
+    // For a layout transaction the accepted modeset has already detached it.
+    m_vrrPrivatePath = true;
+    m_vrrCursorCleared = false;
+    m_scanout->setHardwareCursor(false);
+    m_cursor.reset();
+    m_scheduler.setMaxPendingFrames(1);
+    // Even initial Fixed and any later failed adaptive admission stay in
+    // this private composition domain; no public FIFO ticket can be issued.
+    setFifoRouteSerial(0);
+    invalidateFifoPacing();
+}
+
 void DrmOutput::setVrrRouteQuery(std::function<bool()> query, bool singlePhysicalOutput)
 {
+    if (m_vrrAdmissionPending && !m_vrrPrivatePath)
+        invalidateVrrNativeAuthority();
     m_vrrRouteQuery = std::move(query);
-    if (!m_vrrPrivatePath && !m_configuring && !m_vrrFrameBusy && !drawingFrame()
-        && singlePhysicalOutput && m_vrrRouteQuery
-        && vrrPlatformSupported() && checkAssignedCursorPlanes(CursorPlaneCheck::CanDetach)
+    // Direct-enable path, where the caller already owns the singleton
+    // allocation. DisplayRuntime instead binds the predicate with false and
+    // reserves from the validated prospective configuration.
+    if (singlePhysicalOutput && pristinePrivateVrrCandidate(false)
+        && checkAssignedCursorPlanes(CursorPlaneCheck::CanDetach)
         && m_sessionActive && m_sessionActive()
-        // Native property and session reads can reenter. Only a still-fresh,
-        // unguarded route may become private, never an in-flight startup trial.
-        && !m_vrrPrivatePath && m_vrrRequested && !*m_vrrLifetimeFault && m_vrrRouteQuery
-        && !m_configuring && !m_vrrFrameBusy && !drawingFrame()
-        && (!m_cursor || !m_cursor->isVisible())
-        && !m_enabled && m_nativeEpoch == 0 && m_events.empty() && m_outstanding.empty()
-        && m_scanoutFrame.planes.empty() && !m_scanoutFrame.composited
-        && m_pendingFrame.planes.empty() && !m_pendingFrame.composited && !m_queuedFrame
-        && m_scheduler.state() == render::OutputScheduler::State::Suspended) {
-        // This allocation never displayed an owned native cursor. Drop it
-        // before native enable; the previous master's inherited cursor is
-        // not ours to hide via a legacy ioctl. The first accepted modeset
-        // will explicitly detach every assigned cursor plane.
-        m_cursor.reset();
-        m_scanout->setHardwareCursor(false);
-        m_vrrPrivatePath = true;
-        m_vrrCursorCleared = false;
-        m_scheduler.setMaxPendingFrames(1);
-        // This output can never be a public fixed FIFO route, including its
-        // initial Fixed and any later reanchor/failed adaptive admission.
-        // Withdraw any unissued selection before the first private image.
-        setFifoRouteSerial(0);
-        invalidateFifoPacing();
-    }
+        && pristinePrivateVrrCandidate(false))
+        adoptPrivateVrrReservation();
 }
 
 bool DrmOutput::vrrTimingActive() const
@@ -1912,16 +2075,18 @@ void DrmOutput::resetVrrEpoch(bool clearInhibition)
 {
     if (!m_vrrPrivatePath)
         return;
+    cancelVrrPresentation();
     ++m_vrrEpoch;
     m_vrrLastPresentation.reset();
     m_vrrLastSequence.reset();
     m_vrrQualifyingFlips = 0;
     if (clearInhibition)
-        m_vrrInhibited = *m_vrrLifetimeFault;
+        m_vrrInhibited = *m_vrrLifetimeFault || *m_vrrTimingFault;
 }
 
 void DrmOutput::retireVrrEvents()
 {
+    cancelVrrPresentation();
     for (auto &entry : m_events)
         retireEvent(std::move(entry.second));
     m_events.clear();
@@ -1934,18 +2099,34 @@ void DrmOutput::latchVrrFault()
     m_vrrInhibited = true;
 }
 
+void DrmOutput::recoverVrrTimingFault()
+{
+    // Differentiate clock quality from unknown scanout ownership. Persist
+    // the timing-only inhibition across output replacement/native reprobe.
+    // If the actual blocking Off cannot be proved, recoverVrr still latches
+    // the strict native-lifetime fault.
+    *m_vrrTimingFault = true;
+    m_vrrInhibited = true;
+    recoverVrr(false);
+}
+
 void DrmOutput::invalidateVrrNativeAuthority()
 {
-    if (!m_vrrPrivatePath)
+    if (!m_vrrPrivatePath && !m_vrrAdmissionPending && !m_peerCursorPending && !m_peerSoftwareCursor)
         return;
+    if (m_vrrPresentation) {
+        cancelVrrPresentation();
+        m_vrrRecoveryRequested = true;
+    }
     ++m_vrrAuthorityEpoch;
+    m_peerCursorCleared = false;
     ++m_secureGeneration;
     m_vrrNativeDark = false;
     m_vrrCursorCleared = false;
     m_lastPresentedSecure = false;
 }
 
-bool DrmOutput::checkAssignedCursorPlanes(CursorPlaneCheck check) const
+bool DrmOutput::checkAssignedCursorPlanes(CursorPlaneCheck check, bool requireCursor) const
 {
     // An old master's plane can have migrated during a mastership gap.
     // Check the *current* native plane identity and attachment whenever
@@ -1970,8 +2151,8 @@ bool DrmOutput::checkAssignedCursorPlanes(CursorPlaneCheck check) const
             return false;
         foundCursor |= cursor;
     }
-    if (!foundCursor)
-        return false; // Cannot promise inherited cursor detachment.
+    if (requireCursor && !foundCursor)
+        return false; // Private admission requires its assigned cursor inventory.
     if (!m_backend)
         return true; // Injected fake uses an explicit plane inventory.
 
@@ -2037,15 +2218,41 @@ bool DrmOutput::recordPrivateCursorClear(uint64_t authority, bool off)
 
 bool DrmOutput::privateCursorClearKnown() const
 {
-    return m_vrrPrivatePath && m_vrrCursorCleared
-            && m_vrrCursorClearEpoch == m_vrrAuthorityEpoch
-            && m_sessionActive && m_sessionActive();
+    const auto confirmed = [this] {
+        return m_vrrPrivatePath && m_vrrCursorCleared
+                && m_vrrCursorClearEpoch == m_vrrAuthorityEpoch;
+    };
+    return confirmed() && m_sessionActive && m_sessionActive() && confirmed();
 }
 
 bool DrmOutput::privateSoftwareCursorReady() const
 {
     return privateCursorClearKnown() && !m_retiring
             && !m_vrrRecoveryBlocked && !m_vrrRecoveryRequested;
+}
+
+bool DrmOutput::ordinarySoftwareCursorReady() const
+{
+    // An accepted atomic detach, not the legacy cursor's visibility flag,
+    // witnesses that a peer can draw a compositor cursor.
+    const auto confirmed = [this] {
+        return m_peerSoftwareCursor && m_peerCursorCleared
+                && m_peerCursorNativeEpoch == m_nativeEpoch
+                && m_peerCursorAuthorityEpoch == m_vrrAuthorityEpoch
+                && (!m_backend || m_peerCursorTopologyEpoch == m_backend->topologyEpoch())
+                && (!m_cursor || !m_cursor->isVisible()) && !m_retiring;
+    };
+    return confirmed() && m_sessionActive && m_sessionActive() && confirmed();
+}
+
+void DrmOutput::restoreOrdinaryHardwareCursor()
+{
+    if (m_vrrPrivatePath || !m_peerSoftwareCursor || m_configuring || m_peerCursorPending)
+        return;
+    m_peerSoftwareCursor = false;
+    m_peerCursorCleared = false;
+    if (m_scanout)
+        m_scanout->setHardwareCursor(m_cursor != nullptr);
 }
 
 bool DrmOutput::verifiedPrivateDark() const
@@ -2161,7 +2368,7 @@ void DrmOutput::warmUp()
 void DrmOutput::armWakeup()
 {
     const auto deadline = m_scheduler.deadline();
-    if (!deadline || !canScheduleImages()) {
+    if (!deadline || !canScheduleImages() || ordinaryPhasePending()) {
         m_wakeup.stop();
         return;
     }
@@ -2202,8 +2409,14 @@ void DrmOutput::wakeup()
     }
     // The seat can become inactive after a deadline was armed, including
     // during a failed native ioctl's callbacks. Do not retry that route.
-    if (!canScheduleImages())
+    if (!canScheduleImages() || ordinaryPhasePending()) {
+        frameGuard.reset();
+        if (m_vrrPrivatePath && m_vrrPresentation && !m_retiring)
+            recoverVrr();
+        else
+            postVrrContinuation();
         return;
+    }
     const uint64_t nativeEpoch = m_nativeEpoch;
     const auto frame = m_scheduler.begin();
     const uint64_t fifoRequestEpoch = m_fifoClockEpoch;
@@ -2225,8 +2438,11 @@ void DrmOutput::wakeup()
         armWakeup();
         return true;
     };
-    if (deferConfiguration())
+    if (deferConfiguration()) {
+        if (!m_vrrPrivatePath)
+            drainOrdinaryFlips();
         return;
+    }
     auto demand = render::FrameDemand::Draw;
     if (frame && m_beginFrameCallback) {
         const double timeMs = std::chrono::duration<double, std::milli>(
@@ -2236,8 +2452,24 @@ void DrmOutput::wakeup()
                              && !vrrRouteEligible()))
             demand = render::FrameDemand::Draw;
     }
-    if (deferConfiguration())
+    if (deferConfiguration()) {
+        if (!m_vrrPrivatePath)
+            drainOrdinaryFlips();
         return;
+    }
+    if (frame && ordinaryPhasePending() && nativeEpoch == m_nativeEpoch
+        && m_scheduler.isRendering(frame)) {
+        // A nested event arrived during beginFrame. Keep its older
+        // accepted image and do not turn this selection into callbacks or
+        // an ioctl before that phase has completed.
+        m_compositorChange |= compositorChange;
+        if (fifoRequest && fifoRequestEpoch == m_fifoClockEpoch && fifoRequestRoute == m_fifoRouteSerial)
+            m_fifoOpportunityPending = true;
+        m_scheduler.failed(frame);
+        armWakeup();
+        drainOrdinaryFlips();
+        return;
+    }
     if (m_vrrPrivatePath && m_vrrRecoveryRequested) {
         frameGuard.reset();
         recoverVrr();
@@ -2250,6 +2482,8 @@ void DrmOutput::wakeup()
         if (nativeEpoch == m_nativeEpoch && m_scheduler.isRendering(frame))
             m_scheduler.skipped(frame); // no callback/presentation: it never drew
         armWakeup();
+        if (!m_vrrPrivatePath)
+            drainOrdinaryFlips();
         return;
     }
     if (frame && demand != render::FrameDemand::Draw) {
@@ -2337,6 +2571,13 @@ void DrmOutput::wakeup()
     if (m_vrrPrivatePath && m_vrrRecoveryRequested) {
         recoverVrr();
         return;
+    }
+    postVrrContinuation();
+    if (!m_vrrPrivatePath) {
+        const auto weak = weakPtr();
+        drainOrdinaryFlips();
+        if (!weak)
+            return;
     }
     armWakeup();
 }
@@ -2504,7 +2745,7 @@ bool DrmOutput::renderAttempt(uint64_t frame, bool modeset, bool allowPromotion,
     // A prepare/paint observer may have changed the native route. A
     // non-modeset render selected for the old token must not submit now.
     if (!modeset && (nativeEpoch != m_nativeEpoch || !canScheduleImages()
-                    || !m_scheduler.isRendering(frame))) {
+                    || !m_scheduler.isRendering(frame) || ordinaryPhasePending())) {
         clearPromotions();
         return false;
     }
@@ -2591,7 +2832,7 @@ bool DrmOutput::renderAttempt(uint64_t frame, bool modeset, bool allowPromotion,
         m_scanoutFrame = std::move(submitted);
         m_scanoutFrame.nativeConfirmed = !m_vrrPrivatePath
                 || (privateCursorClearKnown() && !m_vrrRecoveryRequested); // Accepted blocking modeset.
-        m_lastPresentedSecure = m_scanoutFrame.secure;
+        m_lastPresentedSecure = !m_vrrPrivatePath && m_scanoutFrame.secure;
         m_bufferFrame = 0;
     } else {
         retire(m_pendingFrame, render::SyncFence());
@@ -2677,13 +2918,48 @@ bool DrmOutput::notifyVrrSubmission(uint64_t frame, bool modeset)
         recoverVrr(!intentional);
         return false;
     }
+    postVrrContinuation();
     return true;
+}
+
+void DrmOutput::dispatchPageFlip(FlipEvent *event, uint32_t crtcId, uint32_t seconds,
+                                 uint32_t microseconds, uint32_t sequence)
+{
+    if (!event)
+        return;
+    if (!event->output) {
+        // A retired cookie may still receive malformed wrong-CRTC callbacks.
+        // Only the expected event consumes it, so a later matching event
+        // cannot dereference memory freed after the wrong receipt's batch.
+        if (event->expectedCrtcId && crtcId == event->expectedCrtcId)
+            event->delivered = true;
+        return;
+    }
+    auto *output = event->output.get();
+    const auto found = output->m_events.find(event->frame);
+    if (found == output->m_events.end() || found->second.get() != event
+        || !event->expectedCrtcId || crtcId != event->expectedCrtcId
+        || event->expectedCrtcId != output->m_config.crtcId) {
+        if (output->m_vrrPrivatePath) {
+            // The wrong CRTC cannot establish receipt of the expected
+            // event. Keep its cookie retained through recovery: another
+            // matching callback could still arrive in this drmHandleEvent
+            // batch. Never treat this one as owner-release authority.
+            output->m_flipTimeout.stop();
+            if (output->privateFrameTransactionActive())
+                output->m_vrrRecoveryRequested = true;
+            else
+                output->recoverVrr();
+        }
+        return;
+    }
+    output->onPageFlip(event->frame, seconds, microseconds, sequence);
 }
 
 void DrmOutput::dispatchPageFlip(FlipEvent event, uint32_t seconds, uint32_t microseconds,
                                  uint32_t sequence)
 {
-    if (event.output)
+    if (event.output && !event.output->m_backend)
         event.output->onPageFlip(event.frame, seconds, microseconds, sequence);
 }
 
@@ -2699,25 +2975,168 @@ void DrmOutput::onPageFlip(uint64_t frame, uint32_t seconds, uint32_t microsecon
         // stack until the continuation or a real retirement.
         pending->second->delivered = true;
         pending->second->receivedAt = m_now();
+        pending->second->receipt = FlipEvent::NativeReceipt {
+                seconds, microseconds, sequence, *pending->second->receivedAt};
         m_flipTimeout.stop();
-        continueVrrFlip(frame, seconds, microseconds, sequence);
+        continueVrrFlip(frame);
         return;
     }
-    const auto event = m_events.extract(frame);
-    if (!event)
-        return; // One unique kernel event per token.
-    ++m_completions; // Lifetime count, not a native timing-epoch sample.
-    const uint32_t timeMs = seconds * 1000u + microseconds / 1000u;
-    if (event.mapped()->nativeEpoch != m_nativeEpoch) {
+    const auto pending = m_events.find(frame);
+    if (pending == m_events.end() || pending->second->delivered)
+        return;
+    // A real receipt ends the kernel wait, not necessarily the physical
+    // phase wait. Preserve it once, with its original monotonic bound, and
+    // keep both the native image owner and scheduler token until completion.
+    auto &event = *pending->second;
+    event.delivered = true;
+    event.receivedAt = m_now();
+    event.receipt = FlipEvent::NativeReceipt {seconds, microseconds, sequence,
+                                             *event.receivedAt};
+    ++m_completions;
+    if (m_monotonicClock && microseconds < 1000000) {
+        const auto stamp = render::OutputScheduler::Time(std::chrono::seconds(seconds)
+                                                         + std::chrono::microseconds(microseconds));
+        if (stamp > *event.receivedAt) {
+            const auto phase = classifyNativeFlipTimestamp(
+                    m_monotonicClock, stamp, event.fifoSubmitStarted, event.receivedAt,
+                    m_lastOrdinaryStamp, m_config.mode, false);
+            if ((event.nativeEpoch == m_nativeEpoch || m_scheduler.isRendering(frame))
+                && phase.status == FlipTimestampStatus::Future)
+                event.ordinaryPhase = phase.stamp;
+            else
+                event.ordinaryFutureRejected = true;
+        }
+    }
+    if (event.ordinaryPhase)
+        m_wakeup.stop(); // Phase completion, not another scheduler draw, wakes this route.
+    updateOrdinaryFlipTimeout();
+    drainOrdinaryFlips();
+}
+
+bool DrmOutput::ordinaryPhasePending() const
+{
+    return !m_vrrPrivatePath && std::any_of(m_events.begin(), m_events.end(), [&](const auto &entry) {
+        return entry.second->nativeEpoch == m_nativeEpoch && entry.second->ordinaryPhase.has_value();
+    });
+}
+
+void DrmOutput::updateOrdinaryFlipTimeout()
+{
+    // Delivered phase-waiting cookies are NOT lost events. The watchdog
+    // remains available for another outstanding native submission.
+    if (std::any_of(m_events.begin(), m_events.end(), [](const auto &entry) {
+            return !entry.second->delivered;
+        }))
+        m_flipTimeout.start();
+    else
+        m_flipTimeout.stop();
+}
+
+void DrmOutput::drainOrdinaryFlips()
+{
+    if (m_drainingOrdinaryFlips)
+        return;
+    const auto weak = weakPtr();
+    m_drainingOrdinaryFlips = true;
+    struct DrainGuard {
+        base::WeakPtr<DrmOutput> output;
+        ~DrainGuard()
+        {
+            if (output)
+                output->m_drainingOrdinaryFlips = false;
+        }
+    } guard {weak};
+    while (weak) {
+        const auto pending = std::find_if(m_events.begin(), m_events.end(), [](const auto &entry) {
+            return entry.second->delivered && entry.second->receipt.has_value();
+        });
+        if (pending == m_events.end())
+            return;
+        auto &event = *pending->second;
+        const uint64_t frame = pending->first;
+        // A synchronous native receipt can be dispatched from inside the
+        // commit/submission observer, before the outer render has installed
+        // the accepted image and submitted this scheduler token.
+        if (m_scheduler.state() == render::OutputScheduler::State::Rendering)
+            return;
+        const bool current = event.nativeEpoch == m_nativeEpoch;
+        // A blocking modeset can have a receipt outstanding concurrently
+        // with the first real image. Do not let a second actual callback
+        // advance its scheduler token, ownership or sequence before the
+        // prior current-epoch one. Stale epochs cannot block newer work.
+        if (current && std::any_of(m_events.begin(), pending, [&](const auto &entry) {
+                return entry.second->nativeEpoch == event.nativeEpoch;
+            }))
+            return;
+        if (current && event.ordinaryPhase && *event.ordinaryPhase > m_now()) {
+            if (m_ordinaryDeferredFrame == frame)
+                return;
+            m_ordinaryDeferredFrame = frame;
+            const auto due = [weak, frame] {
+                if (auto *output = weak.get(); output && output->m_ordinaryDeferredFrame == frame) {
+                    output->m_ordinaryDeferredFrame.reset();
+                    output->drainOrdinaryFlips();
+                }
+            };
+            const auto failed = [weak, frame] {
+                if (auto *output = weak.get(); output && output->m_ordinaryDeferredFrame == frame) {
+                    output->m_ordinaryDeferredFrame.reset();
+                    if (const auto receipt = output->m_events.find(frame);
+                        receipt != output->m_events.end() && receipt->second->delivered) {
+                        receipt->second->ordinaryPhase.reset();
+                        receipt->second->ordinaryFutureRejected = true;
+                    }
+                    output->drainOrdinaryFlips();
+                }
+            };
+            if (deferPresentation(frame, *event.ordinaryPhase, due, failed))
+                return;
+            // A failed phase timer is not evidence of actual presentation.
+            // The unique kernel receipt still retires the native owner.
+            m_ordinaryDeferredFrame.reset();
+            event.ordinaryPhase.reset();
+            event.ordinaryFutureRejected = true;
+        }
+        if (m_ordinaryDeferredFrame == frame) {
+            m_ordinaryDeferredFrame.reset();
+            cancelPresentationDeadline(frame);
+        }
+        auto ready = m_events.extract(pending);
+        finishOrdinaryFlip(std::move(ready.mapped()));
+    }
+}
+
+void DrmOutput::finishOrdinaryFlip(std::unique_ptr<FlipEvent> event)
+{
+    const auto weak = weakPtr();
+    const uint64_t frame = event->frame;
+    const auto &[seconds, microseconds, sequence, receivedAt] = *event->receipt;
+    const auto receiptMs = uint32_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                    receivedAt.time_since_epoch()).count());
+    bool rejectedPhase = event->ordinaryFutureRejected
+            || (event->ordinaryPhase && *event->ordinaryPhase > m_now());
+    if (event->nativeEpoch != m_nativeEpoch) {
         ++m_kernelUnclassified;
         m_presentations.abandon(frame);
-        finishFlip(frame, timeMs, std::nullopt);
+        if (weak)
+            finishFlip(frame, receiptMs, std::nullopt, std::nullopt,
+                       event->ordinaryPhase.has_value() || event->ordinaryFutureRejected);
         return;
     }
-    // Capture this actual receipt before any callback can advance the clock.
-    // Both FIFO validity checks below use the same immutable upper bound.
-    const FifoFlip fifoFlip {event.mapped()->fifoClockEpoch,
-                             event.mapped()->fifoSubmitStarted, m_now(), sequence};
+    const FifoFlip fifoFlip {event->fifoClockEpoch, event->fifoSubmitStarted, receivedAt, sequence};
+    if (event->ordinaryPhase && !rejectedPhase) {
+        // The preceding token may itself have been waiting at the first
+        // receipt. Recheck the immutable bound against the phase and native
+        // sequence that actually precede this token in presentation order.
+        // This check is only for future phases; reached ordinary event
+        // behavior remains unchanged.
+        const auto phase = classifyNativeFlipTimestamp(
+                m_monotonicClock, event->ordinaryPhase, fifoFlip.submitStarted,
+                receivedAt, m_lastOrdinaryStamp, m_config.mode, false);
+        rejectedPhase = phase.status != FlipTimestampStatus::Future
+                || !nativeFlipSequenceAdvances(sequence, m_epochLastSequence);
+    }
+    const uint32_t timeMs = rejectedPhase ? receiptMs : seconds * 1000u + microseconds / 1000u;
     const bool currentNativeEvent =
             std::find(m_outstanding.begin(), m_outstanding.end(), frame) != m_outstanding.end();
     // virtio-gpu stamps every flip with sequence 0 under a made-up refresh.
@@ -2727,6 +3146,8 @@ void DrmOutput::onPageFlip(uint64_t frame, uint32_t seconds, uint32_t microsecon
         && (!m_fifoLastPresented || m_fifoLastSequence == 0)) {
         m_unsynced = true;
         invalidateFifoPacing();
+        if (!weak)
+            return;
         m_scheduler.setPeriod(framePeriod(pacingRate()));
         CF_INFO(cfDrm) << m_config.name << "has no vblank; pacing at" << pacingRate()
                        << "Hz instead of the mode's" << refreshRate();
@@ -2746,26 +3167,40 @@ void DrmOutput::onPageFlip(uint64_t frame, uint32_t seconds, uint32_t microsecon
     }
     m_lastSequence = sequence;
     m_lastTimeMs = timeMs;
-    // std::steady_clock is CLOCK_MONOTONIC on Linux, the clock a monotonic
-    // DRM device stamps its events with.
+    // Preserve ordinary reached-event behavior, but never turn a gross
+    // future stamp (or an unsuccessful phase wait) into a VSync/HW-clock
+    // presentation. Its real receipt can still retire the exact image and
+    // release frame callbacks, using the local receipt only for progress.
     std::optional<render::OutputScheduler::Time> presented;
-    if (m_monotonicClock && microseconds < 1000000) {
+    if (!rejectedPhase && m_monotonicClock && microseconds < 1000000) {
         presented = render::OutputScheduler::Time(std::chrono::seconds(seconds)
                                                   + std::chrono::microseconds(microseconds));
+        if (event->nativeEpoch == m_nativeEpoch
+            && (!m_lastOrdinaryStamp || *presented > *m_lastOrdinaryStamp))
+            m_lastOrdinaryStamp = presented;
     }
-    m_presentations.complete(frame, seconds, microseconds, sequence, m_monotonicClock,
-                             pacingRate(), presentationOutput);
+    if (rejectedPhase)
+        m_presentations.abandon(frame);
+    else
+        m_presentations.complete(frame, seconds, microseconds, sequence, m_monotonicClock,
+                                 pacingRate(), presentationOutput);
+    if (!weak)
+        return;
     // Completion may run callbacks that replace the mode. Do not let the
     // old event establish ownership or timing in the new epoch.
-    if (event.mapped()->nativeEpoch != m_nativeEpoch)
+    if (event->nativeEpoch != m_nativeEpoch)
         presented.reset();
-    // Presentation callbacks may have synchronously changed the route. Use
-    // the exact epoch from the accepted ioctl, not an earlier boolean.
     if (fifoFlip.epoch == m_fifoClockEpoch
         && std::find(m_outstanding.begin(), m_outstanding.end(), frame) != m_outstanding.end()
         && !validFifoFlip(fifoFlip, presented))
         invalidateFifoPacing();
-    finishFlip(frame, timeMs, presented, fifoFlip);
+    if (weak) {
+        // FIFO availability observers can synchronously replace the route,
+        // just like the presentation observers above.
+        if (event->nativeEpoch != m_nativeEpoch)
+            presented.reset();
+        finishFlip(frame, timeMs, presented, fifoFlip, rejectedPhase);
+    }
 }
 
 void DrmOutput::countAbandonedVrrFlip(FlipEvent &event)
@@ -2777,77 +3212,280 @@ void DrmOutput::countAbandonedVrrFlip(FlipEvent &event)
     }
 }
 
-void DrmOutput::continueVrrFlip(uint64_t frame, uint32_t seconds, uint32_t microseconds,
-                                 uint32_t sequence)
+bool DrmOutput::deferPresentation(uint64_t frame, render::OutputScheduler::Time stamp,
+                                  std::function<void()> due, std::function<void()> failed)
+{
+    if (!m_presentationDeadlines.emplace(frame,
+            PresentationDeadline {stamp, std::move(due), std::move(failed)}).second)
+        return false;
+    if (armPresentationTimer())
+        return true;
+    // The new caller handles its own failure synchronously; all previous
+    // waiters receive their separate fail-closed continuation.
+    m_presentationDeadlines.erase(frame);
+    failPresentationDeadlines();
+    return false;
+}
+
+void DrmOutput::stopPresentationTimer()
+{
+    if (m_presentationWatch)
+        core::mainLoop()->unwatch(std::exchange(m_presentationWatch, 0));
+    m_presentationTimer.reset();
+}
+
+void DrmOutput::cancelPresentationDeadline(uint64_t frame)
+{
+    if (m_presentationDeadlines.erase(frame) && !armPresentationTimer())
+        failPresentationDeadlines();
+}
+
+void DrmOutput::cancelPresentationDeadlines()
+{
+    m_presentationDeadlines.clear();
+    stopPresentationTimer();
+}
+
+bool DrmOutput::armPresentationTimer()
+{
+    if (m_presentationDeadlines.empty()) {
+        stopPresentationTimer();
+        return true;
+    }
+    if (!m_presentationTimer.isValid()) {
+        m_presentationTimer.reset(::timerfd_create(CLOCK_MONOTONIC, TFD_NONBLOCK | TFD_CLOEXEC));
+        if (!m_presentationTimer.isValid())
+            return false;
+        m_presentationWatch = core::mainLoop()->watch(m_presentationTimer.get(), EPOLLIN,
+                [weak = weakPtr()](uint32_t events) {
+            if (auto *output = weak.get())
+                output->onPresentationTimer(events);
+        });
+        if (!m_presentationWatch) {
+            stopPresentationTimer();
+            return false;
+        }
+    }
+    const auto first = std::min_element(m_presentationDeadlines.begin(), m_presentationDeadlines.end(),
+            [](const auto &a, const auto &b) { return a.second.stamp < b.second.stamp; });
+    using namespace std::chrono;
+    // Use an absolute CLOCK_MONOTONIC one-shot. Translating the remaining
+    // phase to the real clock also supports the injected test clock; the
+    // unmodified production clock shares the same monotonic domain.
+    const auto remaining = std::max(first->second.stamp - m_now(),
+                                    render::OutputScheduler::Duration::zero());
+    const auto deadline = steady_clock::now() + remaining;
+    const auto sec = floor<seconds>(deadline.time_since_epoch());
+    itimerspec spec {};
+    spec.it_value.tv_sec = sec.count();
+    spec.it_value.tv_nsec = duration_cast<nanoseconds>(deadline.time_since_epoch() - sec).count();
+    int result;
+    do {
+        result = ::timerfd_settime(m_presentationTimer.get(), TFD_TIMER_ABSTIME, &spec, nullptr);
+    } while (result < 0 && errno == EINTR);
+    return result == 0;
+}
+
+void DrmOutput::failPresentationDeadlines()
+{
+    auto failed = std::exchange(m_presentationDeadlines, {});
+    stopPresentationTimer();
+    // Do not synchronously nest recovery under a native configuration or
+    // ownership guard. The captured callback must recheck token and epochs.
+    core::mainLoop()->post([weak = weakPtr(), failed = std::move(failed)]() mutable {
+        for (auto &[frame, entry] : failed) {
+            if (!weak)
+                break;
+            if (entry.failed)
+                entry.failed();
+        }
+    });
+}
+
+void DrmOutput::onPresentationTimer(uint32_t events)
+{
+    if (!m_presentationTimer.isValid())
+        return;
+    if (events & (EPOLLERR | EPOLLHUP)) {
+        failPresentationDeadlines();
+        return;
+    }
+    uint64_t expirations = 0;
+    ssize_t bytes;
+    do {
+        bytes = ::read(m_presentationTimer.get(), &expirations, sizeof(expirations));
+    } while (bytes < 0 && errno == EINTR);
+    if (bytes < 0 && errno == EAGAIN)
+        return; // Event for an already cancelled/rearmed timer.
+    if (bytes != ssize_t(sizeof(expirations)) || !expirations) {
+        failPresentationDeadlines();
+        return;
+    }
+    const auto now = m_now();
+    std::vector<PresentationDeadline> due;
+    for (auto it = m_presentationDeadlines.begin(); it != m_presentationDeadlines.end();) {
+        if (it->second.stamp <= now) {
+            due.push_back(std::move(it->second));
+            it = m_presentationDeadlines.erase(it);
+        } else {
+            ++it;
+        }
+    }
+    if (due.empty()) {
+        // A real CLOCK_MONOTONIC one-shot cannot expire before its earliest
+        // deadline. If the injected/observed clock did not progress, fail
+        // closed rather than repeatedly poll a frozen or inconsistent clock.
+        failPresentationDeadlines();
+        return;
+    }
+    if (!armPresentationTimer())
+        failPresentationDeadlines();
+    // Detach due state before observer reentrancy. No callback owns the old
+    // timer or can use the previous event to prove a replacement native route.
+    const auto weak = weakPtr();
+    for (auto &entry : due) {
+        if (!weak)
+            break;
+        if (entry.due)
+            entry.due();
+    }
+}
+
+void DrmOutput::cancelVrrPresentation()
+{
+    if (const auto pending = std::exchange(m_vrrPresentation, std::nullopt))
+        cancelPresentationDeadline(pending->event.frame);
+}
+
+void DrmOutput::postVrrContinuation()
+{
+    if (!m_vrrPrivatePath || m_vrrContinuationPosted || privateFrameTransactionActive()
+        || m_vrrRecoveryBlocked || m_vrrRecoveryRequested)
+        return;
+    const bool due = m_vrrPresentation && m_vrrPresentation->stamp <= m_now();
+    const bool received = !m_events.empty() && m_events.begin()->second->delivered;
+    if (!due && !received)
+        return;
+    m_vrrContinuationPosted = true;
+    const auto epoch = privateEpoch();
+    core::mainLoop()->post([weak = weakPtr(), epoch] {
+        auto *output = weak.get();
+        if (!output)
+            return;
+        output->m_vrrContinuationPosted = false;
+        if (output->privateEpoch() != epoch || output->privateFrameTransactionActive()) {
+            // The outer native stack, not a repeated poll/post loop, will
+            // schedule any still-relevant continuation when it settles.
+            output->postVrrContinuation();
+            return;
+        }
+        if (output->m_vrrPresentation)
+            output->finishVrrPresentation(output->m_vrrPresentation->event.frame);
+        else if (!output->m_events.empty() && output->m_events.begin()->second->delivered)
+            output->continueVrrFlip(output->m_events.begin()->first);
+    });
+}
+
+void DrmOutput::continueVrrFlip(uint64_t frame)
 {
     const auto pending = m_events.find(frame);
     if (pending == m_events.end() || !pending->second->delivered)
-        return; // The actual receipt has already been retired or consumed.
+        return;
     if (privateFrameTransactionActive()) {
-        if (m_vrrRecoveryRequested) {
-            // The actual callback arrived, but the outer native stack can
-            // still hold this cookie. Count it, without presenting anything.
+        if (m_vrrRecoveryRequested)
             countAbandonedVrrFlip(*pending->second);
-            return;
-        }
-        // The unique receipt schedules its continuation, not another
-        // onPageFlip: duplicates must neither replace the stamp nor repost it.
-        core::mainLoop()->post([weak = weakPtr(), frame, seconds, microseconds, sequence] {
-            if (auto *self = weak.get())
-                self->continueVrrFlip(frame, seconds, microseconds, sequence);
-        });
+        // commit() may still use the actual cookie. Only the outer owner or
+        // configuration's settled continuation may consume the receipt.
         return;
     }
     auto event = m_events.extract(pending);
     if (m_vrrRecoveryRequested || event.mapped()->recoveryCallbackCounted) {
         countAbandonedVrrFlip(*event.mapped());
-        recoverVrr(); // Do not displace either native owner or fake presentation.
+        recoverVrr();
         return;
     }
-    finishVrrFlip(*event.mapped(), seconds, microseconds, sequence);
+    finishVrrFlip(*event.mapped());
 }
 
-void DrmOutput::finishVrrFlip(FlipEvent event, uint32_t seconds, uint32_t microseconds,
-                               uint32_t sequence)
+void DrmOutput::finishVrrFlip(FlipEvent event)
 {
     const uint64_t frame = event.frame;
-    // Third-tranche lifetime counters classify unique extracted kernel
-    // callbacks before any observer. Invalid/uncertain private events are
-    // unclassified, not fabricated completions of an owned native image.
     ++m_completions;
     ++m_kernelUnclassified;
     const auto timing = m_scheduler.frameTiming(frame);
     if (m_vrrRecoveryBlocked)
         return;
-    if (!m_sessionActive || !m_sessionActive()) {
-        invalidateVrrNativeAuthority();
-        recoverVrr();
+
+    // Session/cursor checks and release callbacks are external code. Protect
+    // the entire native verification/owner-transfer transaction, not just
+    // the move at its end, and recheck pure state after every final callback.
+    const auto weak = weakPtr();
+    struct Busy {
+        base::WeakPtr<DrmOutput> output;
+        bool oldBusy;
+        void release()
+        {
+            if (output)
+                output->m_vrrFrameBusy = oldBusy;
+            output = nullptr;
+        }
+        ~Busy() { release(); }
+    } ownerGuard {weak, std::exchange(m_vrrFrameBusy, true)};
+    const auto recover = [&](bool fault = true) {
+        ownerGuard.release();
+        if (weak)
+            weak->recoverVrr(fault);
+    };
+
+    const auto &initialOwner = event.modeset ? m_scanoutFrame : m_pendingFrame;
+    auto *const owner = initialOwner.composited.get();
+    const uint32_t framebuffer = owner ? owner->primary.framebufferId : 0;
+    const auto exactOwner = [&] {
+        const auto &current = event.modeset ? m_scanoutFrame : m_pendingFrame;
+        return owner && framebuffer && current.composited.get() == owner
+                && vrrPrivateImage(current.planes)
+                && current.planes.front().framebufferId == framebuffer
+                && (event.modeset ? m_bufferFrame == 0 : m_bufferFrame == frame)
+                && vrrNativeFramesPrivate();
+    };
+    const auto authorityMatches = [&] {
+        return event.nativeEpoch == m_nativeEpoch && event.vrrEpoch == m_vrrEpoch
+                && event.authorityEpoch == m_vrrAuthorityEpoch
+                && event.expectedCrtcId == m_config.crtcId
+                && m_vrrCursorCleared && m_vrrCursorClearEpoch == m_vrrAuthorityEpoch
+                && m_enabled && !m_blanked && !m_retiring && !m_vrrRecoveryBlocked;
+    };
+    const auto eventMatches = [&] {
+        // The unique delivered cookie was extracted before this guarded
+        // continuation. A competing native token is never admissible here.
+        return timing && event.receipt && event.submitStart && event.receivedAt
+                && event.receipt->microseconds < 1000000u
+                && nativeFlipSequenceAdvances(event.receipt->sequence, m_vrrLastSequence)
+                && m_events.empty() && !m_vrrPresentation && exactOwner()
+                && m_scheduler.pendingFrames() == 1 && m_scheduler.frameTiming(frame) == timing
+                && std::find(m_outstanding.begin(), m_outstanding.end(), frame) != m_outstanding.end();
+    };
+    const auto authorityCallback = [&] {
+        // privateCursorClearKnown() includes the actual session-active query.
+        // Nothing after this callback may trust an earlier authority read.
+        return privateCursorClearKnown();
+    };
+    bool cursorKnown = authorityCallback();
+    if (!weak)
+        return;
+    if (!cursorKnown || !authorityMatches() || !eventMatches()) {
+        recover();
         return;
     }
-    if (event.secureGeneration != m_secureGeneration) {
-        recoverVrr(false);
+    if (event.secureGeneration != m_secureGeneration || m_vrrRecoveryRequested) {
+        recover(event.secureGeneration == m_secureGeneration);
         return;
     }
-    const auto stamp = render::OutputScheduler::Time(std::chrono::seconds(seconds)
-                                                     + std::chrono::microseconds(microseconds));
-    const bool realStamp = m_monotonicClock && microseconds < 1000000 && event.submitStart
-            && event.receivedAt
-            && stamp >= std::chrono::floor<std::chrono::microseconds>(*event.submitStart)
-            && stamp <= *event.receivedAt && (!m_vrrLastPresentation || stamp > *m_vrrLastPresentation);
-    const uint32_t sequenceDelta = m_vrrLastSequence ? sequence - *m_vrrLastSequence : 1;
-    const bool counted = sequence != 0 || (m_vrrLastSequence && *m_vrrLastSequence != 0);
-    const bool realSequence = counted && sequenceDelta && sequenceDelta < 0x80000000u;
-    const bool exactImage = event.modeset
-            ? m_bufferFrame == 0 && m_scanoutFrame.composited && vrrPrivateImage(m_scanoutFrame.planes)
-            : m_bufferFrame == frame && m_pendingFrame.composited && vrrPrivateImage(m_pendingFrame.planes);
-    if (!timing || event.nativeEpoch != m_nativeEpoch || event.vrrEpoch != m_vrrEpoch
-        || event.authorityEpoch != m_vrrAuthorityEpoch || !realStamp || !realSequence || !exactImage
-        || !vrrNativeFramesPrivate() || m_scheduler.pendingFrames() != 1) {
-        // Even before entry, never qualify unknown or synthetic native timing
-        // in the private experimental domain.
-        recoverVrr();
-        return;
-    }
+
+    const auto receipt = *event.receipt;
+    const auto phase = classifyNativeFlipTimestamp(m_monotonicClock, receipt.seconds,
+            receipt.microseconds, event.submitStart, receipt.receivedAt,
+            m_vrrLastPresentation, m_config.mode, *timing != render::OutputScheduler::TimingMode::Fixed);
     if (!event.modeset) {
         if (const auto done = m_renderer ? m_renderer->drawnAt(m_pendingFrame.drawnMark)
                                          : std::nullopt)
@@ -2855,86 +3493,273 @@ void DrmOutput::finishVrrFlip(FlipEvent event, uint32_t seconds, uint32_t micros
         else if (const auto done = m_pendingFrame.drawnFence.signalTimeNs())
             m_scheduler.drawn(frame, render::OutputScheduler::Time(std::chrono::nanoseconds(*done)));
     }
-    // The exact token and actual timestamp also have to be accepted by the
-    // pacing policy. Do not release old native ownership on an invalid stamp.
-    if (!m_scheduler.complete(frame, stamp)) {
-        recoverVrr();
+    if (!weak)
+        return;
+    cursorKnown = authorityCallback();
+    if (!weak)
+        return;
+    // Last actual session callback may invalidate secure/native authority
+    // even if it returns true. Require the exact event/owner/map again, with
+    // no intervening callback before transferring the native framebuffer.
+    if (!cursorKnown || !authorityMatches() || !eventMatches()) {
+        recover();
         return;
     }
-    // A normal matching private primary is now known to have landed. A
-    // modeset callback remains unclassified, like the ordinary fixed path.
-    if (!event.modeset) {
-        --m_kernelUnclassified;
-        ++m_kernelComposited;
+    if (event.secureGeneration != m_secureGeneration || m_vrrRecoveryRequested) {
+        recover(event.secureGeneration == m_secureGeneration);
+        return;
     }
-    auto ownerGuard = std::make_unique<base::AutoReset<bool>>(m_vrrFrameBusy, true);
-    m_flipTimeout.stop();
+
+    // Install the landed owner before running its predecessor's release
+    // observers. The local old owner/fence survive any observer reentrancy;
+    // no subsequent callback can move the pending native image out of us.
+    SubmittedFrame previous;
+    render::SyncFence releaseFence;
     if (!event.modeset) {
         m_pendingFrame.drawnMark = {};
         m_pendingFrame.drawnFence.reset();
-        retire(m_scanoutFrame, m_pendingFrame.releaseFence);
+        previous = std::move(m_scanoutFrame);
+        releaseFence = std::move(m_pendingFrame.releaseFence);
         m_scanoutFrame = std::move(m_pendingFrame);
         m_pendingFrame = SubmittedFrame();
         m_bufferFrame = 0;
     }
     m_scanoutFrame.nativeConfirmed = true;
-    m_lastPresentedSecure = m_scanoutFrame.secure;
-    m_vrrLastPresentation = stamp;
-    m_vrrLastSequence = sequence;
-    m_lastSequence = sequence;
-    const uint32_t timeMs = seconds * 1000u + microseconds / 1000u;
-    m_lastTimeMs = timeMs;
-    if (!event.modeset && event.qualifying && vrrRouteEligible()
-        && *timing == render::OutputScheduler::TimingMode::Fixed)
-        m_vrrQualifyingFlips = std::min(3u, m_vrrQualifyingFlips + 1);
-    else if (!event.qualifying || !vrrRouteEligible())
-        m_vrrQualifyingFlips = 0;
-    // Route classification may synchronously lose the seat. Do not run a
-    // deferred native cursor upload/move under that stale authority.
-    const auto completionCurrent = [&] {
-        return m_sessionActive && m_sessionActive() && !m_vrrRecoveryRequested
-                && event.secureGeneration == m_secureGeneration && event.vrrEpoch == m_vrrEpoch
-                && event.nativeEpoch == m_nativeEpoch && event.authorityEpoch == m_vrrAuthorityEpoch;
-    };
-    // No legacy cursor exists in the private domain. The clock and native
-    // buffer ownership are settled before callbacks.
-    ownerGuard.reset();
-    if (!completionCurrent()) {
-        recoverVrr();
+    m_lastPresentedSecure = false;
+    m_vrrLastSequence = receipt.sequence;
+    m_lastSequence = receipt.sequence;
+    if (!event.modeset)
+        retire(previous, releaseFence);
+    if (!weak)
+        return;
+    cursorKnown = authorityCallback();
+    if (!weak)
+        return;
+    const bool landedOwnerCurrent = m_scanoutFrame.composited.get() == owner
+            && vrrPrivateImage(m_scanoutFrame.planes)
+            && m_scanoutFrame.planes.front().framebufferId == framebuffer
+            && m_scanoutFrame.nativeConfirmed && !m_bufferFrame && m_pendingFrame.planes.empty()
+            && m_events.empty() && m_scheduler.frameTiming(frame) == timing;
+    if (!cursorKnown || !authorityMatches() || !landedOwnerCurrent) {
+        recover();
+        return;
+    }
+    if (m_vrrRecoveryRequested || event.secureGeneration != m_secureGeneration) {
+        recover(event.secureGeneration == m_secureGeneration);
+        return;
+    }
+    ownerGuard.release();
+    if (!phase.stamp) {
+        // Exact native image landed, yet its phase cannot be trusted. No
+        // scheduler sample or presentation feedback is invented. A distinct
+        // persistent timing fault inhibits readmission across reprobe without
+        // falsely classifying the already-proved native ownership as lost.
+        recoverVrrTimingFault();
+        return;
+    }
+    if (!event.modeset) {
+        --m_kernelUnclassified;
+        ++m_kernelComposited;
+    }
+    m_vrrPresentation = PendingVrrPresentation {
+            event, *phase.stamp, *timing, m_scanoutFrame.composited.get(),
+            m_scanoutFrame.planes.front().framebufferId};
+    if (*phase.stamp <= m_now()) {
+        finishVrrPresentation(frame);
         return;
     }
     const auto epoch = privateEpoch();
-    m_presentations.complete(frame, seconds, microseconds, sequence, true,
-                             pacingRate(), presentationOutput);
+    if (!deferPresentation(frame, *phase.stamp,
+            [weak = weakPtr(), frame, epoch] {
+                if (auto *output = weak.get(); output && output->privateEpoch() == epoch)
+                    output->finishVrrPresentation(frame);
+            },
+            [weak = weakPtr(), frame, epoch] {
+                auto *output = weak.get();
+                if (!output || output->privateEpoch() != epoch || !output->m_vrrPresentation
+                    || output->m_vrrPresentation->event.frame != frame)
+                    return;
+                if (output->privateFrameTransactionActive()) {
+                    *output->m_vrrTimingFault = true;
+                    output->m_vrrRecoveryRequested = true;
+                } else {
+                    output->recoverVrrTimingFault();
+                }
+            })) {
+        recoverVrrTimingFault();
+    }
+}
+
+void DrmOutput::finishVrrPresentation(uint64_t frame)
+{
+    if (!m_vrrPresentation || m_vrrPresentation->event.frame != frame)
+        return;
+    if (privateFrameTransactionActive())
+        return; // The settled outer guard will post the due continuation.
+
+    const auto weak = weakPtr();
+    struct Busy {
+        base::WeakPtr<DrmOutput> output;
+        bool oldBusy;
+        void release()
+        {
+            if (output)
+                output->m_vrrFrameBusy = oldBusy;
+            output = nullptr;
+        }
+        ~Busy() { release(); }
+    } ownerGuard {weak, std::exchange(m_vrrFrameBusy, true)};
+    const auto recover = [&](bool fault = true) {
+        ownerGuard.release();
+        if (weak)
+            weak->recoverVrr(fault);
+    };
+    const auto now = m_now();
+    if (!weak)
+        return;
+    if (!m_vrrPresentation || m_vrrPresentation->event.frame != frame) {
+        if (m_vrrRecoveryRequested)
+            recover();
+        return;
+    }
+    if (m_vrrPresentation->stamp > now)
+        return; // Never acknowledge ahead of the validated actual phase.
+
+    auto pending = std::exchange(m_vrrPresentation, std::nullopt).value();
+    cancelPresentationDeadline(frame);
+    const auto &event = pending.event;
+    const auto &receipt = *event.receipt;
+    const auto stamp = pending.stamp;
+    const auto epochMatches = [&] {
+        return event.nativeEpoch == m_nativeEpoch && event.vrrEpoch == m_vrrEpoch
+                && event.authorityEpoch == m_vrrAuthorityEpoch;
+    };
+    const auto authorityMatches = [&] {
+        return epochMatches() && m_vrrCursorCleared
+                && m_vrrCursorClearEpoch == m_vrrAuthorityEpoch
+                && m_enabled && !m_blanked && !m_retiring && !m_vrrRecoveryBlocked;
+    };
+    const auto landedOwnerMatches = [&] {
+        return !m_bufferFrame && m_scanoutFrame.nativeConfirmed
+                && m_scanoutFrame.composited.get() == pending.owner
+                && vrrPrivateImage(m_scanoutFrame.planes)
+                && m_scanoutFrame.planes.front().framebufferId == pending.framebuffer
+                && m_pendingFrame.planes.empty() && vrrNativeFramesPrivate() && m_events.empty()
+                && std::find(m_outstanding.begin(), m_outstanding.end(), frame) != m_outstanding.end();
+    };
+    bool cursorKnown = privateCursorClearKnown();
+    if (!weak)
+        return;
+    if (!cursorKnown || !authorityMatches() || !landedOwnerMatches()
+        || m_scheduler.pendingFrames() != 1 || m_scheduler.frameTiming(frame) != pending.timing) {
+        recover();
+        return;
+    }
+    if (m_vrrRecoveryRequested || event.secureGeneration != m_secureGeneration) {
+        recover(event.secureGeneration == m_secureGeneration);
+        return;
+    }
+    const bool completed = m_scheduler.complete(frame, stamp);
+    if (!weak)
+        return;
+    cursorKnown = privateCursorClearKnown();
+    if (!weak)
+        return;
+    if (!cursorKnown || !authorityMatches() || !landedOwnerMatches()) {
+        recover();
+        return;
+    }
+    if (m_vrrRecoveryRequested || event.secureGeneration != m_secureGeneration) {
+        recover(event.secureGeneration == m_secureGeneration);
+        return;
+    }
+    if (!completed) {
+        ownerGuard.release();
+        recoverVrrTimingFault();
+        return;
+    }
+
+    const bool eligible = vrrRouteEligible();
+    if (!weak)
+        return;
+    cursorKnown = privateCursorClearKnown();
+    if (!weak)
+        return;
+    if (!cursorKnown || !authorityMatches() || !landedOwnerMatches()) {
+        recover();
+        return;
+    }
+    if (m_vrrRecoveryRequested || event.secureGeneration != m_secureGeneration) {
+        recover(event.secureGeneration == m_secureGeneration);
+        return;
+    }
+    // The exact phase, native owner and current security were checked again
+    // after the final external callback, so acknowledgement is now safe.
+    m_lastPresentedSecure = m_scanoutFrame.secure;
+    m_vrrLastPresentation = stamp;
+    const uint32_t timeMs = receipt.seconds * 1000u + receipt.microseconds / 1000u;
+    m_lastTimeMs = timeMs;
+    if (!event.modeset && event.qualifying && eligible
+        && pending.timing == render::OutputScheduler::TimingMode::Fixed)
+        m_vrrQualifyingFlips = std::min(3u, m_vrrQualifyingFlips + 1);
+    else if (!event.qualifying || !eligible)
+        m_vrrQualifyingFlips = 0;
+
+    ownerGuard.release();
+    const auto epoch = privateEpoch();
+    m_presentations.complete(frame, receipt.seconds, receipt.microseconds, receipt.sequence,
+                             true, pacingRate(), presentationOutput);
+    if (!weak)
+        return;
     if (epoch != privateEpoch() || m_vrrRecoveryBlocked
         || std::find(m_outstanding.begin(), m_outstanding.end(), frame) == m_outstanding.end()) {
         armWakeup();
         return;
     }
+    const auto completionCurrent = [&] {
+        // A session observer may replace the native route. Use immutable
+        // epoch identity as the final check, before any access to its state.
+        const bool active = m_sessionActive && m_sessionActive();
+        return weak && active && epoch == privateEpoch() && !m_vrrRecoveryRequested
+                && event.secureGeneration == m_secureGeneration;
+    };
+    if (!completionCurrent()) {
+        if (!weak || epoch != privateEpoch())
+            return; // Never recover a replacement owner using an old token.
+        recoverVrr(event.secureGeneration == m_secureGeneration);
+        return;
+    }
     std::erase(m_outstanding, frame);
     imagePresented(frame, uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
                                            stamp.time_since_epoch()).count()));
-    if (epoch == privateEpoch() && !m_vrrRecoveryBlocked)
+    if (!weak)
+        return;
+    const bool current = epoch == privateEpoch() && !m_vrrRecoveryBlocked && completionCurrent();
+    if (!weak)
+        return;
+    if (current)
         framePresented(timeMs, frame);
     else
         frameDiscarded(frame);
-    armWakeup();
+    if (weak)
+        armWakeup();
 }
 
 void DrmOutput::finishFlip(uint64_t frame, uint32_t timeMs,
                            std::optional<render::OutputScheduler::Time> presented,
-                           std::optional<FifoFlip> fifoFlip)
+                           std::optional<FifoFlip> fifoFlip, bool unmeasured)
 {
+    const auto weak = weakPtr();
+    const uint64_t nativeAtFinish = m_nativeEpoch;
     const bool outstanding = std::find(m_outstanding.begin(), m_outstanding.end(), frame)
             != m_outstanding.end();
     uint64_t queuedAccepted = 0;
-    if (m_events.empty())
-        m_flipTimeout.stop();
-    else
-        m_flipTimeout.start();
+    updateOrdinaryFlipTimeout();
     // Before commitQueued() puts the next flip in flight.
     if (m_cursor && m_events.empty())
         m_cursor->setFlipPending(false);
+    if (!weak)
+        return;
     if (frame == m_bufferFrame && !m_pendingFrame.planes.empty()) {
         if (const auto done = m_renderer ? m_renderer->drawnAt(m_pendingFrame.drawnMark)
                                          : std::nullopt) {
@@ -2947,7 +3772,11 @@ void DrmOutput::finishFlip(uint64_t frame, uint32_t timeMs,
         m_pendingFrame.drawnFence.reset();
         // The commit that just landed is what stopped the previous frame's
         // buffers being read, so its out-fence is their release fence.
-        retire(m_scanoutFrame, m_pendingFrame.releaseFence);
+        // Install the landed owner before releasing its predecessor. The
+        // old buffers and exact fence are local because a release observer
+        // may reenter configuration or destroy this output.
+        auto previous = std::move(m_scanoutFrame);
+        auto releaseFence = std::move(m_pendingFrame.releaseFence);
         m_scanoutFrame = std::move(m_pendingFrame);
         // The timeout also calls finishFlip, but its synthetic completion is
         // not proof that this specific framebuffer reached the CRTC.
@@ -2955,7 +3784,8 @@ void DrmOutput::finishFlip(uint64_t frame, uint32_t timeMs,
         // DRM's timestamp has microsecond precision. Require the correlated
         // real event to be no earlier than this actual ioctl's start at
         // that precision, and no later than the monotonic clock now.
-        m_scanoutFrame.nativeConfirmed = presented && submittedAt && !m_unsynced
+        m_scanoutFrame.nativeConfirmed = nativeAtFinish == m_nativeEpoch
+                && presented && submittedAt && !m_unsynced
                 && *presented >= std::chrono::floor<std::chrono::microseconds>(*submittedAt)
                 && *presented <= m_now();
         m_lastPresentedSecure = m_scanoutFrame.secure;
@@ -2963,11 +3793,20 @@ void DrmOutput::finishFlip(uint64_t frame, uint32_t timeMs,
         m_bufferFrame = 0;
         // Before anyone hears of this completion: the next frame is already
         // drawn, and every microsecond it waits here is latency.
-        queuedAccepted = commitQueued();
+        retire(previous, releaseFence);
+        if (!weak)
+            return;
+        if (nativeAtFinish == m_nativeEpoch && !m_bufferFrame)
+            queuedAccepted = commitQueued();
+        if (!weak)
+            return;
     }
     // A device without vblank stamps when the host finished, which is no
     // refresh to lay the slots on.
-    if (m_scheduler.complete(frame, m_unsynced ? std::nullopt : presented)) {
+    const bool completed = unmeasured
+            ? m_scheduler.completeUnmeasured(frame)
+            : m_scheduler.complete(frame, m_unsynced ? std::nullopt : presented);
+    if (completed) {
         std::erase(m_outstanding, frame);
         // Buffer retirement, queued commit and presentation observers can
         // change the route, including secure true -> false. Revalidate both
@@ -2980,24 +3819,40 @@ void DrmOutput::finishFlip(uint64_t frame, uint32_t timeMs,
                 m_fifoLastSequence = fifoFlip->sequence;
                 if (newProof)
                     fifoPacingAvailabilityChanged();
+                if (!weak)
+                    return;
                 if (!newProof && queuedAccepted && fifoFlip->epoch == m_fifoClockEpoch)
                     acceptFifoSelection(queuedAccepted);
             } else {
                 invalidateFifoPacing();
             }
         }
-        imagePresented(frame,
-                              presented ? uint64_t(std::chrono::nanoseconds(
-                                                           presented->time_since_epoch())
-                                                           .count())
-                                        : 0);
-        framePresented(timeMs, frame);
+        if (!weak)
+            return;
+        if (nativeAtFinish == m_nativeEpoch) {
+            imagePresented(frame,
+                           presented ? uint64_t(std::chrono::nanoseconds(
+                                                       presented->time_since_epoch()).count())
+                                     : 0);
+            if (!weak)
+                return;
+        }
+        if (nativeAtFinish == m_nativeEpoch)
+            framePresented(timeMs, frame);
+        else
+            frameDiscarded(frame);
     } else if (outstanding && fifoFlip && fifoFlip->epoch == m_fifoClockEpoch) {
         // An out-of-order completion cannot certify this incarnation.
         invalidateFifoPacing();
     }
+    if (!weak)
+        return;
     recheckFifoIdleAfterRetirement();
-    armWakeup();
+    if (weak) {
+        if (!m_flipTimeout.isActive())
+            updateOrdinaryFlipTimeout();
+        armWakeup();
+    }
 }
 
 void DrmOutput::settlePrivateConfiguration()
@@ -3005,6 +3860,7 @@ void DrmOutput::settlePrivateConfiguration()
     if (m_retiring || m_vrrRecoveryBlocked)
         return;
     if (!m_vrrRecoveryRequested) {
+        postVrrContinuation();
         // A nested dispatch may also have consumed the ordinary one-shot
         // wakeup while m_configuring prevented it from beginning the frame.
         if (m_enabled && !m_blanked)
@@ -3032,8 +3888,29 @@ void DrmOutput::settlePrivateConfiguration()
 
 void DrmOutput::onFlipTimeout()
 {
-    if (m_events.empty() || (m_vrrPrivatePath && m_events.begin()->second->delivered))
-        return; // The actual private receipt may still await its owner stack.
+    if (!m_vrrPrivatePath && m_drainingOrdinaryFlips)
+        return; // Its completion rearms any outstanding native watchdog.
+    if (!m_vrrPrivatePath && std::any_of(m_events.begin(), m_events.end(), [](const auto &entry) {
+            return entry.second->delivered;
+        })) {
+        const auto weak = weakPtr();
+        drainOrdinaryFlips();
+        if (!weak || m_flipTimeout.isActive())
+            return; // Phase retirement may have armed a new native wait.
+    }
+    const auto oldest = std::find_if(m_events.begin(), m_events.end(), [](const auto &entry) {
+        return !entry.second->delivered;
+    });
+    if (oldest == m_events.end())
+        return; // A delivered receipt may still await its real phase.
+    if (!m_vrrPrivatePath && std::any_of(m_events.begin(), oldest, [&](const auto &entry) {
+            return entry.second->nativeEpoch == oldest->second->nativeEpoch
+                    && entry.second->delivered;
+        })) {
+        // Do not synthesize timeout completion ahead of a received earlier
+        // token. Its bounded phase continuation rearms the native watchdog.
+        return;
+    }
     ++m_flipTimeouts;
     if (m_vrrPrivatePath) {
         if (privateFrameTransactionActive()) {
@@ -3047,7 +3924,16 @@ void DrmOutput::onFlipTimeout()
         recoverVrr(); // No fabricated finishFlip or ownership transfer.
         return;
     }
-    const auto oldest = m_events.begin();
+    const auto weak = weakPtr();
+    m_drainingOrdinaryFlips = true;
+    struct TimeoutGuard {
+        base::WeakPtr<DrmOutput> output;
+        ~TimeoutGuard()
+        {
+            if (output)
+                output->m_drainingOrdinaryFlips = false;
+        }
+    } guard {weak};
     const uint64_t frame = oldest->first;
     CF_WARNING(cfDrm) << "No page flip event on" << m_config.name << "for frame" << frame
                       << "within"
@@ -3060,10 +3946,18 @@ void DrmOutput::onFlipTimeout()
     if (oldEpoch == m_fifoClockEpoch
         && std::find(m_outstanding.begin(), m_outstanding.end(), frame) != m_outstanding.end())
         invalidateFifoPacing();
+    if (!weak)
+        return;
     m_presentations.abandon(frame);
+    if (!weak)
+        return;
     const auto now = std::chrono::duration_cast<std::chrono::milliseconds>(
             m_now().time_since_epoch());
     finishFlip(frame, uint32_t(now.count()), std::nullopt);
+    if (weak) {
+        m_drainingOrdinaryFlips = false;
+        drainOrdinaryFlips();
+    }
 }
 
 void DrmOutput::retireEvent(std::unique_ptr<FlipEvent> event)
@@ -3073,6 +3967,15 @@ void DrmOutput::retireEvent(std::unique_ptr<FlipEvent> event)
         // to a lock/Off/modeset, count only its actual unclassified receipt.
         // Neither the cookie nor its deferred task can transfer native owners.
         countAbandonedVrrFlip(*event);
+        return;
+    }
+    if (event->delivered && event->receipt) {
+        // The ordinary receipt was counted when it arrived. Its deferred
+        // phase never transfers native ownership after retirement.
+        cancelPresentationDeadline(event->frame);
+        if (m_ordinaryDeferredFrame == event->frame)
+            m_ordinaryDeferredFrame.reset();
+        ++m_kernelUnclassified;
         return;
     }
     event->output = nullptr;
@@ -3134,6 +4037,8 @@ std::string DrmOutput::statsLine() const
     add(m_vrrInhibited);
     add("experimental-vrr-lifetime-fault");
     add(*m_vrrLifetimeFault);
+    add("experimental-vrr-timing-fault");
+    add(*m_vrrTimingFault);
     add("experimental-vrr-recovery");
     add(m_vrrRecoveryBlocked);
     add("period-ns");
@@ -3233,6 +4138,7 @@ bool DrmOutput::commit(const std::vector<PlaneContent> &planes, bool modeset, ui
     FlipEvent *token = nullptr;
     if (frame) {
         auto event = std::make_unique<FlipEvent>(FlipEvent {weakPtr(), frame});
+        event->expectedCrtcId = m_config.crtcId;
         event->nativeEpoch = m_nativeEpoch + (modeset ? 1 : 0);
         if (m_vrrPrivatePath) {
             event->vrrEpoch = m_vrrEpoch + (modeset ? 1 : 0);
@@ -3264,8 +4170,12 @@ bool DrmOutput::commit(const std::vector<PlaneContent> &planes, bool modeset, ui
     });
     if (!ok) {
         if (frame) {
-            if (m_vrrPrivatePath && token->delivered)
-                countAbandonedVrrFlip(*token);
+            if (token->delivered) {
+                if (m_vrrPrivatePath)
+                    countAbandonedVrrFlip(*token);
+                else
+                    ++m_kernelUnclassified;
+            }
             m_events.erase(frame);
         }
         if (m_vrrPrivatePath) {
@@ -3308,8 +4218,11 @@ bool DrmOutput::commit(const std::vector<PlaneContent> &planes, bool modeset, ui
         m_cursor->invalidatePosition();
     if (frame && m_cursor)
         m_cursor->setFlipPending(true);
-    if (frame && !m_flipTimeout.isActive() && (!m_vrrPrivatePath || !token->delivered))
-        m_flipTimeout.start();
+    if (frame && !m_flipTimeout.isActive()) {
+        if (const auto event = m_events.find(frame);
+            event != m_events.end() && !event->second->delivered)
+            m_flipTimeout.start();
+    }
     if (modeset) {
         resetNativeSequenceEpoch();
         m_presentations.discontinuity();
@@ -3345,6 +4258,8 @@ std::optional<base::Point> DrmOutput::probedCursor() const
 
 bool DrmOutput::setCursorImage(const render::CursorImage &image)
 {
+    if (m_peerCursorPending || m_peerSoftwareCursor)
+        return true; // The layout selects software globally, never legacy on a peer.
     if (m_vrrPrivatePath)
         // Before accepted cursor-plane clear, consume the image to avoid a
         // second scene cursor beside the inherited one; never issue legacy IO.
