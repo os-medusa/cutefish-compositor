@@ -792,19 +792,23 @@ TEST_F(DrmFifoBridgeTest, RejectedQueuedImageRetriesAndNeverUsesIdleAsAnImageLat
     accept = {};
 }
 
-TEST_F(DrmFifoBridgeTest, QueuedShmImageDroppedInsideRejectedModeTestOwesRealImageNotIdle)
+TEST_F(DrmFifoBridgeTest, QueuedShmImageSurvivesRejectedModeTestAndLatchesAfterTransaction)
 {
     ASSERT_NO_FATAL_FAILURE(queueBarrierImage());
     unsigned idle = 0, accepted = 0;
     auto idleSlot = drm->fifoIdleOpportunity.connect([&](uint64_t) { ++idle; });
-    auto actual = drm->fifoImageAccepted.connect([&](uint64_t) { ++accepted; });
+    auto actual = drm->fifoImageAccepted.connect([&](uint64_t frame) {
+        ++accepted;
+        ASSERT_EQ(events.size(), 3u);
+        EXPECT_EQ(frame, events.back().frame);
+    });
     const auto painted = prepared;
     bool nested = false;
     accept = [&](const auto &commit) {
         if (!(commit.flags & DRM_MODE_ATOMIC_TEST_ONLY))
             return true;
         if (!std::exchange(nested, true)) {
-            retirePriorImage(); // refuses to submit the painted A until native configuration settles
+            retirePriorImage(); // Retain the actual receipt until native configuration settles.
             EXPECT_EQ(events.size(), 2u);
             EXPECT_EQ(model->heldCommitCount(), 1u);
             EXPECT_EQ(accepted, 0u);
@@ -815,15 +819,19 @@ TEST_F(DrmFifoBridgeTest, QueuedShmImageDroppedInsideRejectedModeTestOwesRealIma
     mode.hdisplay = 12;
     EXPECT_FALSE(Output::configure({{drm.get(), mode, true}}, true));
     ASSERT_TRUE(nested);
+    // No native configuration was accepted. Once its guard is down,
+    // draining the real predecessor receipt may submit the original queued
+    // image A, using its existing pixels and FIFO ticket. It must not
+    // discard or repaint that image merely because the TEST_ONLY failed.
+    ASSERT_EQ(events.size(), 3u);
     ASSERT_EQ(model->buffer(), a);
-    ASSERT_TRUE(compositor.hasFifoBarriers());
-    accept = {};
-    *frozenClock += nativePeriod() * 6;
-    ASSERT_TRUE(waitEvents(3)); // no further client input, damage or feedback
-    EXPECT_EQ(prepared, painted + 1);
+    EXPECT_EQ(model->heldCommitCount(), 1u); // Held commit drains outside the native callback.
+    EXPECT_EQ(prepared, painted);
     EXPECT_EQ(lastPixel, (std::array<uint8_t, 3> {71, 71, 71}));
     EXPECT_EQ(accepted, 1u);
     EXPECT_EQ(idle, 0u);
+    EXPECT_FALSE(compositor.hasFifoBarriers());
+    accept = {};
     ASSERT_TRUE(test::runUntil([&] { return !model->heldCommitCount(); }, std::chrono::seconds(2)));
     EXPECT_EQ(model->buffer(), b);
 }
@@ -5086,6 +5094,28 @@ protected:
     display::DisplayId panelId() const { return display::DisplayId(panelModel.displayId); }
     display::DisplayId externalId() const { return display::DisplayId(externalModel.displayId); }
 
+    // DisplayIdentity orders physical snapshots by port key, independently
+    // of the backend/model vector (panel first, external second).
+    static auto &physicalFor(auto &displays, const display::DisplayId &id)
+    {
+        const auto found = std::ranges::find(displays, id, &display::DisplaySnapshot::sessionId);
+        return displays.at(found - displays.begin());
+    }
+
+    static auto &logicalFor(auto &displays, const display::DisplayId &id)
+    {
+        const auto found = std::ranges::find(displays, id, &display::LogicalDisplay::id);
+        return displays.at(found - displays.begin());
+    }
+
+    static ::testing::AssertionResult configurationSucceeded(const display::ConfigurationResult &result)
+    {
+        if (result.succeeded)
+            return ::testing::AssertionSuccess();
+        return ::testing::AssertionFailure() << "Display error "
+                << static_cast<uint32_t>(result.error.code) << ": " << result.error.message;
+    }
+
     void SetUp() override
     {
         ExperimentalVrrOutputTest::SetUp();
@@ -5107,16 +5137,19 @@ protected:
         ++hardware.topologyGeneration;
         applied.topologyGeneration = hardware.topologyGeneration;
         ++applied.revision;
-        for (size_t index = 0; index < hardware.displays.size(); ++index) {
-            auto &physical = hardware.displays[index];
+        ASSERT_EQ(hardware.displays.size(), 2u);
+        for (auto &physical : hardware.displays) {
+            ASSERT_TRUE(physical.sessionId == panelId() || physical.sessionId == externalId());
+            const bool internal = physical.sessionId == panelId();
+            ASSERT_TRUE(physical.currentMode);
             auto mode = *physical.currentMode;
             mode.horizontalTotal = 25;
             mode.verticalTotal = 20;
-            mode.pixelClockKHz = index == 0 ? 30 : 120;
-            mode.refreshMilliHz = index == 0 ? 60000 : 240000;
+            mode.pixelClockKHz = internal ? 30 : 120;
+            mode.refreshMilliHz = internal ? 60000 : 240000;
             physical.currentMode = physical.nativeMode = mode;
             physical.modes = {mode};
-            if (index == 0) {
+            if (internal) {
                 auto lower = mode;
                 lower.pixelClockKHz = 25;
                 lower.refreshMilliHz = 50000;
@@ -5186,8 +5219,10 @@ protected:
         configuration.base = {hardware.compositorInstanceId, hardware.topologyGeneration,
                               manager.applied()->revision};
         configuration.displays = {
-                {panelId(), internalEnabled, *hardware.displays[0].currentMode, {}, display::DisplayRotation::Normal},
-                {externalId(), externalEnabled, *hardware.displays[1].currentMode, {}, display::DisplayRotation::Normal}};
+                {panelId(), internalEnabled, *physicalFor(hardware.displays, panelId()).currentMode,
+                 {}, display::DisplayRotation::Normal},
+                {externalId(), externalEnabled, *physicalFor(hardware.displays, externalId()).currentMode,
+                 {}, display::DisplayRotation::Normal}};
         configuration.primary = externalEnabled ? externalId() : panelId();
         if (internalEnabled && externalEnabled)
             configuration.placements.push_back({panelId(), externalId(), display::LayoutEdge::Left, 0});
@@ -5239,7 +5274,7 @@ TEST_F(RuntimeVrrRoutesTest, ScopedSceneWakeQueuesOnlyNativeDestinationsWithOldO
 {
     using Mode = display::NativeDisplayDelegate::ConfigureMode;
     panel->setExperimentalVrr(false);
-    ASSERT_TRUE(runtime->configure(request(true, true), Mode::Commit).succeeded);
+    ASSERT_TRUE(configurationSucceeded(runtime->configure(request(true, true), Mode::Commit)));
     ASSERT_NO_FATAL_FAILURE(publishConfirmedLayout());
     ASSERT_TRUE(panel->isEnabled());
     ASSERT_TRUE(external->isEnabled());
@@ -5302,9 +5337,9 @@ TEST_F(RuntimeVrrRoutesTest, DisabledConnectedPanelDoesNotPreventFreshExternalPr
     EXPECT_FALSE(runtime->configure(configuration, Mode::TestOnly).succeeded);
     EXPECT_TRUE(external->permitsFifoRoute());
     accept = {};
-    ASSERT_TRUE(runtime->configure(configuration, Mode::TestOnly).succeeded);
+    ASSERT_TRUE(configurationSucceeded(runtime->configure(configuration, Mode::TestOnly)));
     EXPECT_TRUE(external->permitsFifoRoute());
-    ASSERT_TRUE(runtime->configure(configuration, Mode::Commit).succeeded);
+    ASSERT_TRUE(configurationSucceeded(runtime->configure(configuration, Mode::Commit)));
     EXPECT_TRUE(external->isEnabled());
     EXPECT_FALSE(panel->isEnabled());
     EXPECT_TRUE(external->privateSoftwareCursorReady());
@@ -5313,11 +5348,12 @@ TEST_F(RuntimeVrrRoutesTest, DisabledConnectedPanelDoesNotPreventFreshExternalPr
 
     auto applied = *manager.applied();
     ++applied.revision;
-    applied.logicalDisplays.erase(applied.logicalDisplays.begin());
-    applied.logicalDisplays.front().primary = true;
-    applied.logicalDisplays.front().bounds = {0, 0, 16, 16};
-    applied.logicalDisplays.front().workArea = applied.logicalDisplays.front().bounds;
-    applied.physicalDisplays[0].currentMode.reset();
+    std::erase_if(applied.logicalDisplays, [this](const auto &logical) { return logical.id == panelId(); });
+    auto &externalLogical = logicalFor(applied.logicalDisplays, externalId());
+    externalLogical.primary = true;
+    externalLogical.bounds = {0, 0, 16, 16};
+    externalLogical.workArea = externalLogical.bounds;
+    physicalFor(applied.physicalDisplays, panelId()).currentMode.reset();
     applied.placements.clear();
     ASSERT_TRUE(manager.installApplied(std::move(applied)));
     EXPECT_FALSE(runtimeCursor.isHardware());
@@ -5343,7 +5379,7 @@ TEST_F(RuntimeVrrRoutesTest, DockedPowerRouteQualifiesWithLogicalPanelThenStaysP
     using Power = display::NativeDisplayDelegate::PowerState;
     // Keep both logical destinations in the published layout. The powered
     // off panel has no native route, unlike a software-blanked CRTC.
-    ASSERT_TRUE(runtime->setPower({panelId()}, Power::Off).succeeded);
+    ASSERT_TRUE(configurationSucceeded(runtime->setPower({panelId()}, Power::Off)));
     ASSERT_EQ(manager.applied()->logicalDisplays.size(), 2u);
     ASSERT_TRUE(external->privateSoftwareCursorReady());
     ASSERT_FALSE(panel->isEnabled());
@@ -5357,7 +5393,7 @@ TEST_F(RuntimeVrrRoutesTest, DockedPowerRouteQualifiesWithLogicalPanelThenStaysP
     const auto externalEpoch = external->nativeEpoch();
     const auto externalWrites = device.realCommitCount();
     const auto woke = runtime->setPower({panelId()}, Power::On);
-    ASSERT_TRUE(woke.succeeded);
+    ASSERT_TRUE(configurationSucceeded(woke));
     ASSERT_TRUE(panel->isEnabled());
     ASSERT_TRUE(external->isEnabled());
     EXPECT_EQ(external->nativeEpoch(), externalEpoch);
@@ -5377,7 +5413,7 @@ TEST_F(RuntimeVrrRoutesTest, DockedPowerRouteQualifiesWithLogicalPanelThenStaysP
 
     // Closing the lid again does not reset the external CRTC's phase or
     // replace its private owner.
-    ASSERT_TRUE(runtime->setPower({panelId()}, Power::Off).succeeded);
+    ASSERT_TRUE(configurationSucceeded(runtime->setPower({panelId()}, Power::Off)));
     EXPECT_FALSE(panel->isEnabled());
     EXPECT_FALSE(external->permitsFifoRoute());
     EXPECT_EQ(external->nativeEpoch(), externalEpoch);
@@ -5391,10 +5427,10 @@ TEST_F(RuntimeVrrRoutesTest, Mixed240And60HzFirstModesetReservesOnlyCapableRoute
     using Power = display::NativeDisplayDelegate::PowerState;
     panel->setExperimentalVrr(false);
     const auto configuration = request(true, true);
-    ASSERT_TRUE(runtime->configure(configuration, Mode::TestOnly).succeeded);
+    ASSERT_TRUE(configurationSucceeded(runtime->configure(configuration, Mode::TestOnly)));
     EXPECT_TRUE(external->permitsFifoRoute());
     EXPECT_TRUE(panel->permitsFifoRoute());
-    ASSERT_TRUE(runtime->configure(configuration, Mode::Commit).succeeded);
+    ASSERT_TRUE(configurationSucceeded(runtime->configure(configuration, Mode::Commit)));
     ASSERT_NO_FATAL_FAILURE(publishConfirmedLayout());
     ASSERT_TRUE(external->privateSoftwareCursorReady());
     ASSERT_TRUE(panel->ordinarySoftwareCursorReady());
@@ -5414,7 +5450,7 @@ TEST_F(RuntimeVrrRoutesTest, Mixed240And60HzFirstModesetReservesOnlyCapableRoute
     runtime->setPowerLayoutStable(false);
     auto preview = *manager.applied();
     ++preview.revision;
-    preview.logicalDisplays.front().rotation = display::DisplayRotation::Rotate180;
+    logicalFor(preview.logicalDisplays, panelId()).rotation = display::DisplayRotation::Rotate180;
     ASSERT_TRUE(manager.installApplied(std::move(preview)));
     ASSERT_NO_FATAL_FAILURE(drawExternal());
     EXPECT_EQ(external->acceptedVrrHint(), std::optional<bool>(true));
@@ -5422,9 +5458,9 @@ TEST_F(RuntimeVrrRoutesTest, Mixed240And60HzFirstModesetReservesOnlyCapableRoute
 
     const auto externalEpoch = external->nativeEpoch();
     const auto externalWrites = device.realCommitCount();
-    ASSERT_TRUE(runtime->setPower({panelId()}, Power::Off).succeeded);
+    ASSERT_TRUE(configurationSucceeded(runtime->setPower({panelId()}, Power::Off)));
     EXPECT_FALSE(panel->isEnabled());
-    ASSERT_TRUE(runtime->setPower({panelId()}, Power::On).succeeded);
+    ASSERT_TRUE(configurationSucceeded(runtime->setPower({panelId()}, Power::On)));
     EXPECT_TRUE(panel->isEnabled());
     EXPECT_EQ(panel->acceptedVrrHint(), std::optional<bool>(false));
     EXPECT_EQ(external->acceptedVrrHint(), std::optional<bool>(true));
@@ -5438,10 +5474,10 @@ TEST_F(RuntimeVrrRoutesTest, TwoFreshCapableRoutesKeepIndependentNativeOwnership
     using Mode = display::NativeDisplayDelegate::ConfigureMode;
     using Power = display::NativeDisplayDelegate::PowerState;
     const auto configuration = request(true, true);
-    ASSERT_TRUE(runtime->configure(configuration, Mode::TestOnly).succeeded);
+    ASSERT_TRUE(configurationSucceeded(runtime->configure(configuration, Mode::TestOnly)));
     EXPECT_TRUE(panel->permitsFifoRoute());
     EXPECT_TRUE(external->permitsFifoRoute());
-    ASSERT_TRUE(runtime->configure(configuration, Mode::Commit).succeeded);
+    ASSERT_TRUE(configurationSucceeded(runtime->configure(configuration, Mode::Commit)));
     ASSERT_NO_FATAL_FAILURE(publishConfirmedLayout());
     ASSERT_TRUE(panel->privateSoftwareCursorReady());
     ASSERT_TRUE(external->privateSoftwareCursorReady());
@@ -5461,12 +5497,12 @@ TEST_F(RuntimeVrrRoutesTest, TwoFreshCapableRoutesKeepIndependentNativeOwnership
     EXPECT_EQ(external->acceptedVrrHint(), std::optional<bool>(true));
     const auto epoch = external->nativeEpoch();
     const auto writes = device.realCommitCount();
-    ASSERT_TRUE(runtime->setPower({panelId()}, Power::Off).succeeded);
+    ASSERT_TRUE(configurationSucceeded(runtime->setPower({panelId()}, Power::Off)));
     EXPECT_FALSE(panel->isEnabled());
     EXPECT_EQ(external->acceptedVrrHint(), std::optional<bool>(true));
     EXPECT_EQ(external->nativeEpoch(), epoch);
     EXPECT_EQ(device.realCommitCount(), writes);
-    ASSERT_TRUE(runtime->setPower({panelId()}, Power::On).succeeded);
+    ASSERT_TRUE(configurationSucceeded(runtime->setPower({panelId()}, Power::On)));
     EXPECT_TRUE(panel->privateSoftwareCursorReady());
     EXPECT_EQ(panel->acceptedVrrHint(), std::optional<bool>(false));
     EXPECT_EQ(external->acceptedVrrHint(), std::optional<bool>(true));
@@ -5478,7 +5514,7 @@ TEST_F(RuntimeVrrRoutesTest, LocalFixedResumeDefersUntilUnrelatedPreviewSettles)
 {
     using Mode = display::NativeDisplayDelegate::ConfigureMode;
     panel->setExperimentalVrr(false);
-    ASSERT_TRUE(runtime->configure(request(true, true), Mode::Commit).succeeded);
+    ASSERT_TRUE(configurationSucceeded(runtime->configure(request(true, true), Mode::Commit)));
     ASSERT_NO_FATAL_FAILURE(publishConfirmedLayout());
     makeFullscreen(*external);
     for (int frame = 0; frame < 5 && external->acceptedVrrHint() != true; ++frame)
@@ -5523,7 +5559,7 @@ TEST_F(RuntimeVrrRoutesTest, VerifiedDarkRouteAdoptsItsOwnConfirmedGeometry)
 {
     using Mode = display::NativeDisplayDelegate::ConfigureMode;
     panel->setExperimentalVrr(false);
-    ASSERT_TRUE(runtime->configure(request(true, true), Mode::Commit).succeeded);
+    ASSERT_TRUE(configurationSucceeded(runtime->configure(request(true, true), Mode::Commit)));
     ASSERT_NO_FATAL_FAILURE(publishConfirmedLayout());
     makeFullscreen(*external);
     for (int frame = 0; frame < 5 && external->acceptedVrrHint() != true; ++frame)
@@ -5537,8 +5573,9 @@ TEST_F(RuntimeVrrRoutesTest, VerifiedDarkRouteAdoptsItsOwnConfirmedGeometry)
     // confirmed authority is valid.
     auto preview = *manager.applied();
     ++preview.revision;
-    preview.logicalDisplays.back().bounds = {0, 16, 16, 16};
-    preview.logicalDisplays.back().workArea = preview.logicalDisplays.back().bounds;
+    auto &externalLogical = logicalFor(preview.logicalDisplays, externalId());
+    externalLogical.bounds = {0, 16, 16, 16};
+    externalLogical.workArea = externalLogical.bounds;
     preview.placements = {{externalId(), panelId(), display::LayoutEdge::Bottom, 0}};
     ASSERT_TRUE(manager.installApplied(std::move(preview)));
 
@@ -5575,7 +5612,7 @@ TEST_F(RuntimeVrrRoutesTest, UnchangedDarkRecoveryDoesNotBlockPeerLayoutChange)
     auto original = request(true, true);
     original.primary = panelId();
     original.placements = {{externalId(), panelId(), display::LayoutEdge::Right, 0}};
-    ASSERT_TRUE(runtime->configure(original, Mode::Commit).succeeded);
+    ASSERT_TRUE(configurationSucceeded(runtime->configure(original, Mode::Commit)));
     ASSERT_NO_FATAL_FAILURE(publishConfirmedLayout());
     makeFullscreen(*external);
     for (int frame = 0; frame < 5 && external->acceptedVrrHint() != true; ++frame)
@@ -5600,14 +5637,14 @@ TEST_F(RuntimeVrrRoutesTest, UnchangedDarkRecoveryDoesNotBlockPeerLayoutChange)
     };
     original.base.appliedRevision = manager.applied()->revision;
     auto lower = original;
-    lower.displays.front().mode = manager.hardware()->displays.front().modes.back();
+    lower.displays.front().mode = physicalFor(manager.hardware()->displays, panelId()).modes.back();
     ASSERT_EQ(lower.displays.front().mode.refreshMilliHz, 50000);
     const auto darkEpoch = external->nativeEpoch();
     const auto writes = device.commits.size();
-    ASSERT_TRUE(runtime->configure(lower, Mode::TestOnly).succeeded);
+    ASSERT_TRUE(configurationSucceeded(runtime->configure(lower, Mode::TestOnly)));
     EXPECT_EQ(device.commits.size(), writes);
     EXPECT_TRUE(external->hasPendingVrrLocalResume());
-    ASSERT_TRUE(runtime->configure(lower, Mode::Commit).succeeded);
+    ASSERT_TRUE(configurationSucceeded(runtime->configure(lower, Mode::Commit)));
     EXPECT_EQ(panel->mode().clock, 25u);
     EXPECT_EQ(device.commits.size(), writes);
     EXPECT_EQ(external->nativeEpoch(), darkEpoch);
@@ -5616,7 +5653,7 @@ TEST_F(RuntimeVrrRoutesTest, UnchangedDarkRecoveryDoesNotBlockPeerLayoutChange)
 
     auto applied = *manager.applied();
     ++applied.revision;
-    applied.physicalDisplays.front().currentMode = lower.displays.front().mode;
+    physicalFor(applied.physicalDisplays, panelId()).currentMode = lower.displays.front().mode;
     ASSERT_TRUE(manager.installApplied(std::move(applied)));
     runtime->setPowerLayoutStable(true);
     ASSERT_TRUE(test::runUntil([&] { return external->hasFailedVrrLocalResume(); }));
@@ -5627,8 +5664,8 @@ TEST_F(RuntimeVrrRoutesTest, UnchangedDarkRecoveryDoesNotBlockPeerLayoutChange)
     // still neither retry A nor consume its failed state.
     original.base.appliedRevision = manager.applied()->revision;
     const auto failedWrites = device.commits.size();
-    ASSERT_TRUE(runtime->configure(original, Mode::TestOnly).succeeded);
-    ASSERT_TRUE(runtime->configure(original, Mode::Commit).succeeded);
+    ASSERT_TRUE(configurationSucceeded(runtime->configure(original, Mode::TestOnly)));
+    ASSERT_TRUE(configurationSucceeded(runtime->configure(original, Mode::Commit)));
     EXPECT_EQ(panel->mode().clock, 30u);
     EXPECT_EQ(device.commits.size(), failedWrites);
     EXPECT_EQ(external->nativeEpoch(), darkEpoch);
@@ -5636,7 +5673,7 @@ TEST_F(RuntimeVrrRoutesTest, UnchangedDarkRecoveryDoesNotBlockPeerLayoutChange)
     EXPECT_FALSE(external->isEnabled());
     applied = *manager.applied();
     ++applied.revision;
-    applied.physicalDisplays.front().currentMode = original.displays.front().mode;
+    physicalFor(applied.physicalDisplays, panelId()).currentMode = original.displays.front().mode;
     ASSERT_TRUE(manager.installApplied(std::move(applied)));
 
     // A real mapping change on A still tests its native configuration,
@@ -5650,7 +5687,7 @@ TEST_F(RuntimeVrrRoutesTest, UnchangedDarkRecoveryDoesNotBlockPeerLayoutChange)
 
     // An explicit power On for A can recover it when the device works.
     accept = {};
-    ASSERT_TRUE(runtime->setPower({externalId()}, Power::On).succeeded);
+    ASSERT_TRUE(configurationSucceeded(runtime->setPower({externalId()}, Power::On)));
     EXPECT_TRUE(external->isEnabled());
     EXPECT_FALSE(external->hasFailedVrrLocalResume());
     EXPECT_EQ(external->acceptedVrrHint(), std::optional<bool>(false));
@@ -5663,12 +5700,12 @@ TEST_F(RuntimeVrrRoutesTest, OmittedNativeRouteNeverProvidesFreshReservation)
     incomplete.displays.erase(incomplete.displays.begin());
     // Even an apparently disabled fresh native object may still be showing
     // an inherited CRTC; an omitted connector is not a native disable.
-    ASSERT_TRUE(runtime->configure(incomplete, Mode::Commit).succeeded);
+    ASSERT_TRUE(configurationSucceeded(runtime->configure(incomplete, Mode::Commit)));
     EXPECT_TRUE(external->isEnabled());
     EXPECT_TRUE(external->permitsFifoRoute());
     EXPECT_FALSE(external->usesPrivateCursorPolicy());
     // A new complete layout cannot promote the now-used public allocation.
-    ASSERT_TRUE(runtime->configure(request(false, true), Mode::Commit).succeeded);
+    ASSERT_TRUE(configurationSucceeded(runtime->configure(request(false, true), Mode::Commit)));
     EXPECT_TRUE(external->permitsFifoRoute());
 }
 
@@ -5677,11 +5714,11 @@ TEST_F(RuntimeVrrRoutesTest, PoweredOffMirrorDestinationDoesNotPermitPrivateRout
     using Power = display::NativeDisplayDelegate::PowerState;
     auto mirrored = *manager.applied();
     ++mirrored.revision;
-    mirrored.logicalDisplays.front().destinations.push_back(externalId());
-    mirrored.logicalDisplays.pop_back();
+    logicalFor(mirrored.logicalDisplays, panelId()).destinations.push_back(externalId());
+    std::erase_if(mirrored.logicalDisplays, [this](const auto &logical) { return logical.id == externalId(); });
     mirrored.placements.clear();
     ASSERT_TRUE(manager.installApplied(std::move(mirrored)));
-    ASSERT_TRUE(runtime->setPower({panelId()}, Power::Off).succeeded);
+    ASSERT_TRUE(configurationSucceeded(runtime->setPower({panelId()}, Power::Off)));
     EXPECT_FALSE(panel->isEnabled());
     EXPECT_TRUE(external->isEnabled());
     EXPECT_TRUE(external->permitsFifoRoute());
@@ -5772,27 +5809,43 @@ TEST_F(ExperimentalVrrOutputTest, SeatLossDuringPrepareCancelsPrivateImageBefore
     ASSERT_TRUE(drm->retireForReprobe(true, true));
 }
 
-TEST_F(ExperimentalVrrOutputTest, ReentrantTimeoutWaitsUntilAcceptedPrivateOwnerIsRecorded)
+TEST_F(ExperimentalVrrOutputTest, ReentrantTimeoutDefersRecoveryUntilAcceptedPrivateSubmissionReturns)
 {
     configureExperiment();
     drm->setSecureScanout(true);
     drm->setFlipTimeout(std::chrono::milliseconds(10));
-    int checked = 0;
+    int checked = 0, notified = 0;
     drm->setSecureContentCheck([&](double) {
-        // The initial blocking modeset was already accepted, while its
-        // owner is still local to renderAttempt. Dispatch a genuine timer
-        // without delivering a fake kernel page-flip.
+        // Security is evaluated before the real ioctl. A nested event loop
+        // cannot time out a native image that has not been submitted.
         ++checked;
-        EXPECT_EQ(device.realCommitCount(), 1u);
+        EXPECT_EQ(device.realCommitCount(), 0u);
         const int before = released;
         test::runFor(std::chrono::milliseconds(80));
-        EXPECT_EQ(device.realCommitCount(), 1u); // No nested native Off.
-        EXPECT_EQ(released, before); // Accepted local owner still held.
+        EXPECT_EQ(device.realCommitCount(), 0u);
+        EXPECT_EQ(statCounter(*drm, "flip-timeouts"), 0u);
+        EXPECT_EQ(released, before);
         EXPECT_FALSE(drm->lastPresentedFrameWasSecure());
         return true;
     });
-    EXPECT_FALSE(drm->enable()); // Outer recovery now knows and owns the accepted image.
+    drm->presentationSubmitted = [&](const auto &) {
+        // A real watchdog now belongs to the accepted, installed image.
+        // Dispatch it without a fake page-flip receipt. Native recovery
+        // must wait until this reentrant submission observer returns.
+        ++notified;
+        EXPECT_EQ(device.realCommitCount(), 1u);
+        const int before = released;
+        test::runFor(std::chrono::milliseconds(80));
+        EXPECT_EQ(statCounter(*drm, "flip-timeouts"), 1u);
+        EXPECT_EQ(device.realCommitCount(), 1u); // No nested native Off.
+        EXPECT_EQ(released, before); // Accepted owner still held.
+        EXPECT_FALSE(drm->lastPresentedFrameWasSecure());
+    };
+    EXPECT_FALSE(drm->enable()); // Outer recovery retires only the accepted owner.
     EXPECT_EQ(checked, 1);
+    EXPECT_EQ(notified, 1);
+    EXPECT_EQ(statCounter(*drm, "unique-completions"), 0u);
+    EXPECT_EQ(statCounter(*drm, "flip-timeouts"), 1u);
     EXPECT_EQ(device.realCommitCount(), 2u);
     EXPECT_EQ(released, 1); // Only the verified blocking Off released it.
     EXPECT_EQ(pacing, 0);
@@ -5800,6 +5853,7 @@ TEST_F(ExperimentalVrrOutputTest, ReentrantTimeoutWaitsUntilAcceptedPrivateOwner
     EXPECT_FALSE(drm->isEnabled());
     EXPECT_TRUE(drm->lastPresentedFrameWasSecure()); // Actual dark proof, not a presented frame.
     expectFixed(device.commits.back().request);
+    drm->presentationSubmitted = {};
 }
 
 TEST_F(ExperimentalVrrOutputTest, RejectedConfigurationDrainsPendingTimeoutAfterOuterReturn)
@@ -7221,16 +7275,45 @@ TEST_F(DrmOutputTest, InvalidationInsideFinalDeviceCommitCannotPublishSuccess)
             active = false;
         return true;
     };
+    const int beforeReleased = released;
     backend::DrmCommitStatus status;
     EXPECT_FALSE(Output::configure(
             {{drm.get(), drm->mode(), true}, {second.get(), second->mode(), true}}, false,
             &status));
-    EXPECT_EQ(status, backend::DrmCommitStatus::Invalidated);
+    // Both candidates were accepted by the devices before the seat was lost.
+    // The transaction cannot claim success or issue compensating ioctls with
+    // revoked authority. Retain both actual native owners until verified Off.
+    EXPECT_EQ(status, backend::DrmCommitStatus::RollbackFailed);
+    EXPECT_EQ(device.realCommitCount(), 1u);
+    EXPECT_EQ(other.realCommitCount(), 1u);
+    EXPECT_TRUE(drm->isEnabled());
+    EXPECT_TRUE(second->isEnabled());
+    EXPECT_TRUE(drm->hasUnconfirmedNativeScanout());
+    EXPECT_TRUE(second->hasUnconfirmedNativeScanout());
+    EXPECT_EQ(released, beforeReleased);
+    drm->disable();
+    second->disable();
+    EXPECT_EQ(device.realCommitCount(), 1u);
+    EXPECT_EQ(other.realCommitCount(), 1u);
+    EXPECT_TRUE(drm->hasUnconfirmedNativeScanout());
+    EXPECT_TRUE(second->hasUnconfirmedNativeScanout());
+    EXPECT_EQ(released, beforeReleased);
+
+    // Restore the seat and explicitly detach each route. Only these real Off
+    // transactions can release the accepted framebuffer owners.
+    other.commitFilter = {};
+    active = true;
+    drm->disable();
+    second->disable();
     EXPECT_EQ(device.realCommitCount(), 2u);
     EXPECT_EQ(other.realCommitCount(), 2u);
+    EXPECT_EQ(propertyValue(device.commits.back().request, 7, 21), 0u);
+    EXPECT_EQ(propertyValue(other.commits.back().request, 7, 21), 0u);
     EXPECT_FALSE(drm->isEnabled());
     EXPECT_FALSE(second->isEnabled());
-    active = true;
+    EXPECT_FALSE(drm->hasUnconfirmedNativeScanout());
+    EXPECT_FALSE(second->hasUnconfirmedNativeScanout());
+    EXPECT_EQ(released, beforeReleased + 2);
 }
 
 TEST_F(DrmOutputTest, FallbackTestsCombinedBandwidthAndCommitsTheSelectedNativeModes)
@@ -8348,11 +8431,11 @@ TEST_F(ExperimentalVrrOutputTest, FixedReanchorPostPaintAcquireFailureRecoversWi
     accept = {};
 }
 
-TEST_F(ExperimentalVrrOutputTest, SharedRejectedConfigurationRepairsOrdinaryQueueAndDrainsPrivateTimeout)
+TEST_F(ExperimentalVrrOutputTest, SharedRejectedConfigurationPreservesOrdinaryQueueAndDrainsPrivateTimeout)
 {
-    // Ordinary first output retains e55's real queue repair. The second
-    // independent fake device stands in for an already-admitted private
-    // route. Both stale selections become actionable during the same guards.
+    // The ordinary output can preserve an exact queued image when a rejected
+    // TEST_ONLY changes no native state. The second device stands in for an
+    // admitted private route whose timeout must wait for the same guards.
     cutefish::testing::FakeDrmDevice other;
     for (const auto &plane : initialConfig.planes)
         other.currentPlanes.emplace(plane.id, plane.properties);
@@ -8390,12 +8473,17 @@ TEST_F(ExperimentalVrrOutputTest, SharedRejectedConfigurationRepairsOrdinaryQueu
     model->commit();
     ASSERT_TRUE(waitEvents(3)); // ordinary pending native image
     const auto beforeQueue = prepared;
+    std::vector<uint64_t> queuedDraws;
+    auto draw = drm->frameDrawn.connect([&](uint64_t frame, uint64_t) { queuedDraws.push_back(frame); });
     checkPixel = 179;
     model->attach(latest, {});
     model->damage(base::Rect(drm->size()));
     model->commit();
     ASSERT_TRUE(test::runUntil([&] { return prepared > beforeQueue; }));
     ASSERT_EQ(events.size(), 3u);
+    ASSERT_EQ(queuedDraws.size(), 1u);
+    const uint64_t queuedFrame = queuedDraws.front();
+    const uint32_t queuedFramebuffer = 1000 + acquired;
     ASSERT_EQ(sceneDemand(), render::FrameDemand::None);
     checkPixel.reset(); // private/proposed target acquisition is not the application image
 
@@ -8410,7 +8498,7 @@ TEST_F(ExperimentalVrrOutputTest, SharedRejectedConfigurationRepairsOrdinaryQueu
         if (!(commit.flags & DRM_MODE_ATOMIC_TEST_ONLY))
             return true;
         if (!std::exchange(nested, true)) {
-            flip(2, 0); // retires ordinary pending; its queued image must be invalidated
+            flip(2, 0); // receipt is deferred; do not commit the ordinary queue inside TEST
             test::runFor(std::chrono::milliseconds(180)); // private old-pending timeout
             EXPECT_EQ(device.realCommitCount(), oldNativeOrdinary);
             EXPECT_EQ(other.realCommitCount(), oldNativePrivate); // no nested private Off
@@ -8433,7 +8521,12 @@ TEST_F(ExperimentalVrrOutputTest, SharedRejectedConfigurationRepairsOrdinaryQueu
     ASSERT_TRUE(test::runUntil([&] {
         return events.size() == 4 && !privateRoute->isEnabled();
     }));
-    EXPECT_EQ(prepared, beforeTest + 1);
+    // The rejected TEST never changed the ordinary route's epochs, so the
+    // exact previously painted owner can commit after the guard. No repaint.
+    EXPECT_EQ(prepared, beforeTest);
+    EXPECT_EQ(events.back().frame, queuedFrame);
+    EXPECT_EQ(propertyValue(device.commits.back().request, 10, 1), queuedFramebuffer);
+    EXPECT_EQ(queuedDraws.size(), 1u);
     EXPECT_EQ(lastPixel, (std::array<uint8_t, 3>{179, 179, 179}));
     EXPECT_EQ(device.realCommitCount(), oldNativeOrdinary + 1);
     EXPECT_EQ(other.realCommitCount(), oldNativePrivate + 1);
@@ -8577,12 +8670,20 @@ TEST_F(DrmOutputTest, FreshCompensationRepaintsAfterDiscardingOldEpochQueuedImag
     model->commit();
     ASSERT_TRUE(waitEvents(3));
     const int before = prepared;
+    std::vector<uint64_t> drawn;
+    auto draw = drm->frameDrawn.connect([&](uint64_t frame, uint64_t) { drawn.push_back(frame); });
     model->attach(next, {});
     model->damage(base::Rect(drm->size()));
     model->commit();
     ASSERT_TRUE(test::runUntil([&] { return prepared > before; }, std::chrono::seconds(2)));
     ASSERT_EQ(events.size(), 3u);
+    ASSERT_EQ(drawn.size(), 1u);
+    const uint64_t oldPending = events[2].frame;
+    const uint64_t oldQueued = drawn.front();
     ASSERT_EQ(sceneDemand(), render::FrameDemand::None);
+    std::vector<uint64_t> discarded, presented;
+    auto discard = drm->frameDiscarded.connect([&](uint64_t frame) { discarded.push_back(frame); });
+    auto presentation = drm->framePresented.connect([&](uint32_t, uint64_t frame) { presented.push_back(frame); });
     other.commitFilter = [](const auto &commit) {
         return bool(commit.flags & DRM_MODE_ATOMIC_TEST_ONLY);
     };
@@ -8597,15 +8698,22 @@ TEST_F(DrmOutputTest, FreshCompensationRepaintsAfterDiscardingOldEpochQueuedImag
     ASSERT_EQ(drm->size(), base::Size(16, 16));
     EXPECT_EQ(events.size(), 3u);
     ASSERT_EQ(sceneDemand(), render::FrameDemand::None);
-    std::vector<uint64_t> discarded;
-    auto discard = drm->frameDiscarded.connect([&](uint64_t frame) { discarded.push_back(frame); });
+    // The accepted blocking compensation establishes a new timing epoch.
+    // Both abandoned content tokens are retired before configure returns;
+    // the old receipt must not publish anything or install the old queue.
+    ASSERT_EQ(discarded.size(), 2u);
+    EXPECT_TRUE(std::ranges::find(discarded, oldPending) != discarded.end());
+    EXPECT_TRUE(std::ranges::find(discarded, oldQueued) != discarded.end());
+    EXPECT_TRUE(presented.empty());
     checkPixel = 169;
-    flip(2, 0); // old pending event retires; stale userspace queue cannot commit
+    flip(2, 0);
     ASSERT_EQ(events.size(), 3u);
-    ASSERT_EQ(discarded.size(), 1u);
+    EXPECT_EQ(discarded.size(), 2u);
+    EXPECT_TRUE(presented.empty());
     ASSERT_TRUE(waitEvents(4)); // restored route draws the newest actual scene
     EXPECT_EQ(lastPixel, (std::array<uint8_t, 3> {169, 169, 169}));
-    EXPECT_NE(events.back().frame, discarded.front());
+    EXPECT_NE(events.back().frame, oldPending);
+    EXPECT_NE(events.back().frame, oldQueued);
     flip(3, 0);
     checkPixel.reset();
     other.commitFilter = {};
@@ -8817,12 +8925,20 @@ TEST_F(DrmOutputTest, FifoLostClockAndOldNativeEventCannotCertifyNewIncarnation)
     drm->disable();
     EXPECT_FALSE(drm->fifoPacingAvailable());
     active = true;
+    // Timeout recovery can have scheduled a normal image after its fresh
+    // modeset. That image is another retired cookie when the seat is lost;
+    // don't mistake its position in the fixture log for the resume event.
+    const auto resumeEvent = events.size();
     ASSERT_TRUE(drm->enable());
+    ASSERT_EQ(events.size(), resumeEvent + 1);
     ASSERT_FALSE(drm->fifoPacingAvailable());
-    flipAt(2, *frozenClock, 44);
-    EXPECT_FALSE(drm->fifoPacingAvailable());
+    for (size_t old = 2; old < resumeEvent; ++old) {
+        flipAt(old, *frozenClock, uint32_t(44 + old - 2));
+        EXPECT_FALSE(drm->fifoPacingAvailable());
+    }
+    EXPECT_EQ(availability, (std::vector<bool> {false, true, false}));
     *frozenClock += nativePeriod();
-    flipAt(3, *frozenClock, 45);
+    flipAt(resumeEvent, *frozenClock, 100);
     EXPECT_TRUE(drm->fifoPacingAvailable());
     EXPECT_EQ(availability, (std::vector<bool> {false, true, false, true}));
 }
@@ -9605,7 +9721,7 @@ TEST_F(DrmOutputTest, FailedTargetAcquisitionCanBeRetriedOrAbandoned)
     EXPECT_EQ(b.events, std::vector<char> {'d'});
 }
 
-TEST_F(DrmOutputTest, ResumeRetainsPendingBufferUntilMeasuredCompletion)
+TEST_F(DrmOutputTest, ResumeRetainsPendingBufferButDiscardsOldAuthorityFeedback)
 {
     update();
     ASSERT_TRUE(drm->enable());
@@ -9614,6 +9730,11 @@ TEST_F(DrmOutputTest, ResumeRetainsPendingBufferUntilMeasuredCompletion)
     ASSERT_TRUE(waitEvents(2));
     active = false;
     drm->disable();
+    // The old native epoch has no valid presentation receipt. Both possible
+    // framebuffer owners remain leased, but the old submission's feedback
+    // is terminally discarded rather than transferred across mastership.
+    ASSERT_GE(roundtrip(), 0);
+    EXPECT_EQ(b.events, std::vector<char> {'d'});
     auto &c = update();
     EXPECT_EQ(acquired - released, 2);
     active = true;
@@ -9621,12 +9742,13 @@ TEST_F(DrmOutputTest, ResumeRetainsPendingBufferUntilMeasuredCompletion)
     ASSERT_EQ(events.size(), 3u);
     EXPECT_NE(events[1].frame, events[2].frame);
     EXPECT_EQ(acquired - released, 1);
-    EXPECT_TRUE(b.events.empty());
+    EXPECT_EQ(b.events, std::vector<char> {'d'});
     flip(2, 44);
-    EXPECT_EQ(b.events, std::vector<char> {'p'});
+    EXPECT_EQ(b.events, std::vector<char> {'d'});
     EXPECT_TRUE(c.events.empty());
     flip(1, 43);
-    EXPECT_EQ(b.events.size(), 1u);
+    EXPECT_EQ(b.events, std::vector<char> {'d'});
+    EXPECT_TRUE(c.events.empty());
     ASSERT_TRUE(waitEvents(4));
     flip(3, 45);
     EXPECT_EQ(c.events, std::vector<char> {'p'});
