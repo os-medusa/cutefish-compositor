@@ -430,3 +430,8 @@ foreach(directory ${CMAKE_CURRENT_SOURCE_DIR} ${CMAKE_CURRENT_SOURCE_DIR}/shell)
     list(REMOVE_ITEM tests isolation-start isolation-check)
     set_property(TEST ${tests} DIRECTORY ${directory} APPEND PROPERTY FIXTURES_REQUIRED isolation)
 endforeach()
+
+# Standalone opt-in native KMS smoke test. It must never be run by the
+# ordinary unprivileged CTest suite against the runner's real DRM device.
+add_executable(vkms_integration_test vkms_integration_test.cpp)
+target_link_libraries(vkms_integration_test PRIVATE cutefish-backend)
