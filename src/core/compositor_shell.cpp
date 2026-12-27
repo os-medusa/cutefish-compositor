@@ -42,6 +42,7 @@
 #include "core/main_loop.h"
 #include "core/preferences.h"
 #include "core/process_environment.h"
+#include "cutefish/powerprofiles/power_profiles.h"
 #include "decoration/overview_window_frame.h"
 #include "decoration/window_visual_style.h"
 #include "display/callback_native_display_delegate.h"
@@ -1311,6 +1312,7 @@ bool CompositorShell::initDrm()
     m_backend->setSleeping(m_sessionController.isSleeping());
     m_backend->setFrameRateCap(m_options.frameRateCapHz.value_or(m_powerQuality.frameRateCapHz()));
     m_backend->setExperimentalVrr(m_options.experimentalVrr && !m_options.login);
+    initPowerProfile();
     if (!m_backend->createOutputs())
         return false;
     if (!m_backend->initRenderer() || !m_backend->refreshDevices())
@@ -1401,6 +1403,36 @@ bool CompositorShell::initDrm()
             m_inputBackend->setActive(active);
     }));
     return true;
+}
+
+void CompositorShell::initPowerProfile()
+{
+    base::dbus::Connection *bus = base::dbus::Connection::system(mainLoop());
+    if (!bus)
+        return;
+    m_powerProfileOwner = bus->watchName(
+            "org.freedesktop.UPower.PowerProfiles", [this, bus](const std::string &owner) {
+                m_powerProfileSubscriptions.clear();
+                m_powerProfiles.reset();
+                if (!owner.empty()) {
+                    m_powerProfiles = std::make_unique<powerprofiles::PowerProfiles>(bus);
+                    m_powerProfileSubscriptions.push_back(
+                            m_powerProfiles->readyChanged.connect([this] { syncPerformanceProfile(); }));
+                    m_powerProfileSubscriptions.push_back(
+                            m_powerProfiles->activeProfileChanged.connect([this] {
+                                syncPerformanceProfile();
+                            }));
+                }
+                syncPerformanceProfile();
+            });
+}
+
+void CompositorShell::syncPerformanceProfile()
+{
+    if (!m_backend)
+        return;
+    m_backend->setPerformanceProfile(m_powerProfiles && m_powerProfiles->isReady()
+                                     && m_powerProfiles->activeProfile() == "performance");
 }
 
 bool CompositorShell::initDisplay()
@@ -1645,6 +1677,9 @@ CompositorShell::~CompositorShell()
     // Outside the scene, so released by hand: a texture outliving the backend
     // keeps its EGL display up while the GBM device under it is destroyed.
     m_decorationTheme.clearTextures();
+    m_powerProfileSubscriptions.clear();
+    m_powerProfileOwner = {};
+    m_powerProfiles.reset();
     m_backend.reset();
     m_session.reset();
 }

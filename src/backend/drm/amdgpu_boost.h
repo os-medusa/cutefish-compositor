@@ -38,6 +38,7 @@ public:
     void compositorFrame();
     void expectAnimation();
     void setActive(bool active);
+    void setPerformanceProfile(bool performance);
     // Requests release without blocking the display/event loop. SleepLock
     // keeps its existing delay inhibitor until this is confirmed or its
     // bounded preparation deadline expires.
@@ -60,6 +61,7 @@ private:
     // joining; posted tasks never use an already-destroyed boost.
     std::shared_ptr<bool> m_alive = std::make_shared<bool>(true);
     GpuBoostPolicy m_policy;
+    bool m_performance = false;
     bool m_active = true;
     bool m_sleeping = false;
     bool m_sessionBlocked = false;
