@@ -39,6 +39,7 @@
 #include <fifo-v1-client-protocol.h>
 #include <commit-timing-v1-client-protocol.h>
 #include <gbm.h>
+#include <map>
 #include <optional>
 #include <set>
 #include <string>
@@ -177,6 +178,9 @@ protected:
     // The first pixel of the last acquired buffer, red, green and blue, while asked for.
     bool recordPixel = false;
     std::array<uint8_t, 3> lastPixel {};
+    uint32_t lastPixelFramebuffer = 0;
+    // Pixel samples keyed by the injected framebuffer ID, including provisional targets.
+    std::map<uint32_t, std::array<uint8_t, 3>> framebufferPixels;
     int acquired = 0, released = 0, pacing = 0, prepared = 0;
     int targetsCreated = 0;
     double scale = 1;
@@ -410,6 +414,8 @@ protected:
             // XRGB8888 lies blue first in memory; glReadPixels gives red first.
             lastPixel = front ? std::array<uint8_t, 3> {pixel[2], pixel[1], pixel[0]}
                               : std::array<uint8_t, 3> {pixel[0], pixel[1], pixel[2]};
+            lastPixelFramebuffer = buffer->primary.framebufferId;
+            framebufferPixels.emplace(lastPixelFramebuffer, lastPixel);
             if (checkPixel) {
                 EXPECT_EQ(pixel[0], *checkPixel);
                 EXPECT_EQ(pixel[1], *checkPixel);
@@ -803,6 +809,14 @@ TEST_F(DrmFifoBridgeTest, QueuedShmImageSurvivesRejectedModeTestAndLatchesAfterT
         EXPECT_EQ(frame, events.back().frame);
     });
     const auto painted = prepared;
+    const auto beforeTest = device.realCommitCount();
+    const uint32_t queuedFramebuffer = lastPixelFramebuffer;
+    ASSERT_TRUE(framebufferPixels.contains(queuedFramebuffer));
+    ASSERT_EQ(framebufferPixels.at(queuedFramebuffer), (std::array<uint8_t, 3> {71, 71, 71}));
+    const auto primaryFramebuffer = [&] {
+        return device.planeProperties(initialConfig.planeId).value("FB_ID");
+    };
+    EXPECT_NE(primaryFramebuffer(), queuedFramebuffer);
     bool nested = false;
     accept = [&](const auto &commit) {
         if (!(commit.flags & DRM_MODE_ATOMIC_TEST_ONLY))
@@ -812,6 +826,7 @@ TEST_F(DrmFifoBridgeTest, QueuedShmImageSurvivesRejectedModeTestAndLatchesAfterT
             EXPECT_EQ(events.size(), 2u);
             EXPECT_EQ(model->heldCommitCount(), 1u);
             EXPECT_EQ(accepted, 0u);
+            EXPECT_NE(primaryFramebuffer(), queuedFramebuffer);
         }
         return false;
     };
@@ -827,7 +842,14 @@ TEST_F(DrmFifoBridgeTest, QueuedShmImageSurvivesRejectedModeTestAndLatchesAfterT
     ASSERT_EQ(model->buffer(), a);
     EXPECT_EQ(model->heldCommitCount(), 1u); // Held commit drains outside the native callback.
     EXPECT_EQ(prepared, painted);
-    EXPECT_EQ(lastPixel, (std::array<uint8_t, 3> {71, 71, 71}));
+    // TEST_ONLY acquired its own black modeset target, overwriting lastPixel.
+    // The actual KMS commit must instead use A's original, sampled framebuffer.
+    EXPECT_NE(lastPixelFramebuffer, queuedFramebuffer);
+    EXPECT_EQ(device.realCommitCount(), beforeTest + 1);
+    const auto actualFramebuffer = primaryFramebuffer();
+    ASSERT_EQ(actualFramebuffer, queuedFramebuffer);
+    ASSERT_TRUE(framebufferPixels.contains(actualFramebuffer));
+    EXPECT_EQ(framebufferPixels.at(actualFramebuffer), (std::array<uint8_t, 3> {71, 71, 71}));
     EXPECT_EQ(accepted, 1u);
     EXPECT_EQ(idle, 0u);
     EXPECT_FALSE(compositor.hasFifoBarriers());
@@ -5660,17 +5682,36 @@ TEST_F(RuntimeVrrRoutesTest, UnchangedDarkRecoveryDoesNotBlockPeerLayoutChange)
     ASSERT_FALSE(external->isEnabled());
     ASSERT_FALSE(external->hasUnconfirmedPrivateScanout());
 
+    // The local attempt can retire its rejected reanchor token and advance
+    // the sequence epoch without changing the verified native Off. Prove
+    // that it attempted a resume but accepted no external native write.
+    const auto failedEpoch = external->nativeEpoch();
+    const auto failedWrites = device.commits.size();
+    ASSERT_GT(failedWrites, writes);
+    bool sawRealAttempt = false;
+    for (size_t i = writes; i < failedWrites; ++i) {
+        const auto &commit = device.commits[i];
+        if (commit.flags & DRM_MODE_ATOMIC_TEST_ONLY)
+            continue;
+        sawRealAttempt = true;
+        bool found = false;
+        const auto active = propertyValue(commit.request, external->crtcId(), 21, &found);
+        ASSERT_TRUE(found);
+        EXPECT_EQ(active, 1u); // Rejected by the filter above; never another accepted Off.
+    }
+    EXPECT_TRUE(sawRealAttempt);
+
     // After the bounded local attempt actually failed, changing B back must
     // still neither retry A nor consume its failed state.
     original.base.appliedRevision = manager.applied()->revision;
-    const auto failedWrites = device.commits.size();
     ASSERT_TRUE(configurationSucceeded(runtime->configure(original, Mode::TestOnly)));
     ASSERT_TRUE(configurationSucceeded(runtime->configure(original, Mode::Commit)));
     EXPECT_EQ(panel->mode().clock, 30u);
     EXPECT_EQ(device.commits.size(), failedWrites);
-    EXPECT_EQ(external->nativeEpoch(), darkEpoch);
+    EXPECT_EQ(external->nativeEpoch(), failedEpoch);
     EXPECT_TRUE(external->hasFailedVrrLocalResume());
     EXPECT_FALSE(external->isEnabled());
+    EXPECT_FALSE(external->hasUnconfirmedPrivateScanout());
     applied = *manager.applied();
     ++applied.revision;
     physicalFor(applied.physicalDisplays, panelId()).currentMode = original.displays.front().mode;
