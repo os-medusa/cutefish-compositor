@@ -34,9 +34,11 @@
 #include "compositor/compositor.h"
 #include "compositor/dmabuf_buffer.h"
 #include "compositor/surface.h"
+#include "fake_fence.h"
 #include "fake_renderer.h"
 #include "loop_test_util.h"
 #include "render/dmabuf.h"
+#include "scene/overlay_candidate.h"
 #include "scene/scene.h"
 #include "scene/surface_node.h"
 #include "shm_test_util.h"
@@ -1069,6 +1071,127 @@ TEST(DmaBufBufferTest, MetadataPreparationDoesNotConsumePendingShmOrShellWork)
     compositor.updateTextures(renderer);
     EXPECT_FALSE(left->node()->scanoutBuffer());
     EXPECT_FALSE(left->node()->texture());
+}
+
+TEST(DmaBufBufferTest, MetadataPreparationUsesTheAppliedAcquisitionOfReattachedStorage)
+{
+    const base::Size size(8, 8);
+    FakeDmaBufDevice device;
+    std::shared_ptr<compositor::DmaBufBuffer> buffer =
+            compositor::DmaBufBuffer::create(&device, makeAttributes(size));
+    ASSERT_TRUE(buffer);
+    scene::Scene scene;
+    scene.setSize(size);
+    compositor::Compositor compositor(scene.root());
+    auto surface = compositor.createSurface();
+    surface->setPosition({});
+    surface->setOpaqueRegion(base::Region(base::Rect(size)));
+
+    testsupport::FakeFence first;
+    auto oldFence = first.take();
+    ASSERT_TRUE(oldFence.isValid());
+    struct stat oldId {};
+    ASSERT_EQ(fstat(oldFence.get(), &oldId), 0);
+    first.signal();
+    surface->attach(buffer, {});
+    surface->setAcquireFence(std::move(oldFence));
+    surface->requestPresentationCallback([](const auto &) {});
+    ASSERT_TRUE(surface->commit());
+    ASSERT_TRUE(compositor.prepareScanoutMetadata());
+    auto old = scene::proposeOverlays(*scene.root(), size, 0);
+    ASSERT_TRUE(old.hasDirectScanout());
+    ASSERT_TRUE(old.primary.acquireFence.isValid());
+    ASSERT_TRUE(old.primary.presentation);
+    const auto previousRevision = surface->node()->scanoutRevision();
+
+    testsupport::FakeFence second;
+    auto freshFence = second.take();
+    ASSERT_TRUE(freshFence.isValid());
+    struct stat newId {};
+    ASSERT_EQ(fstat(freshFence.get(), &newId), 0);
+    ASSERT_NE(oldId.st_ino, newId.st_ino);
+    surface->attach(buffer, {});
+    surface->setAcquireFence(std::move(freshFence));
+    surface->requestPresentationCallback([](const auto &) {});
+    ASSERT_TRUE(surface->commit());
+    ASSERT_EQ(surface->heldCommitCount(), 1u);
+
+    // Planning is allowed to use the old, applied image, not the held
+    // attachment or its new presentation feedback.
+    ASSERT_TRUE(compositor.prepareScanoutMetadata());
+    auto held = scene::proposeOverlays(*scene.root(), size, 0);
+    ASSERT_TRUE(held.hasDirectScanout());
+    EXPECT_EQ(held.primary.presentation, old.primary.presentation);
+    EXPECT_EQ(surface->node()->scanoutRevision(), previousRevision);
+    EXPECT_TRUE(old.primary.nodeCurrent());
+    ASSERT_TRUE(held.primary.acquireFence.isValid());
+    struct stat heldId {};
+    ASSERT_EQ(fstat(held.primary.acquireFence.get(), &heldId), 0);
+    EXPECT_EQ(heldId.st_ino, oldId.st_ino);
+
+    second.signal();
+    ASSERT_TRUE(test::runUntil([&] { return surface->heldCommitCount() == 0; }));
+    ASSERT_TRUE(compositor.prepareScanoutMetadata());
+    auto fresh = scene::proposeOverlays(*scene.root(), size, 0);
+    ASSERT_TRUE(fresh.hasDirectScanout());
+    EXPECT_EQ(fresh.primary.buffer, old.primary.buffer);
+    EXPECT_NE(fresh.primary.presentation, old.primary.presentation);
+    EXPECT_GT(surface->node()->scanoutRevision(), previousRevision);
+    EXPECT_FALSE(old.primary.nodeCurrent());
+    EXPECT_TRUE(fresh.primary.nodeCurrent());
+    ASSERT_TRUE(fresh.primary.acquireFence.isValid());
+    struct stat selectedId {};
+    ASSERT_EQ(fstat(fresh.primary.acquireFence.get(), &selectedId), 0);
+    EXPECT_EQ(selectedId.st_dev, newId.st_dev);
+    EXPECT_EQ(selectedId.st_ino, newId.st_ino);
+    EXPECT_TRUE(fresh.primary.acquireFence.isSignaled());
+    EXPECT_EQ(device.imports.size(), 1u); // Reattach did not reimport.
+}
+
+TEST(DmaBufBufferTest, MetadataPreparationKeepsAnAppliedAttachmentAfterResourceReferenceGone)
+{
+    const base::Size size(8, 8);
+    FakeDmaBufDevice device;
+    std::shared_ptr<compositor::DmaBufBuffer> buffer =
+            compositor::DmaBufBuffer::create(&device, makeAttributes(size));
+    ASSERT_TRUE(buffer);
+    std::weak_ptr<compositor::DmaBufBuffer> storage = buffer;
+    auto releases = std::make_shared<unsigned>(0);
+    buffer->setReleaseCallback([releases] { ++*releases; });
+    scene::Scene scene;
+    scene.setSize(size);
+    compositor::Compositor compositor(scene.root());
+    auto surface = compositor.createSurface();
+    surface->setPosition({});
+    surface->setOpaqueRegion(base::Region(base::Rect(size)));
+    surface->attach(buffer, {});
+    ASSERT_TRUE(surface->commit());
+
+    // The protocol resource can vanish before the output prepares textures.
+    // Drop its external storage reference; the applied upload owns it.
+    buffer.reset();
+    ASSERT_FALSE(storage.expired());
+    ASSERT_TRUE(compositor.prepareScanoutMetadata());
+    auto plan = scene::proposeOverlays(*scene.root(), size, 0);
+    ASSERT_TRUE(plan.hasDirectScanout());
+    ASSERT_TRUE(plan.primary.buffer);
+    EXPECT_TRUE(plan.primary.nodeCurrent());
+    EXPECT_EQ(*releases, 0u);
+    plan.primary.buffer->onScanoutAcquired();
+
+    // Detach does not free the pixels still read by the accepted plane.
+    surface->attach(nullptr, {});
+    ASSERT_TRUE(surface->commit());
+    EXPECT_FALSE(compositor.prepareScanoutMetadata());
+    testsupport::FakeRenderer renderer;
+    compositor.updateTextures(renderer);
+    EXPECT_FALSE(surface->node()->scanoutBuffer());
+    EXPECT_EQ(*releases, 0u);
+    EXPECT_FALSE(storage.expired());
+    plan.primary.buffer->onScanoutReleased({});
+    EXPECT_EQ(*releases, 1u);
+    plan.primary.buffer.reset();
+    EXPECT_TRUE(storage.expired());
 }
 
 TEST(DmaBufBufferTest, ReleaseWaitsForDetachBecauseClientStorageIsSampled)
