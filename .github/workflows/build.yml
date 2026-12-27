@@ -6,9 +6,101 @@ on:
   pull_request:
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 jobs:
   build:
-    uses: cutefishos/.github/.github/workflows/build.yml@main
-    with:
-      dependencies: icons cutefish-toolkit cutefish-framework
-      packages: gettext xwayland sound-theme-freedesktop python3-gi gir1.2-gtk-3.0 gtk-3-examples
+    runs-on: ubuntu-24.04
+    container:
+      image: debian:trixie
+      # The upstream isolated test launcher requires user namespaces.
+      options: --privileged
+    defaults:
+      run:
+        shell: bash
+    concurrency:
+      group: build-${{ github.repository }}-${{ github.ref }}
+      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+    steps:
+      - name: Check out upstream CI scripts
+        uses: actions/checkout@v4
+        with:
+          repository: cutefishos/.github
+          ref: 9d1ddc7269bc09982b7655e7bc5be7a3b1d6b5b7
+          path: .cutefish-ci
+          persist-credentials: false
+
+      - name: Install packages
+        run: |
+          .cutefish-ci/ci/install-packages.sh xwayland sound-theme-freedesktop \
+            python3-gi gir1.2-gtk-3.0 gtk-3-examples \
+            libplist-dev libssl-dev
+
+      - name: Check out compositor
+        uses: actions/checkout@v4
+        with:
+          path: src/cutefish-compositor
+          persist-credentials: false
+
+      - name: Check out pinned dependencies
+        run: |
+          set -euo pipefail
+          checkout() {
+            local repo=$1 revision=$2 destination=$3
+            git init -q "src/$destination"
+            git -C "src/$destination" fetch -q --depth 1 "https://github.com/$repo.git" "$revision"
+            git -C "src/$destination" checkout -q --detach FETCH_HEAD
+            test "$(git -C "src/$destination" rev-parse HEAD)" = "$revision"
+            printf '%s %s\n' "$repo" "$revision"
+          }
+          checkout cutefishos/icons e8cd78d458b1405aa50afa1074c360eed7d7faf5 icons
+          # Same Toolkit, Framework and Core source revisions as the Medusa package repository.
+          checkout cutefishos/cutefish-toolkit 97f90eae186c9da91e90622a5126d7c9180b27e3 cutefish-toolkit
+          checkout os-medusa/cutefish-framework 3adf90206beeb65b449642abb3c5e6de5bd6a293 cutefish-framework
+          checkout os-medusa/cutefish-core 215bb9d1428812b260df332c0f0659846a905a07 cutefish-core
+          # Core installs this public header; the original upstream Core cannot supply it.
+          test -s src/cutefish-core/cutefish-services/appearance/include/medusa/wallpaper/heic_asset.h
+
+      - name: Restore Skia
+        id: skia
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            src/cutefish-toolkit/third_party/skia
+            build/cutefish-toolkit/skia
+          key: skia-${{ hashFiles('src/cutefish-toolkit/scripts/fetch-skia.sh', 'src/cutefish-toolkit/cmake/Skia.cmake') }}
+
+      - name: Restore compiler cache
+        uses: actions/cache/restore@v4
+        with:
+          path: .ccache
+          key: ccache-${{ github.run_id }}
+          restore-keys: ccache-
+
+      - name: Build dependencies and run compositor tests
+        run: |
+          export CCACHE_DIR="$PWD/.ccache" CCACHE_MAXSIZE=2G
+          # The upstream script builds/install deps in order (tests off), then
+          # builds the compositor with BUILD_TESTING=ON and runs isolated CTest.
+          .cutefish-ci/ci/build.sh cutefish-compositor icons cutefish-toolkit cutefish-framework cutefish-core
+          test -s /usr/include/medusa/wallpaper/heic_asset.h
+
+      - name: Save Skia
+        if: >-
+          always() && steps.skia.outcome == 'success' && steps.skia.outputs.cache-hit != 'true' &&
+          hashFiles('build/cutefish-toolkit/skia/libskia.a') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            src/cutefish-toolkit/third_party/skia
+            build/cutefish-toolkit/skia
+          key: skia-${{ hashFiles('src/cutefish-toolkit/scripts/fetch-skia.sh', 'src/cutefish-toolkit/cmake/Skia.cmake') }}
+
+      - name: Save compiler cache
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: .ccache
+          key: ccache-${{ github.run_id }}
