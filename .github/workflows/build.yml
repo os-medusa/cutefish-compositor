@@ -2,7 +2,7 @@ name: Build
 
 on:
   push:
-    branches: [main]
+    branches: [main, ci/energy-performance-review]
   pull_request:
   workflow_dispatch:
 
