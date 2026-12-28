@@ -94,7 +94,6 @@ public:
     }
 
     void expectAnimation();
-    void setPerformanceProfile(bool performance);
     void setSleeping(bool sleeping);
     bool sleepPreparationReady() const;
     base::Signal<> sleepPreparationChanged;

@@ -99,7 +99,7 @@ void AmdgpuBoost::expectAnimation()
 
 void AmdgpuBoost::update(GpuBoostPolicy::Time now)
 {
-    if (!m_performance || !m_policy.holds(now))
+    if (!m_policy.holds(now))
         return;
     want(true);
     if (!m_release.isActive())
@@ -159,23 +159,10 @@ void AmdgpuBoost::updateActive()
     }
 }
 
-void AmdgpuBoost::setPerformanceProfile(bool performance)
-{
-    if (performance == m_performance)
-        return;
-    m_performance = performance;
-    if (performance) {
-        update(GpuBoostPolicy::Clock::now());
-    } else {
-        m_release.stop();
-        want(false);
-    }
-}
-
 void AmdgpuBoost::onReleaseTimeout()
 {
     const auto now = GpuBoostPolicy::Clock::now();
-    if (m_performance && m_policy.holds(now))
+    if (m_policy.holds(now))
         m_release.start(*m_policy.releaseTime() - now);
     else
         want(false);
