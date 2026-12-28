@@ -25,6 +25,49 @@ namespace cutefish::scene {
 
 namespace {
 
+uint64_t sceneRootId(const SurfaceNode &surface)
+{
+    const Node *root = &surface;
+    while (root->parent())
+        root = root->parent();
+    return root->damageId();
+}
+
+} // namespace
+
+void OverlayCandidate::captureNode(SurfaceNode &surface)
+{
+    node = surface.weakPtr();
+    nodeWitness = {surface.damageId(), surface.revision(), surface.contentRevision(),
+                   surface.scanoutRevision(), surface.parent() ? surface.parent()->damageId() : 0,
+                   sceneRootId(surface), surface.absoluteGeometry()};
+    presentation = surface.presentationContent();
+}
+
+bool OverlayNodeWitness::current(const base::WeakPtr<SurfaceNode> &node,
+                                  const std::shared_ptr<render::ScanoutBuffer> &buffer,
+                                  const std::shared_ptr<render::PresentationContent> &presentation) const
+{
+    if (!nodeId)
+        return !node; // Deliberately node-less (e.g. compositor/test-owned image).
+    const auto *surface = node.get();
+    return surface && surface->damageId() == nodeId && surface->revision() == revision
+            && surface->contentRevision() == contentRevision && surface->scanoutRevision() == scanoutRevision
+            && surface->scanoutBuffer() == buffer && surface->presentationContent() == presentation
+            && surface->isEffectivelyVisible() && surface->absoluteGeometry() == absoluteGeometry
+            && (surface->parent() ? surface->parent()->damageId() : 0) == parentId
+            && sceneRootId(*surface) == rootId;
+}
+
+bool OverlayPlan::current() const
+{
+    return (!sceneMutation || *sceneMutation == Node::mutations())
+            && (!primary.isValid() || primary.nodeCurrent())
+            && std::ranges::all_of(overlays, [](const auto &candidate) { return candidate.nodeCurrent(); });
+}
+
+namespace {
+
 // Animations advance and retire only in the render path. Promoting the other
 // output is not enough to guarantee progress: the animation's output may be
 // blanked or entirely occluded, or the animation may no longer have an output.
@@ -88,9 +131,11 @@ struct SceneItem {
     std::shared_ptr<render::PresentationContent> presentation;
 };
 
-void flatten(Node &node, const base::Rect &outputRect, std::vector<SceneItem> &items)
+void flatten(Node &node, const base::Rect &outputRect, std::vector<SceneItem> &items,
+             uint64_t nativeCursorNode)
 {
-    if (!node.isVisible() && !node.paintsWhenHidden())
+    if (node.isNativeCursorExcluded(nativeCursorNode)
+        || (!node.isVisible() && !node.paintsWhenHidden()))
         return;
 
     const base::Rect bounds = node.absolutePaintBounds().intersected(outputRect);
@@ -122,10 +167,10 @@ void flatten(Node &node, const base::Rect &outputRect, std::vector<SceneItem> &i
     const size_t split = std::min(node.childrenBelowParent(), children.size());
 
     for (size_t i = 0; i < split; ++i)
-        flatten(*children[i], outputRect, items);
+        flatten(*children[i], outputRect, items, nativeCursorNode);
     appendSelf();
     for (size_t i = split; i < children.size(); ++i)
-        flatten(*children[i], outputRect, items);
+        flatten(*children[i], outputRect, items, nativeCursorNode);
 }
 
 bool canScanoutUnscaled(const SurfaceNode &surface, const base::Size &pixels)
@@ -199,7 +244,7 @@ OverlayCandidate makeCandidate(SurfaceNode &surface, const base::Rect &bounds, b
     candidate.sourceRect = base::Rect(base::Point(0, 0), candidate.buffer->scanoutAttributes().size);
     candidate.opaque = opaque;
     candidate.zOrder = zOrder;
-    candidate.node = &surface;
+    candidate.captureNode(surface);
     return candidate;
 }
 
@@ -273,10 +318,11 @@ void proposeSingleOnTop(std::vector<SceneItem> &items, const std::vector<base::R
 } // namespace
 
 void removeOccludedPresentation(Node &root, const base::Rect &viewport,
-                                render::PresentationSubmission &submission)
+                                render::PresentationSubmission &submission,
+                                uint64_t nativeCursorNode)
 {
     std::vector<SceneItem> items;
-    flatten(root, viewport, items);
+    flatten(root, viewport, items, nativeCursorNode);
     base::Region covered;
     for (auto it = items.rbegin(); it != items.rend(); ++it) {
         if ((base::Region(it->bounds) - covered).isEmpty())
@@ -287,9 +333,11 @@ void removeOccludedPresentation(Node &root, const base::Rect &viewport,
 }
 
 OverlayPlan proposeOverlays(Node &root, const base::Size &outputSize, size_t maxOverlays,
-                            double outputScale, const base::Rect &outputBounds)
+                            double outputScale, const base::Rect &outputBounds,
+                            uint64_t nativeCursorNode)
 {
     OverlayPlan plan;
+    plan.sceneMutation = Node::mutations();
     if (outputSize.isEmpty() || outputScale <= 0)
         return plan;
 
@@ -304,7 +352,7 @@ OverlayPlan proposeOverlays(Node &root, const base::Size &outputSize, size_t max
         return plan;
 
     std::vector<SceneItem> items;
-    flatten(root, outputRect, items);
+    flatten(root, outputRect, items, nativeCursorNode);
 
     if (proposeFullscreen(items, outputRect, outputSize, plan))
         return plan;

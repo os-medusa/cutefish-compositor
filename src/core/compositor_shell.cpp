@@ -1074,7 +1074,10 @@ bool CompositorShell::initWayland()
                                  if (child->isExcludedFromCapture() && drawsAnything(*child))
                                      return Composited::Unusable;
                              }
-                             // A software or client cursor; a hardware one is on its own plane.
+                             // Ordinary compositing: a software or client cursor;
+                             // a hardware one is on its own plane. ImageCaptureManager
+                             // rejects reuse itself when the actual output plan excludes
+                             // the system cursor, even if the node is globally visible.
                              const auto &cursors = m_cursorContainer->children();
                              const bool cursor = std::any_of(
                                      cursors.begin(), cursors.end(),
@@ -1216,7 +1219,8 @@ void CompositorShell::applyPowerQuality()
     // repaint on every output. Never persist profile choices as appearance preferences.
     m_decorationTheme.setPowerSaver(m_powerQuality.level() == PowerQuality::Saver);
     if (m_backend)
-        m_backend->setFrameRateCap(m_options.frameRateCapHz.value_or(m_powerQuality.frameRateCapHz()));
+        m_backend->setFrameRateCap(m_options.frameRateCapHz.value_or(m_powerQuality.frameRateCapHz()),
+                                   m_options.frameRateCapHz.value_or(m_powerQuality.interactiveFrameRateCapHz()));
 }
 
 void CompositorShell::applyScale()
@@ -1309,7 +1313,8 @@ bool CompositorShell::initDrm()
         m_sleepLock.displayPreparationChanged();
     }));
     m_backend->setSleeping(m_sessionController.isSleeping());
-    m_backend->setFrameRateCap(m_options.frameRateCapHz.value_or(m_powerQuality.frameRateCapHz()));
+    m_backend->setFrameRateCap(m_options.frameRateCapHz.value_or(m_powerQuality.frameRateCapHz()),
+                                   m_options.frameRateCapHz.value_or(m_powerQuality.interactiveFrameRateCapHz()));
     m_backend->setExperimentalVrr(m_options.experimentalVrr && !m_options.login);
     if (!m_backend->createOutputs())
         return false;
@@ -1364,7 +1369,7 @@ bool CompositorShell::initDrm()
     m_cursorRouter = std::make_unique<cursor::OutputCursorRouter>();
     if (m_backend->hasMonotonicPresentationClock())
         m_globals->enableCommitTiming(wayland::createPresentationGlobal(m_server->display()) != nullptr);
-    m_scene.root()->setChangeCallback([this] {
+    m_scene.root()->setScopedChangeCallback([this](const scene::WakeHint &hint) {
         scheduleSceneSync();
         // A client's commits are its own frames, except while the user drags
         // its window: a resize is drawn by the client.
@@ -1378,10 +1383,21 @@ bool CompositorShell::initDrm()
                 || std::none_of(outputs.begin(), outputs.end(), [](const auto *output) {
                        return output->drawingFrame();
                    });
-        for (const auto &output : outputs) {
-            if (!client || drag)
-                output->noteCompositorChange();
-            output->scheduleFrame(backend::DrmOutput::Reason::Scene, critical);
+        if (m_displayRuntime) {
+            // Client work and interactive window movement have callbacks,
+            // presentation or WM debt outside a local paint footprint.
+            m_displayRuntime->scheduleSceneChange(client || drag ? scene::WakeHint{} : hint,
+                                                  critical, !client || drag);
+        } else {
+            // Native startup can notify before the runtime publishes a
+            // mapping. Preserve the original conservative broadcast.
+            for (const auto &output : outputs) {
+                if (!client || drag)
+                    output->noteCompositorChange();
+                output->scheduleFrame(hint.interactiveOn() && !client && !drag
+                                              ? backend::DrmOutput::Reason::InteractiveAnimation
+                                              : backend::DrmOutput::Reason::Scene, critical);
+            }
         }
     });
 

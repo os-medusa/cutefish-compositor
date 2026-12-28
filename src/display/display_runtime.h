@@ -50,6 +50,7 @@ namespace scene {
 class Node;
 class Scene;
 class ScreenTransitionNode;
+struct WakeHint;
 } // namespace scene
 
 namespace cursor {
@@ -82,6 +83,10 @@ public:
     std::optional<HardwareSnapshot> reprobe();
     bool secureScanout = false;
     void replaceOutputs(std::vector<compositor::Output *> models);
+    // Called for scene-root notifications, with independent client/capture
+    // repaint requests still using their existing unscoped route.
+    void scheduleSceneChange(const scene::WakeHint &hint, bool critical, bool compositorChange);
+
     ConfigurationResult configure(const DisplayConfiguration &configuration,
                                   NativeDisplayDelegate::ConfigureMode mode);
     // Called exactly once by the opt-in startup coordinator, not by IPC.
@@ -180,6 +185,30 @@ private:
     void captureOutgoingFrames();
     void startStartupCover();
     void bindFrames();
+    void invalidateVrrResumeAuthorities();
+    struct DesiredVrrDestination {
+        DisplayId destination;
+        std::string compositorInstanceId;
+        uint64_t topologyGeneration;
+        uint64_t topologyEpoch;
+        DisplayMode mode;
+        base::Rect logicalBounds;
+        base::Rect nativeContent;
+        double renderScale;
+        DisplayRotation rotation;
+        friend bool operator==(const DesiredVrrDestination &, const DesiredVrrDestination &) = default;
+    };
+    struct VrrRouteAuthority {
+        DesiredVrrDestination destination;
+        uint64_t nativeEpoch;
+        friend bool operator==(const VrrRouteAuthority &, const VrrRouteAuthority &) = default;
+    };
+    std::optional<DesiredVrrDestination> desiredVrrDestination(const backend::DrmOutput &output,
+                                                              const compositor::Output &model) const;
+    std::optional<VrrRouteAuthority> vrrRouteAuthority(const backend::DrmOutput &output,
+                                                       const compositor::Output &model) const;
+    void refreshVrrRouteAuthorities();
+    void reevaluateVrrLocalResumes();
     static HardwareSnapshot discover(backend::DrmBackend *backend,
                                      const std::vector<compositor::Output *> &models,
                                      const std::string &instance, uint64_t generation,
@@ -192,7 +221,17 @@ private:
     DisplayIdentity identity;
     std::vector<std::unique_ptr<compositor::Output>> ownedModels;
     uint64_t nextFrameToken = 0;
+    uint64_t nextCaptureAttempt = 0;
+    uint64_t nextResumeGeneration = 0;
+    unsigned nativeTransactionDepth = 0;
     struct OutputBinding {
+        std::string scanoutOutputId;
+        // Queued native images can outlive the binding or the runtime. Old
+        // acceptance hooks must not publish into a replacement destination.
+        std::shared_ptr<bool> sceneAcceptance;
+        uint64_t resumeGeneration = 0;
+        std::optional<VrrRouteAuthority> trustedVrrRoute;
+        std::optional<DesiredVrrDestination> confirmedVrrDestination;
         std::vector<base::Subscription> subscriptions;
         base::Subscription repaint;
     };

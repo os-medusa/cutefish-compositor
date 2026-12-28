@@ -23,6 +23,7 @@
 
 #include "compositor/fifo_barrier.h"
 #include "compositor/output_scale.h"
+#include "compositor/scene_sample_time.h"
 #include "render/frame_demand.h"
 
 namespace cutefish::render {
@@ -51,6 +52,8 @@ class ContentProducer
 public:
     virtual bool hasPendingContent(const base::Rect &viewport) const = 0;
     virtual void produceContent(render::Renderer &renderer) = 0;
+    // A producer must certify global quiescence, not just this viewport.
+    virtual bool canSkipProduction() const { return false; }
 
 protected:
     virtual ~ContentProducer() = default;
@@ -194,6 +197,10 @@ public:
 
     void updateTextures(render::Renderer &renderer);
 
+    // Prepare only already imported attachments, with no GPU output frame.
+    // Decline if any global texture/shell work needs the renderer.
+    bool prepareScanoutMetadata();
+
     // Snapshot callbacks immediately before composition. Roll back on failed
     // submission or suspension; only the matching completion may finish them.
     void frameSubmitted(uint64_t generation = 0);
@@ -204,6 +211,13 @@ public:
                                         const render::PresentationSubmission &submission);
     void frameDiscarded(uint64_t generation);
     void frameDrawn(uint32_t timeMs, uint64_t generation = 0);
+
+    // Shared scene animations must not rewind when independently paced
+    // outputs submit interleaved samples. Keep actual output scheduler and
+    // presentation timestamps independent; only frameStarted and the
+    // renderer's scene-animation sample use this value.
+    double sharedFrameTime(double frameTimeMs) { return m_sceneSampleTime.sample(frameTimeMs); }
+    void beginOutputFrame(double frameTimeMs) { frameStarted(sharedFrameTime(frameTimeMs)); }
 
     void scheduleRepaint(bool decoration = false);
 
@@ -248,6 +262,7 @@ private:
     ContentProducer *m_contentProducer = nullptr;
     std::vector<Surface *> m_surfaces;
     std::unordered_map<const scene::Node *, Surface *> m_surfaceByNode;
+    SceneSampleTime m_sceneSampleTime;
     int m_placementIndex = 0;
 };
 

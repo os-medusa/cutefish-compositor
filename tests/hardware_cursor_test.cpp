@@ -521,6 +521,42 @@ TEST(HardwareCursorFallback, AnAcceptingSinkTakesTheCursorOutOfTheScene)
     EXPECT_EQ(fixture.sink.lastSize, base::Size(24, 24));
 }
 
+TEST(HardwareCursorFallback, SnapshotRetainsTheImageWithoutChangingVisibilityOrSink)
+{
+    CursorFixture fixture;
+    ASSERT_TRUE(fixture.node->isVisible());
+    const auto first = fixture.cursor->snapshot();
+    ASSERT_TRUE(first.image);
+    EXPECT_EQ(fixture.cursor->systemNode(), fixture.node);
+    EXPECT_TRUE(fixture.node->isVisible());
+    fixture.input.warpPointer({100, 90});
+    const auto moved = fixture.cursor->snapshot();
+    ASSERT_TRUE(moved.image);
+    EXPECT_EQ(first.image, moved.image);
+    EXPECT_EQ(moved.logicalPosition, base::PointF(100, 90));
+    EXPECT_EQ(moved.logicalBounds, fixture.cursor->captureBounds());
+    EXPECT_EQ(fixture.sink.setImageCalls, 0);
+
+    fixture.cursor->setSink(&fixture.sink);
+    ASSERT_TRUE(fixture.cursor->isHardware());
+    EXPECT_FALSE(fixture.node->isVisible());
+    EXPECT_EQ(fixture.cursor->snapshot().image, moved.image);
+    EXPECT_EQ(fixture.sink.setImageCalls, 1);
+
+    fixture.seat.setCompositorCursorShape(input::CursorShape::EwResize);
+    const auto changed = fixture.cursor->snapshot();
+    ASSERT_TRUE(changed.image);
+    EXPECT_NE(changed.image, moved.image);
+    EXPECT_FALSE(moved.image->pixels.empty()); // Old shape retained by the sampled plan.
+    fixture.cursor->setHeld(true);
+    EXPECT_TRUE(fixture.cursor->snapshot().logicalBounds.isEmpty());
+    EXPECT_FALSE(fixture.cursor->snapshot().image);
+    fixture.seat.setCompositorCursorShape(input::CursorShape::Hidden);
+    fixture.cursor->setHeld(false);
+    EXPECT_TRUE(fixture.cursor->snapshot().logicalBounds.isEmpty());
+    fixture.cursor->setSink(nullptr);
+}
+
 TEST(HardwareCursorFallback, AnUnchangedThemeDoesNotReprogramThePlane)
 {
     CursorFixture fixture;
@@ -630,6 +666,58 @@ TEST(CursorScaling, EveryScaleUsesThePlaneWithDeviceImageAndHotspot)
     EXPECT_FALSE(cursor.isHardware());
     EXPECT_FALSE(sink.visible);
     cursor.setSink(nullptr);
+}
+
+TEST(HardwareCursorFallback, RestoringHardwareAfterVerifiedSoftwareUsesTheCurrentSeatTarget)
+{
+    CursorFixture fixture;
+    RecordingSink left;
+    RecordingSink right;
+    cursor::OutputCursorRouter router;
+    router.setTargets({{{0, 0, 100, 100}, &left}, {{100, 0, 100, 100}, &right}});
+    fixture.seat.updateCursorPosition({40, 50});
+    fixture.cursor->setSink(&router);
+    ASSERT_TRUE(fixture.cursor->isHardware());
+    ASSERT_EQ(left.setImageCalls, 1);
+
+    // Native VRR policy detaches the legacy planes and selects software for
+    // every verified output. The pointer can move while the router is idle.
+    fixture.cursor->setSink(nullptr);
+    fixture.seat.updateCursorPosition({150, 60});
+    EXPECT_TRUE(fixture.node->isVisible());
+    EXPECT_FALSE(fixture.cursor->isHardware());
+    const int leftImages = left.setImageCalls, leftHides = left.hideCalls;
+    const int rightImages = right.setImageCalls, rightMoves = right.moveCalls;
+    router.setTargetsWhileDetached({{{0, 0, 100, 100}, &left}, {{100, 0, 100, 100}, &right}});
+    EXPECT_EQ(left.setImageCalls, leftImages);
+    EXPECT_EQ(left.hideCalls, leftHides);
+    EXPECT_EQ(right.setImageCalls, rightImages);
+    EXPECT_EQ(right.moveCalls, rightMoves);
+
+    // A stale left target would refuse the first upload. Restoring ordinary
+    // hardware must instead use the latest seat position on the right.
+    left.accept = false;
+    const auto capture = fixture.cursor->captureBounds();
+    fixture.cursor->setSink(&router);
+    EXPECT_TRUE(fixture.cursor->isHardware());
+    EXPECT_FALSE(fixture.node->isVisible());
+    EXPECT_EQ(left.setImageCalls, leftImages);
+    EXPECT_EQ(right.setImageCalls, rightImages + 1);
+    EXPECT_EQ(right.lastPosition, base::PointF(50, 60));
+    EXPECT_EQ(fixture.cursor->captureBounds(), capture);
+
+    // Restore again on a destination without a working native plane. The
+    // existing whole-scene fallback must be at the actual seat position.
+    fixture.cursor->setSink(nullptr);
+    fixture.seat.updateCursorPosition({50, 55});
+    router.setTargetsWhileDetached({{{0, 0, 100, 100}, &left}, {{100, 0, 100, 100}, &right}});
+    fixture.cursor->setSink(&router);
+    EXPECT_FALSE(fixture.cursor->isHardware());
+    EXPECT_TRUE(fixture.node->isVisible());
+    EXPECT_EQ(fixture.node->position(),
+              base::Point(50, 55) - cursor::load(input::CursorShape::Default, 24).front().hotspot);
+    EXPECT_FALSE(right.visible);
+    fixture.cursor->setSink(nullptr);
 }
 
 TEST(CursorScaling, AScaledOutputGetsTheScaleOnce)

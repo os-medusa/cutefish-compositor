@@ -11,6 +11,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <string>
 #include <tuple>
 #include <utility>
@@ -25,6 +26,7 @@
 #include "compositor/output.h"
 #include "core/main_loop.h"
 #include "core/scoped_fd.h"
+#include "cursor/output_cursor_router.h"
 #include "backend/drm/drm_plane.h"
 #include "backend/drm/drm_properties.h"
 #include "backend/drm/presentation_tracker.h"
@@ -51,6 +53,7 @@ namespace cutefish::backend {
 
 class DrmBackend;
 class DrmCursor;
+class AtomicDrmCursor;
 class DrmDeviceApi;
 
 class DrmOutput : public render::CursorSink
@@ -67,6 +70,9 @@ public:
         std::string name;
         std::string edid;
         std::string portPath;
+        // A transient/unresolved connector path cannot own a persistent
+        // VRR fault identity. Injected fixtures supply explicit identities.
+        bool stableVrrFaultRoute = true;
         base::Size physicalSizeMm;
         int subpixel = DRM_MODE_SUBPIXEL_UNKNOWN;
         DrmPropertyMap connectorProperties;
@@ -118,6 +124,7 @@ public:
     {
         return m_config.portPath.empty() ? m_config.name : m_config.portPath;
     }
+    bool hasStableVrrFaultRoute() const { return m_config.stableVrrFaultRoute; }
 
     // `keepRoute`: the replacement drives the same connector from the same
     // CRTC, so the route stays lit until its first commit.
@@ -190,12 +197,44 @@ public:
     // Runs with the GL context current, before the scene is painted, whether or
     // not it is composited.
     void setPrepareCallback(std::function<void(render::Renderer &, uint64_t)> callback);
+    // For an established direct primary: prepare applied attachment metadata
+    // and frame ownership without opening an output render target. Returning
+    // null opts out and leaves the ordinary GL preparation responsible.
+    void setScanoutMetadataCallback(std::function<std::optional<render::OutputRenderContext>(uint64_t)> callback)
+    {
+        m_scanoutMetadataCallback = std::move(callback);
+    }
 
     // Frame time in milliseconds; forced changes still require a real draw.
     void setBeginFrameCallback(std::function<render::FrameDemand(double)> callback);
 
     // Absent, or returning an empty plan, means everything is composited.
     void setScanoutPlanner(std::function<scene::OverlayPlan(const base::Size &, size_t)> planner);
+    // The exact system cursor node may be excluded only when its plane is
+    // part of this same framebuffer submission, never on a software retry.
+    void setScanoutPlannerWithCursor(
+            std::function<scene::OverlayPlan(const base::Size &, size_t, uint64_t)> planner);
+    struct CursorSelection {
+        cursor::OutputCursorPlan plan;
+        uint64_t nodeId = 0;
+        // Immutable output mapping sampled with this selection. Cursor-only
+        // never needs to make a shared EGL renderer current.
+        render::OutputRenderContext context;
+    };
+    using CursorPlanQuery = std::function<CursorSelection(const render::OutputRenderContext &)>;
+    void setCursorPlanQuery(CursorPlanQuery query) { m_cursorPlanQuery = std::move(query); }
+
+    // Scope begin-frame damage to the accepted cursor representation. A
+    // changed or withdrawn hardware cursor is separate image demand even
+    // when the rest of the scene has no damage.
+    bool cursorFrameDemand(render::OutputRenderContext &context, bool *cursorOnly = nullptr);
+
+    using SceneAcceptanceFactory = std::function<std::function<void()>(
+            const render::OutputRenderContext &, bool direct)>;
+    void setAcceptedSceneFactory(SceneAcceptanceFactory factory)
+    {
+        m_acceptedSceneFactory = std::move(factory);
+    }
 
     // The display runtime vetoes retained-mode reuse during capture; absent
     // on a native route is not permission to assume there is no capture.
@@ -262,7 +301,7 @@ public:
     // Cap only explicitly identified decorative work; unknown callers may need
     // the next refresh for input, a lock, or the first frame of new content.
     void scheduleFrame(Reason reason = Reason::Scene, bool critical = true);
-    void setFrameRateCap(double hz);
+    void setFrameRateCap(double hz, std::optional<double> interactiveHz = std::nullopt);
     // Domain eligibility only, not a native timing proof. A private VRR
     // output never supplies a public FIFO route, even internally Fixed.
     bool permitsFifoRoute() const { return !m_vrrPrivatePath; }
@@ -278,14 +317,16 @@ public:
     bool noteFifoSelection(uint64_t generation);
     void requestFifoOpportunity();
     void setExperimentalVrr(bool requested, std::shared_ptr<bool> lifetimeFault = {},
-                            std::shared_ptr<bool> timingFault = {});
+                            std::shared_ptr<bool> timingFault = {},
+                            std::shared_ptr<bool> deviceAuthorityFault = {});
     // The startup-only fixed-mode policy never shares a requested or admitted
     // private adaptive domain. Ordinary native configuration needs no such grant.
     bool permitsStartupLowRefresh() const { return !m_vrrRequested && !m_vrrPrivatePath; }
     bool hasUnconfirmedPrivateScanout() const { return m_vrrPrivatePath && !verifiedPrivateDark(); }
-    // Only once the blocking native mode explicitly detached the assigned
-    // cursor planes in this authority epoch can the private scene show its
-    // software cursor. No inherited or private legacy plane is claimed.
+    // An accepted blocking mode must first detach the inherited cursor
+    // planes in this authority epoch. Subsequently only this route's exact
+    // atomic frame owner may attach a cursor; the global scene remains
+    // available for output-local software composition and fallback.
     bool usesPrivateCursorPolicy() const { return m_vrrPrivatePath; }
     bool privateSoftwareCursorReady() const;
     bool ordinarySoftwareCursorReady() const;
@@ -294,16 +335,48 @@ public:
     bool privateFrameTransactionActive() const
     {
         return (m_vrrPrivatePath || m_vrrAdmissionPending || m_peerCursorPending)
-                && (m_vrrFrameBusy || m_configuring || drawingFrame());
+                && (m_nativeFrameBusy || m_vrrFrameBusy || m_configuring || drawingFrame());
     }
+    // Native ownership is guarded even when the timing policy is Fixed.
+    bool nativeFrameTransactionActive() const
+    {
+        return m_nativeFrameBusy || m_vrrFrameBusy || m_configuring || drawingFrame();
+    }
+    bool hasUnconfirmedNativeScanout() const;
+    void invalidateNativeAuthority();
     void invalidateVrrNativeAuthority();
     // Test adapter can observe the exact predicate consumed on the native
     // invalidation turn. The real backend owns this callback.
-    using VrrRecoverySchedule = std::function<void(std::function<bool()>)>;
-    void setVrrRecoverySchedule(VrrRecoverySchedule schedule)
+    using RecoveryReprobeSchedule = std::function<void(std::function<bool()>)>;
+    void setRecoveryReprobeSchedule(RecoveryReprobeSchedule schedule)
     {
         if (!m_backend)
-            m_vrrRecoverySchedule = std::move(schedule);
+            m_scheduleRecoveryReprobe = std::move(schedule);
+    }
+    // Optional authoritative desired-route query. It is independent of
+    // isEnabled(): a verified dark local recovery is still logically On
+    // until an explicit layout/power/authority transaction says otherwise.
+    struct VrrLocalResumeAuthority {
+        uint64_t generation;
+        bool ready; // false: same desired route, transient transaction; do not poll.
+    };
+    using VrrLocalResumeQuery = std::function<std::optional<VrrLocalResumeAuthority>()>;
+    void setVrrLocalResumeQuery(VrrLocalResumeQuery query);
+    void reevaluateVrrLocalResume(); // Runtime calls after authority/transaction settles.
+    // A newly confirmed geometry-only publication may replace the runtime
+    // desired token without changing this proved dark native allocation.
+    // The caller proves same physical destination, topology and native mode.
+    void retargetVrrLocalResume(uint64_t previousGeneration, uint64_t confirmedGeneration);
+    bool hasPendingVrrLocalResume() const
+    {
+        return m_vrrLocalResume.has_value() && !*m_vrrDeviceAuthorityFault;
+    }
+    // Verified dark but the one bounded local fixed-resume attempt failed.
+    // An unrelated peer transaction must not implicitly resurrect this route.
+    bool hasFailedVrrLocalResume() const
+    {
+        return m_vrrLocalResumeFailed && m_vrrNativeDark && m_vrrDarkEpoch == m_vrrAuthorityEpoch
+                && !*m_vrrDeviceAuthorityFault;
     }
     // Bind the live route predicate separately from prospective native admission.
     // The direct single-output enable path may reserve a pristine allocation;
@@ -342,6 +415,8 @@ public:
         std::optional<NativeReceipt> receipt;
         bool modeset = false;
         bool qualifying = false;
+        bool cursorOnly = false;
+        uint32_t cursorFramebuffer = 0;
         // Delivered marks actual receipt, even if native ownership still
         // needs to settle. Recovery can account for it before its deferred
         // continuation; retirement must not count that receipt a second time.
@@ -394,11 +469,21 @@ public:
     base::Signal<> destroyed;
 
 private:
+    // Hold native mutation through callbacks without writing through a
+    // reference into an output destroyed by a reentrant observer.
+    struct NativeBusyGuard {
+        explicit NativeBusyGuard(DrmOutput &output);
+        ~NativeBusyGuard();
+        base::WeakPtr<DrmOutput> output;
+        bool previous;
+    };
     struct SubmittedFrame {
         render::PresentationSubmission presentation;
         std::vector<PlaneContent> planes;
-        // Null when the frame scanned a client buffer out directly.
-        std::unique_ptr<CompositedBuffer> composited;
+        // Null when the frame scanned a client buffer out directly. A
+        // cursor-only transaction may retain exactly the same compositor
+        // primary as its predecessor without acquiring another GBM lock.
+        std::shared_ptr<CompositedBuffer> composited;
         // Signals when this commit reaches the screen, so it is the previous
         // frame's release fence.
         render::SyncFence releaseFence;
@@ -409,9 +494,38 @@ private:
         // retained image. The synthetic lost-event path never proves it.
         bool nativeConfirmed = false;
         std::optional<render::OutputScheduler::Time> nativeSubmitStart;
+        uint64_t acceptedFrame = 0;
+        uint64_t acceptedNativeEpoch = 0;
+        uint64_t authorityEpoch = 0;
+        uint64_t secureGeneration = 0;
+        uint64_t topologyEpoch = 0;
+        bool leasesAcquired = false;
+        bool cursorOnly = false;
+        std::optional<CursorSelection> cursorSelection;
+        std::function<void()> acceptedScene;
         uint64_t fifoSelectionEpoch = 0;
         uint64_t fifoRouteSerial = 0;
         bool fifoCaptured = false;
+    };
+
+    // Exact accepted native image identity. Scene-node lifetimes are
+    // deliberately absent; the accepted slot holds every native lease.
+    struct NativeImageWitness {
+        struct Plane {
+            uint32_t planeId, framebufferId, format;
+            uint64_t modifier;
+            base::Rect displayRect, sourceRect;
+            PlaneRole role;
+            const render::ScanoutBuffer *client;
+            const DrmFramebuffer *cursor;
+            bool operator==(const Plane &) const = default;
+        };
+        uint64_t frame, nativeEpoch, authorityEpoch, secureGeneration;
+        const CompositedBuffer *composited;
+        bool leasesAcquired;
+        std::vector<Plane> planes;
+        static NativeImageWitness capture(const SubmittedFrame &frame);
+        bool matches(const SubmittedFrame &frame) const;
     };
 
     // KMS holds one flip per CRTC, so this is committed the moment the pending
@@ -422,6 +536,14 @@ private:
         uint64_t nativeEpoch = 0;
     };
 
+    struct AcceptedCommit {
+        render::SyncFence releaseFence;
+        render::OutputScheduler::Time submitStart;
+        uint64_t nativeEpoch;
+        uint64_t authorityEpoch;
+        uint64_t secureGeneration;
+        uint64_t frame;
+    };
     static bool configureImpl(const std::vector<Configuration> &configuration, bool testOnly,
                               DrmCommitStatus *status, std::string *diagnostic,
                               DrmDeviceApi **failedDevice, bool allowReuse, bool *retryFresh,
@@ -451,6 +573,9 @@ private:
     bool invalidateFifoPacing(bool notify = true);
     void recheckFifoIdleAfterRetirement();
     bool canScheduleImages() const;
+    // Hand an unusable EGL allocation to the existing native owner recovery.
+    bool requestTargetRecovery();
+    bool discardedPoolUnresolved() const;
     bool canRetryFailedImage(uint64_t nativeEpoch) const;
     // Scene damage may already have been consumed before an image failed.
     // Mark the actual target invalid before retirement/discard callbacks,
@@ -461,21 +586,50 @@ private:
     bool pristinePrivateVrrCandidate(bool configuring) const;
     void adoptPrivateVrrReservation();
     bool vrrRouteEligible() const;
-    bool vrrQualifyingScene() const;
+    bool vrrQualifyingScene(uint64_t nativeCursorNode = 0) const;
+    bool canPresentAtomicCursor() const;
+    bool cursorSelectionStillAllowed(const CursorSelection *selection) const;
+    struct PreparedAtomicCursor {
+        PlaneContent plane;
+        CursorSelection selection;
+    };
+    std::optional<PreparedAtomicCursor> prepareAtomicCursor(const render::OutputRenderContext &context);
+    struct CursorOnlyRequest {
+        CursorSelection selection;
+        uint64_t nativeEpoch;
+        uint64_t authorityEpoch;
+        uint64_t secureGeneration;
+        uint64_t topologyEpoch;
+        uint64_t predecessorFrame;
+        uint32_t primaryFramebuffer;
+        uint64_t sceneMutation;
+    };
+    bool cursorOnlyOwnerCurrent(const CursorOnlyRequest &request) const;
+    enum class CursorSubmitResult { Repaint, Unchanged, Accepted };
+    CursorSubmitResult submitCursorOnly(uint64_t frame, const CursorOnlyRequest &request);
     bool vrrTimingActive() const;
     bool vrrPrivateImage(const std::vector<PlaneContent> &planes) const;
     bool vrrNativeFramesPrivate() const;
+    bool vrrFrameOwned(const SubmittedFrame &frame) const;
     void resetVrrEpoch(bool clearInhibition);
     void latchVrrFault();
+    void latchVrrDeviceAuthorityFault();
     void recoverVrrTimingFault();
     bool verifiedPrivateDark() const;
     enum class CursorPlaneCheck { CanDetach, CursorDetached, AllDetached };
-    bool checkAssignedCursorPlanes(CursorPlaneCheck check, bool requireCursor = true) const;
+    bool checkAssignedCursorPlanes(CursorPlaneCheck check, bool requireCursor = true,
+                                   bool strictCursorInventory = true,
+                                   const std::set<uint32_t> &changingCrtcs = {},
+                                   bool preserveLegacyCursor = false) const;
     bool recordPrivateCursorClear(uint64_t authority, bool off);
     void settlePrivateConfiguration();
     bool privateCursorClearKnown() const;
     bool verifyPrivateOff(bool connectorExists = true);
     void recoverVrr(bool fault = true);
+    void postVrrLocalResume();
+    void resumeVrrLocally();
+    void markVrrLocalResumeFailed();
+    void scheduleVrrRecoveryReprobe(const std::tuple<uint64_t, uint64_t, uint64_t> &epoch);
     void retireVrrEvents();
     void countAbandonedVrrFlip(FlipEvent &event);
     void continueVrrFlip(uint64_t frame);
@@ -496,10 +650,14 @@ private:
     bool notifyVrrSubmission(uint64_t frame, bool modeset);
     // Returns their tokens for frameDiscarded once the caller's state is
     // consistent.
+    std::vector<uint64_t> takeOutstandingContentFrames();
     std::vector<uint64_t> dropOutstandingFrames();
-    bool renderFrame(uint64_t frame, bool modeset);
+    bool renderFrame(uint64_t frame, bool modeset, bool &targetUnavailable,
+                     bool forceSoftwareCursor = false);
     bool renderAttempt(uint64_t frame, bool modeset, bool allowPromotion, bool &prepared,
-                       uint64_t fifoSelectionEpoch, bool retry = false);
+                       bool &targetUnavailable, uint64_t fifoSelectionEpoch, bool retry = false, bool *retryCursor = nullptr,
+                       bool *retryDirect = nullptr, bool allowAtomicCursor = true,
+                       bool metadataOnly = false, bool *metadataDirect = nullptr);
     void wakeup();
     void armWakeup();
     // The refresh the frame begun last is drawn for, in monotonic nanoseconds.
@@ -507,13 +665,28 @@ private:
     void finishFlip(uint64_t frame, uint32_t timeMs,
                     std::optional<render::OutputScheduler::Time> presented,
                     std::optional<FifoFlip> fifoFlip = std::nullopt,
-                    bool unmeasured = false);
+                    bool unmeasured = false, const FlipEvent *nativeReceipt = nullptr);
     void onFlipTimeout();
+    void requestOrdinaryRecovery(bool resume);
+    void settleOrdinaryRecovery();
+    void recoverOrdinary();
+    bool verifyOrdinaryOff(bool connectorExists = true);
     // The kernel keeps the event's address as its cookie, so it must outlive
     // this output.
     void retireEvent(std::unique_ptr<FlipEvent> event);
-    bool commit(const std::vector<PlaneContent> &planes, bool modeset, uint64_t frame = 0,
-                bool qualifying = false, uint64_t secureGeneration = 0);
+    std::optional<AcceptedCommit> commit(const std::vector<PlaneContent> &planes, bool modeset,
+                                         uint64_t frame, bool qualifying, uint64_t secureGeneration,
+                                         uint64_t topologyEpoch, const CursorSelection *cursorSelection = nullptr,
+                                         std::optional<uint64_t> cursorReadyMutation = std::nullopt,
+                                         bool *retryCursor = nullptr, bool *retryDirect = nullptr,
+                                         bool cursorOnly = false);
+    static void acquireLeases(SubmittedFrame &frame);
+    void installAccepted(SubmittedFrame &frame, AcceptedCommit accepted);
+    void recordAcceptedImage(const std::vector<PlaneContent> &planes, bool cursorOnly = false);
+    void notifyAcceptedScene(SubmittedFrame &frame);
+    void postDeferredColorTransform();
+    void clearAcceptedScene();
+    bool notifyOrdinarySubmission(uint64_t frame, bool modeset);
     // Copies the CRTC's current framebuffer when the sizes match and clears it
     // black otherwise.
     bool fillModesetBuffer(render::EglRenderTarget *target, const base::Size &size, bool copyScanout);
@@ -523,7 +696,7 @@ private:
     void clearPromotions();
     // Hands the buffers of a retired frame back, with the fence that says when
     // the display actually stopped reading them.
-    void retire(SubmittedFrame &frame, const render::SyncFence &fence);
+    static void retire(SubmittedFrame &frame, const render::SyncFence &fence);
 
     DrmBackend *m_backend = nullptr;
     Config m_config;
@@ -545,25 +718,43 @@ private:
 
     std::function<void(render::Renderer &, uint64_t)> m_renderCallback;
     std::function<void(render::Renderer &, uint64_t)> m_prepareCallback;
+    std::function<std::optional<render::OutputRenderContext>(uint64_t)> m_scanoutMetadataCallback;
     std::function<render::FrameDemand(double)> m_beginFrameCallback;
     std::function<bool()> m_fullRepaintQuery;
     bool m_forceFrame = true;
     bool m_compositorChange = false;
-    std::function<scene::OverlayPlan(const base::Size &, size_t)> m_scanoutPlanner;
+    std::function<scene::OverlayPlan(const base::Size &, size_t, uint64_t)> m_scanoutPlanner;
+    CursorPlanQuery m_cursorPlanQuery;
+    std::optional<CursorOnlyRequest> m_cursorOnlyRequest;
+    // Internal scheduler/native frame, never registered as a client image.
+    std::optional<uint64_t> m_cursorOnlyFrame;
     std::function<bool()> m_modeReuseVeto;
+    SceneAcceptanceFactory m_acceptedSceneFactory;
 
     std::unique_ptr<ScanoutController> m_scanout;
     std::unique_ptr<DrmCursor> m_cursor;
+    std::unique_ptr<AtomicDrmCursor> m_atomicCursor;
+    // Do not keep retrying an identical rejected geometry. Invalid plane
+    // inventory needs a new native epoch; actual TEST/commit rejection may
+    // instead be specific to cursor position or image (e.g. edge clipping).
+    struct CursorRejection {
+        uint64_t nativeEpoch;
+        std::shared_ptr<const render::CursorImageStorage> image;
+        base::Point hotspot;
+        bool incompatiblePlaneSet;
+    };
+    std::optional<CursorRejection> m_cursorRejection;
     // Cleared once the frame is committed, so a later fallback composites them
     // again.
-    std::vector<scene::SurfaceNode *> m_promoted;
+    std::vector<base::WeakPtr<scene::SurfaceNode>> m_promoted;
     PresentationTracker m_presentations;
     SubmittedFrame m_pendingFrame;
     SubmittedFrame m_scanoutFrame;
     std::optional<QueuedFrame> m_queuedFrame;
-    render::SyncFence m_lastReleaseFence;
     bool m_directScanoutEnabled = true;
     render::ColorTransform m_colorTransform;
+    std::optional<render::ColorTransform> m_deferredColorTransform;
+    bool m_deferredColorPosted = false;
     // Full repaints still owed after a blended tint ends, one per buffer the
     // GBM surface may still hold tinted.
     int m_untintedRepaints = 0;
@@ -573,7 +764,10 @@ private:
     bool m_carryOverWhileSecure = false;
     std::unique_ptr<render::Texture> m_carriedFrame;
     bool m_lastPresentedSecure = false;
+    // Accepted native images, not proposed planes or userspace-queued frames.
     uint64_t m_directScanoutFrames = 0, m_overlayFrames = 0;
+    uint64_t m_acceptedCompositedFrames = 0, m_acceptedDirectFrames = 0;
+    uint64_t m_acceptedCursorOnlyCommits = 0;
 
     bool m_enabled = false;
     bool m_blanked = false;
@@ -586,6 +780,16 @@ private:
     int m_transferRoute = -1;
     bool m_retiring = false;
     bool m_configuring = false;
+    bool m_nativeFrameBusy = false;
+    // A logical disable is not proof of native darkness. Fresh unowned
+    // routes have no buffer references; accepted image submission revokes
+    // this witness until an actual blocking Off.
+    bool m_ordinaryNativeDark = false;
+    bool m_ordinaryNativeOwned = false;
+    uint64_t m_ordinaryDarkAuthority = 0;
+    bool m_ordinaryRecoveryRequested = false;
+    bool m_ordinaryRecoveryResume = false;
+    bool m_ordinaryRecoveryPosted = false;
     std::optional<uint64_t> m_configurationRetryEpoch;
     std::function<render::OutputScheduler::Time()> m_now;
     render::OutputScheduler m_scheduler;
@@ -610,9 +814,15 @@ private:
     // committed, queued, or a modeset's; gone once presented or discarded.
     std::vector<uint64_t> m_outstanding;
     uint64_t m_frameCount = 0, m_commits = 0, m_flipCommits = 0, m_completions = 0;
+    // Render preparation can include texture uploads even when no GPU scene
+    // pass follows. Scene paint/configuration clear passes and successful EGL
+    // swaps are independent of native acceptance, and do not measure GPU
+    // execution time. Attempts count runtime frame preparation only.
+    uint64_t m_renderAttempts = 0, m_gpuOutputBegins = 0, m_gpuRenderPasses = 0, m_gpuSwaps = 0;
     // Classified unique kernel callbacks, never the timeout completion path.
     uint64_t m_kernelDirect = 0, m_kernelComposited = 0, m_kernelOverlay = 0;
     uint64_t m_kernelUnclassified = 0, m_flipTimeouts = 0, m_callbacksOnlySkips = 0;
+    uint64_t m_kernelCursorOnly = 0;
     std::clock_t m_cpuStart = std::clock();
     uint32_t m_lastSequence = 0, m_lastTimeMs = 0;
     uint64_t m_nativeEpoch = 0;
@@ -630,7 +840,7 @@ private:
     bool m_fifoOpportunityPending = false;
     bool m_fifoIdleDeferred = false;
     // The requested flag is static. A pristine allocation may reserve the
-    // private-composition experiment for a prospective singleton native route.
+    // private-composition experiment independently for its prospective native route.
     // Once admitted it stays private for its whole lifetime.
     bool m_vrrRequested = false;
     bool m_vrrPrivatePath = false;
@@ -640,27 +850,55 @@ private:
     bool m_peerCursorPending = false;
     bool m_peerSoftwareCursor = false;
     bool m_peerCursorCleared = false;
+    bool m_peerCursorDeviceFault = false;
     uint64_t m_peerCursorNativeEpoch = 0, m_peerCursorAuthorityEpoch = 0, m_peerCursorTopologyEpoch = 0;
     bool m_vrrInhibited = false;
     bool m_vrrRecoveryRequested = false;
+    // A secure transition is compositor-wide, not an isolated timing fault.
+    // Remember it even when lock/unlock reenters an in-flight native owner.
+    bool m_vrrSecureRecoveryRequested = false;
     bool m_vrrRecoveryBlocked = false;
     // General native selection, private timing, and active native authority.
     using PrivateEpoch = std::tuple<uint64_t, uint64_t, uint64_t>;
     PrivateEpoch privateEpoch() const { return {m_nativeEpoch, m_vrrEpoch, m_vrrAuthorityEpoch}; }
     std::optional<PrivateEpoch> m_postedPrivateRecovery;
+    struct VrrLocalResume {
+        PrivateEpoch epoch;
+        uint64_t secureGeneration, queryGeneration, desiredGeneration;
+    };
+    std::optional<VrrLocalResume> m_vrrLocalResume;
+    VrrLocalResumeQuery m_vrrLocalResumeQuery;
+    uint64_t m_vrrLocalResumeQueryGeneration = 0;
+    bool m_vrrLocalResumePosted = false;
+    bool m_vrrLocalResumeTried = false;
+    bool m_vrrLocalResumeFailed = false;
     bool m_vrrNativeDark = false;
+    bool m_vrrDarkDeviceFault = false;
     bool m_vrrFrameBusy = false;
     uint64_t m_vrrAuthorityEpoch = 0;
     uint64_t m_vrrDarkEpoch = 0;
     uint64_t m_vrrCursorClearEpoch = 0;
     bool m_vrrCursorCleared = false;
     uint64_t m_secureGeneration = 0;
-    VrrRecoverySchedule m_vrrRecoverySchedule;
+    RecoveryReprobeSchedule m_scheduleRecoveryReprobe;
     std::shared_ptr<bool> m_vrrLifetimeFault = std::make_shared<bool>(false);
-    // Separately inhibit the clock experiment for this backend lifetime
+    // Separately inhibit the clock experiment for this physical route
     // after untrustworthy timing or an unavailable phase timer. Reprobe may
     // use normal fixed rendering, but cannot silently readmit the bad clock.
     std::shared_ptr<bool> m_vrrTimingFault = std::make_shared<bool>(false);
+    // A local timing or recovered route failure does not contaminate any
+    // other connector. Unknown native ownership/authority is different:
+    // only this stable KMS device's peers receive the broader inhibition.
+    std::shared_ptr<bool> m_vrrDeviceAuthorityFault = std::make_shared<bool>(false);
+    // The registry's persistent VRR admission inhibitor may already be
+    // latched when a fresh ordinary allocation is created after reprobe.
+    // A transition on this allocation is a different, live authority loss.
+    bool m_vrrDeviceFaultBindingEstablished = false;
+    bool m_vrrDeviceFaultAtBinding = false;
+    bool ordinaryPeerDeviceAuthorityCurrent() const
+    {
+        return *m_vrrDeviceAuthorityFault == m_vrrDeviceFaultAtBinding;
+    }
     unsigned m_vrrQualifyingFlips = 0;
     uint64_t m_vrrEpoch = 0;
     std::optional<uint32_t> m_vrrLastSequence;
@@ -671,8 +909,7 @@ private:
         FlipEvent event;
         render::OutputScheduler::Time stamp;
         render::OutputScheduler::TimingMode timing;
-        CompositedBuffer *owner;
-        uint32_t framebuffer;
+        NativeImageWitness owner;
     };
     std::optional<PendingVrrPresentation> m_vrrPresentation;
     bool m_vrrContinuationPosted = false;

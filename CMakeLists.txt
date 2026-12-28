@@ -803,6 +803,7 @@ add_library(cutefish-render STATIC
     "${CUTEFISH_SHADER_HEADER}"
     src/render/egl_renderer.cpp
     src/render/egl_renderer_draw.cpp
+    src/render/gl_damage_clip.h
     src/render/egl_renderer.h
     src/render/egl_context.cpp
     src/render/egl_context.h
@@ -868,6 +869,7 @@ add_library(cutefish-backend STATIC
     src/backend/drm/drm_framebuffer.cpp
     src/backend/drm/drm_framebuffer.h
     src/backend/drm/drm_flip_timestamp.h
+    src/backend/drm/drm_vrr_faults.h
     src/backend/drm/drm_output.cpp
     src/backend/drm/drm_output.h
     src/backend/drm/drm_properties.cpp
