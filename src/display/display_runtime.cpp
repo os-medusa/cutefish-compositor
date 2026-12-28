@@ -235,7 +235,8 @@ HardwareSnapshot DisplayRuntime::discover(backend::DrmBackend *backend,
                 | cutefish::display::DisplayCapability::Rotation
                 | cutefish::display::DisplayCapability::SoftwareMirror
                 | cutefish::display::DisplayCapability::Power;
-        if (backend && index < backend->allOutputs().size())
+        if (backend && index < backend->allOutputs().size()
+            && backend->allOutputs()[index]->canApplyOutputColor())
             physical.capabilities |= cutefish::display::DisplayCapability::ColorTransform;
         physical.modes = modes;
         physical.currentMode = mode;
@@ -387,13 +388,16 @@ void DisplayRuntime::withdrawSecurePresentation()
         output->withdrawSecurePresentation();
 }
 
-void DisplayRuntime::setColorTransform(const render::ColorTransform &transform)
+void DisplayRuntime::setOutputColorRequest(const render::OutputColorRequest &request)
 {
-    colorTransform = transform;
+    if (outputColorRequest == request
+        || !render::isSupportedOutputColorRequest(request))
+        return;
+    outputColorRequest = request;
     if (!backend)
         return;
     for (const auto &output : backend->allOutputs())
-        output->setColorTransform(transform);
+        output->setOutputColorRequest(request);
 }
 
 void DisplayRuntime::setScreenTransition(scene::ScreenTransitionNode *transition,
@@ -623,7 +627,7 @@ void DisplayRuntime::bindFrames()
         output->setKeepCarriedFrame(startupCoverPending);
         output->setCarryOverWhileSecure(carryOverWhileSecure);
         // Before its first modeset, which carries it.
-        output->setColorTransform(colorTransform);
+        output->setOutputColorRequest(outputColorRequest);
         output->setScanoutPlanner([this, model](const base::Size &size, size_t maxOverlays) {
             const auto &applied = displayManager.applied();
             if (!applied || applied->logicalDisplays.size() != 1

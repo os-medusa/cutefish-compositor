@@ -24,6 +24,9 @@ sudo make install
 
 Pass `-DBUILD_TESTING=ON` to build the tests.
 
+For the per-output Night Light implementation and future color-management
+boundaries, see [Output color](docs/output-color.md).
+
 ## Open-source references
 
 Parts of the compositor were written with an open-source project as their

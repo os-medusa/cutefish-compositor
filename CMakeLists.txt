@@ -795,6 +795,7 @@ add_library(cutefish-render STATIC
     src/render/gaussian_kernel.cpp
     src/render/gaussian_kernel.h
     src/render/color_transform.h
+    src/render/output_color_pipeline.h
     src/render/texture.h
 )
 target_include_directories(cutefish-render PRIVATE ${CMAKE_CURRENT_BINARY_DIR})

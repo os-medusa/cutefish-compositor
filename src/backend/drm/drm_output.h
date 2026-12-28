@@ -116,7 +116,7 @@ public:
     }
 
     // `keepRoute`: the replacement drives the same connector from the same
-    // CRTC, so the route stays lit until its first commit.
+    // CRTC. Leave it lit only if the replacement can reuse its pixels safely.
     bool retireForReprobe(bool connectorExists, bool keepRoute = false);
 
     const std::string &name() const { return m_config.name; }
@@ -215,16 +215,10 @@ public:
 
     static bool isSecureConfiguration(const std::vector<PlaneContent> &planes);
 
-    bool supportsColorTransform() const;
-
-    bool blendsColorTransform() const
-    {
-        return !m_colorTransform.isIdentity() && !supportsColorTransform();
-    }
-
-    // Applied through KMS from the next frame on; a CRTC with neither CTM nor
-    // gamma LUT gets it blended instead.
-    void setColorTransform(const render::ColorTransform &transform);
+    // SDR output adjustment only; not an ICC/HDR or panel-brightness flag.
+    bool canApplyOutputColor() const { return m_scanout && m_renderer && m_target; }
+    const render::OutputColorPlan &colorPlan() const { return m_colorPlan; }
+    void setOutputColorRequest(const render::OutputColorRequest &request);
 
     bool setCursorImage(const render::CursorImage &image) override;
     void hideCursor() override;
@@ -288,6 +282,7 @@ private:
         render::SyncFence releaseFence;
         render::GpuTimer::Mark drawnMark;
         render::SyncFence drawnFence;
+        render::ColorTransform bakedGains;
         bool secure = false;
     };
 
@@ -300,6 +295,18 @@ private:
 
     std::unique_ptr<CompositedBuffer> acquireComposited(gbm_surface *surface);
     void commitQueued();
+    void prepareOutputColor();
+    render::ColorTransform bakedGains() const
+    {
+        return m_colorPlan.path == render::OutputColorPath::Compositor
+                ? m_colorPlan.gains : render::ColorTransform{};
+    }
+    // The kernel can latch a pending flip before we dispatch its event. Either
+    // primary FB might be returned by GETCRTC, or inherited by a new route.
+    bool scanoutMayHaveBakedColor() const
+    {
+        return !m_scanoutFrame.bakedGains.isIdentity() || !m_pendingFrame.bakedGains.isIdentity();
+    }
     // Returns their tokens for frameDiscarded once the caller's state is
     // consistent.
     std::vector<uint64_t> dropOutstandingFrames();
@@ -316,7 +323,8 @@ private:
     // The kernel keeps the event's address as its cookie, so it must outlive
     // this output.
     void retireEvent(std::unique_ptr<FlipEvent> event);
-    bool commit(const std::vector<PlaneContent> &planes, bool modeset, uint64_t frame = 0);
+    bool commit(const std::vector<PlaneContent> &planes, bool modeset, uint64_t frame = 0,
+                bool keepAppliedColor = false);
     // Copies the CRTC's current framebuffer when the sizes match and clears it
     // black otherwise.
     bool fillModesetBuffer(render::EglRenderTarget *target, const base::Size &size, bool copyScanout);
@@ -365,7 +373,8 @@ private:
     std::optional<QueuedFrame> m_queuedFrame;
     render::SyncFence m_lastReleaseFence;
     bool m_directScanoutEnabled = true;
-    render::ColorTransform m_colorTransform;
+    render::OutputColorRequest m_colorRequest;
+    render::OutputColorPlan m_colorPlan;
     // Full repaints still owed after a blended tint ends, one per buffer the
     // GBM surface may still hold tinted.
     int m_untintedRepaints = 0;
